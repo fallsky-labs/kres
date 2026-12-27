@@ -627,6 +627,12 @@ if no opt_unix {
     sock-listen-tcp of port via net to srv
     wipe-arena !arena
 
+    out-write of "kres-mcp v1.2.0 listening on http://127.0.0.1:" via stdout
+    out-num of port via stdout
+    out-write of "  GET /        Cold Signal dashboard\n" via stdout
+    out-write of "  GET /health  runtime telemetry JSON\n" via stdout
+    out-write of "  POST /mcp    MCP JSON-RPC 2.0\n" via stdout
+
     epoll-create via net to ep
     epoll-add !ep of srv against 1 via net // EPOLLIN = 1
 
@@ -682,6 +688,11 @@ if no opt_unix {
 
                         load-u64 in arena of (ctx + 40) to tx_len
                         sock-send !client in arena of tx_buf against tx_len via net
+                        load-u64 in arena of (ctx + 88) to resp_code
+                        out-write of "[kres-mcp] req #" via stdout
+                        out-num of req_count via stdout
+                        out-write of "  status=" via stdout
+                        out-num of resp_code via stdout
                     }
                 }
                 close-sock !client via net
@@ -757,6 +768,11 @@ if no opt_unix {
 
                         load-u64 in arena of (ctx + 40) to tx_len
                         sock-send !client in arena of tx_buf against tx_len via net
+                        load-u64 in arena of (ctx + 88) to resp_code
+                        out-write of "[kres-mcp] req #" via stdout
+                        out-num of req_count via stdout
+                        out-write of "  status=" via stdout
+                        out-num of resp_code via stdout
                     }
                 }
                 close-sock !client via net
