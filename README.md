@@ -8,7 +8,7 @@
 
 *Kres* (Polish for *boundary / limit / edge*) is a self-hosted, bare-metal, bounded systems programming language and deterministic runtime **designed with AI agents in mind**—combining sub-millisecond compile loops, hardware-enforced safety boundaries, structured `--json` diagnostics, and pre-execution `--manifest` capability proofs with zero external dependencies, no LLVM, and no `libc`.
 
-> **Status & Platform:** Kres is a fun experimental side project—conceived from first principles for AI-agent workflows and built collaboratively with Google's Gemini models (Neon & Helium). Native backends emit static W^X ELF64 binaries for **Linux x86-64** and **Linux AArch64** (`--target rust` for portable builds). `cap ffi` is an opt-in Ring 3 escape hatch explicitly flagged in `kresc --manifest`.
+> **Status & Platform:** Kres is a fun experimental side project—conceived from first principles for AI-agent workflows and built collaboratively with Google's Gemini models (Neon & Helium). Native backends emit W^X binaries for **Linux x86-64** (`x64`), **Linux AArch64** (`arm64`), **Windows x86-64 PE32+** (`win64`, importing `kernel32.dll`), and **macOS Apple Silicon Mach-O** (`macos-arm64`, linking `libSystem.B.dylib` with embedded SHA-256 ad-hoc `LC_CODE_SIGNATURE`), plus `--target rust`. *(Linux x86-64 & AArch64 are live-verified on silicon/QEMU; Windows PE32+ and macOS Mach-O headers/imports/signatures are unit-tested on Linux.)* `cap ffi` is an opt-in Ring 3 escape hatch explicitly flagged in `kresc --manifest`.
 
 ## What Kres Looks Like
 
@@ -78,7 +78,7 @@ sha256sum /tmp/stage2_kresc /tmp/stage3_kresc
 ## Tooling & Ecosystem
 
 ```bash
-kresc [--target x64|arm64|rust] [--arena-mb N] [--json] <in.kres> <out>
+kresc [--target x64|arm64|win64|macos-arm64|rust] [--arena-mb N] [--json] <in.kres> <out>
 kresc --manifest [--arena-mb N] <in.kres>     # pre-execution capability/syscall proof
 kresc test <file.kres>                        # native inline test runner
 kresc fmt [--check] <file.kres>...            # canonical formatter
@@ -93,7 +93,7 @@ kresc lsp                                     # zero-dep JSON-RPC 2.0 Language S
 - `crates/kres-iching` — 6-bit Sensor State ($V_4$ 20-orbit classifier) split from Actuator Posture with physical veto gate
 - `crates/kres-wal` — Pure-Rust SHA-256 hash-chained WAL, ping-pong superblocks, 4+1 XOR parity, fail-closed recovery
 - `crates/kres-sim` — Deterministic `HostileDisk` chaos simulator (power cuts, torn writes, bit rot, misdirected writes)
-- `crates/kres-lang` — Unified frontend, `emit-x64`, `emit-arm64`, `emit-rust`, `--json`/`--manifest`, `test`/`fmt`, `pkg`, `lsp`
+- `crates/kres-lang` — Unified frontend, `emit-x64`, `emit-arm64`, `emit-win64`, `emit-macos-arm64`, `emit-rust`, `--json`/`--manifest`, `test`/`fmt`, `pkg`, `lsp`
 - `selfhost/kresc.kres` — Self-hosting Kres compiler written in Kres
 - `std/` — Zero-libc standard library (`std.math`, `std.hash`, `std.crypto`)
 - `tools/kres_vault.kres` — Self-hosted RFC 8439 ChaCha20 + 256-bit Encrypt-then-MAC CLI vault (`41.8 KB` static W^X)

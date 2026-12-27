@@ -343,7 +343,7 @@ fn main() {
 
     if positional.len() != 2 {
         eprintln!(
-            "Usage: kresc [--json] [--arena-mb <N>] [--target x64|arm64|rust] <input.kres> <output>"
+            "Usage: kresc [--json] [--arena-mb <N>] [--target x64|arm64|win64|macos-arm64|rust] <input.kres> <output>"
         );
         eprintln!("       kresc --manifest [--arena-mb <N>] <input.kres>");
         eprintln!("       kresc test <input.kres>");
@@ -468,6 +468,108 @@ fn main() {
                 );
             }
         }
+        "win64" => {
+            let mut ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    if json_mode {
+                        println!("{}", kres_lang::format_compile_error_json(&e));
+                    } else {
+                        eprintln!("compile error: {e:?}");
+                    }
+                    process::exit(1);
+                }
+            };
+            if let Some(sz) = arena_mb_override {
+                ir.arena_size = sz;
+            }
+            let manifest = kres_lang::manifest_from_ir(&ir);
+            let pe = match kres_lang::emit_win64::emit_win64(&ir) {
+                Ok(b) => b,
+                Err(e) => {
+                    if json_mode {
+                        println!("{}", kres_lang::format_compile_error_json(&e));
+                    } else {
+                        eprintln!("compile error: {e:?}");
+                    }
+                    process::exit(1);
+                }
+            };
+            fs::write(out_path, &pe).unwrap_or_else(|e| {
+                eprintln!("failed to write `{out_path}`: {e}");
+                process::exit(1);
+            });
+            if json_mode {
+                println!(
+                    "{}",
+                    kres_lang::format_compile_ok_json(out_path, pe.len(), &manifest)
+                );
+            } else {
+                eprintln!(
+                    "emitted {} bytes (win64 PE32+) -> {out_path} (fns: {}, max_call_depth: {}, max_stack: {} bytes)",
+                    pe.len(),
+                    ir.stats.fn_count,
+                    ir.stats.max_call_depth,
+                    ir.stats.max_stack_bytes,
+                );
+            }
+        }
+        "macos-arm64" => {
+            let mut ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    if json_mode {
+                        println!("{}", kres_lang::format_compile_error_json(&e));
+                    } else {
+                        eprintln!("compile error: {e:?}");
+                    }
+                    process::exit(1);
+                }
+            };
+            if let Some(sz) = arena_mb_override {
+                ir.arena_size = sz;
+            }
+            let manifest = kres_lang::manifest_from_ir(&ir);
+            let macho = match kres_lang::emit_macos_arm64::emit_macos_arm64(&ir) {
+                Ok(b) => b,
+                Err(e) => {
+                    if json_mode {
+                        println!("{}", kres_lang::format_compile_error_json(&e));
+                    } else {
+                        eprintln!("compile error: {e:?}");
+                    }
+                    process::exit(1);
+                }
+            };
+            fs::write(out_path, &macho).unwrap_or_else(|e| {
+                eprintln!("failed to write `{out_path}`: {e}");
+                process::exit(1);
+            });
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(out_path, fs::Permissions::from_mode(0o755)).unwrap_or_else(
+                    |e| {
+                        eprintln!("failed to chmod `{out_path}`: {e}");
+                        process::exit(1);
+                    },
+                );
+            }
+            if json_mode {
+                println!(
+                    "{}",
+                    kres_lang::format_compile_ok_json(out_path, macho.len(), &manifest)
+                );
+            } else {
+                eprintln!(
+                    "emitted {} bytes (macos-arm64 Mach-O) -> {out_path} (fns: {}, max_call_depth: {}, max_stack: {} bytes)",
+                    macho.len(),
+                    ir.stats.fn_count,
+                    ir.stats.max_call_depth,
+                    ir.stats.max_stack_bytes,
+                );
+            }
+        }
         "rust" => {
             let ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
                 Ok(ir) => ir,
@@ -507,7 +609,7 @@ fn main() {
             }
         }
         other => {
-            eprintln!("unknown target `{other}`; expected `x64`, `arm64`, or `rust`");
+            eprintln!("unknown target `{other}`; expected `x64`, `arm64`, `win64`, `macos-arm64`, or `rust`");
             process::exit(2);
         }
     }

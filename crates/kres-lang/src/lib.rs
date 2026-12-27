@@ -3,7 +3,9 @@
 pub mod ast;
 pub mod checker;
 pub mod emit_arm64;
+pub mod emit_macos_arm64;
 pub mod emit_rust;
+pub mod emit_win64;
 pub mod emit_x64;
 pub mod fmt;
 pub mod ir;
@@ -89,6 +91,18 @@ pub fn compile_to_arm64_elf64(src: &str) -> Result<Vec<u8>, CompileError> {
 pub fn compile_file_to_arm64_elf64(path: &std::path::Path) -> Result<CompileArtifact, CompileError> {
     let ir = compile_file_to_ir(path)?;
     emit_arm64::emit_arm64_elf64(&ir)
+}
+
+/// Compiles `src` directly to a W^X Windows x86-64 PE32+ `.exe` importing `kernel32.dll`.
+pub fn compile_to_win64_pe(src: &str) -> Result<Vec<u8>, CompileError> {
+    let ir = compile_to_ir(src)?;
+    emit_win64::emit_win64(&ir)
+}
+
+/// Compiles `src` directly to an Apple Silicon Mach-O 64-bit binary with SHA-256 ad-hoc `LC_CODE_SIGNATURE`.
+pub fn compile_to_macos_arm64_macho(src: &str) -> Result<Vec<u8>, CompileError> {
+    let ir = compile_to_ir(src)?;
+    emit_macos_arm64::emit_macos_arm64(&ir)
 }
 
 // ============================================================================
