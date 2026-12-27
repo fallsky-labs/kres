@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    BinOp, Case, CaseSlots, CompileError, Expr, FieldType, FnDef, Program, ResourceClass, Stmt,
-    StructDef, ValueType,
+    BinOp, Case, CaseSlots, CompileError, EnumDef, Expr, FieldType, FnDef, Program, ResourceClass,
+    Stmt, StructDef, TestDef, ValueType,
 };
 use crate::ir::{
     ArenaState, CallGraphStats, FnSig, IrExpr, IrFn, IrProgram, IrStmt, MemWidth,
@@ -30,6 +30,7 @@ struct Binding {
     state: BindingState,
     arena_state: ArenaState,
     struct_name: Option<String>,
+    enum_name: Option<String>,
     proven_some: bool,
 }
 
@@ -42,6 +43,7 @@ impl Binding {
             state: BindingState::Active,
             arena_state: ArenaState::Idle,
             struct_name: None,
+            enum_name: None,
             proven_some: false,
         }
     }
@@ -166,6 +168,10 @@ fn type_name(ty: ValueType) -> &'static str {
         ValueType::Sock => "Sock",
         ValueType::Ptr => "Ptr",
         ValueType::Clock => "Clock",
+        ValueType::Slice => "Slice",
+        ValueType::Rng => "Rng",
+        ValueType::Epoll => "Epoll",
+        ValueType::EpollFd => "EpollFd",
     }
 }
 
@@ -309,7 +315,10 @@ fn scan_edges_iterative(
                 Stmt::VerbCall { line, verb, cases, body } => {
                     if verb == "out-num" {
                         local_stack = local_stack.max(48);
-                    } else if verb == "sock-pair" {
+                    } else if verb == "sock-pair"
+                        || verb == "epoll-add"
+                        || verb == "epoll-wait"
+                    {
                         local_stack = local_stack.max(16);
                     } else if verb == "zong-swap" || verb == "kingwen-step" {
                         local_stack = local_stack.max(8);
@@ -354,6 +363,17 @@ fn scan_edges_iterative(
                     worklist.push(then_body.as_slice());
                     worklist.push(else_body.as_slice());
                 }
+                Stmt::Match { subject, arms, .. } => {
+                    collect_expr_edges(subject, fn_index, &mut edges)?;
+                    local_stack = local_stack.max(expr_stack_depth(subject));
+                    for arm in arms {
+                        worklist.push(arm.body.as_slice());
+                    }
+                }
+                Stmt::Assert { expr, .. } => {
+                    collect_expr_edges(expr, fn_index, &mut edges)?;
+                    local_stack = local_stack.max(expr_stack_depth(expr));
+                }
                 Stmt::Abort { .. } | Stmt::Break { .. } => {}
             }
         }
@@ -366,12 +386,13 @@ const fn cap_ring(ty: ValueType) -> u8 {
     match ty {
         ValueType::Fuel => 0,
         ValueType::Arena | ValueType::PingPongArena | ValueType::FixedPool => 1,
-        ValueType::Net | ValueType::Transport => 3,
+        ValueType::Net | ValueType::Transport | ValueType::Epoll => 3,
         ValueType::Fs
         | ValueType::Args
         | ValueType::Stdout
         | ValueType::Process
         | ValueType::Clock
+        | ValueType::Rng
         | ValueType::BlockStore
         | ValueType::Logger
         | ValueType::Controller => 2,
@@ -545,6 +566,8 @@ struct Checker {
     fn_sigs: BTreeMap<String, FnSig>,
     fn_extra_via: BTreeMap<String, Vec<ValueType>>,
     structs: BTreeMap<String, StructDef>,
+    enums: BTreeMap<String, EnumDef>,
+    test_label: Option<String>,
 }
 
 fn field_width(ty: FieldType) -> MemWidth {
@@ -575,12 +598,23 @@ impl Checker {
         match expr {
             Expr::Int(n) => Ok((IrExpr::Int(*n), ValueType::U64)),
             Expr::Str(b) => Ok((IrExpr::Str(b.clone()), ValueType::Bytes)),
-            Expr::Field { .. } => Err(CompileError::TypeMismatch {
-                line,
-                case: Case::Genitive,
-                expected: "value expression (use `get-field` for struct fields)",
-                found: "field access".into(),
-            }),
+            Expr::Field { base, field } => {
+                if let Some(en) = self.enums.get(base) {
+                    let var = en.find_variant(field).ok_or_else(|| CompileError::UnknownVariant {
+                        line,
+                        enum_name: base.clone(),
+                        variant: field.clone(),
+                    })?;
+                    Ok((IrExpr::Int(var.tag), ValueType::U64))
+                } else {
+                    Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "enum variant or value expression (use `get-field` for struct fields)",
+                        found: format!("{base}.{field}"),
+                    })
+                }
+            }
             Expr::Ident(name) => {
                 let b = scope.get_checked(name, line, true)?;
                 Ok((
@@ -1054,6 +1088,122 @@ impl Checker {
                         else_body: ir_else,
                     });
                 }
+                Stmt::Match {
+                    line,
+                    subject,
+                    arms,
+                } => {
+                    let (ir_subj, st) = self.check_expr(scope, subject, *line)?;
+                    if st != ValueType::U64 {
+                        return Err(CompileError::TypeMismatch {
+                            line: *line,
+                            case: Case::Genitive,
+                            expected: "enum value (U64)",
+                            found: format!("{st:?}"),
+                        });
+                    }
+
+                    let mut enum_name = self.infer_enum_name(scope, subject);
+                    if enum_name.is_none() {
+                        enum_name = arms.iter().find_map(|a| a.enum_name.clone());
+                    }
+                    let enum_name = enum_name.ok_or_else(|| CompileError::UnknownEnum {
+                        line: *line,
+                        name: "<inferred>".into(),
+                    })?;
+                    let enum_def = self
+                        .enums
+                        .get(&enum_name)
+                        .ok_or_else(|| CompileError::UnknownEnum {
+                            line: *line,
+                            name: enum_name.clone(),
+                        })?;
+
+                    let mut covered = BTreeSet::new();
+                    let mut ir_arms = Vec::with_capacity(arms.len());
+                    for arm in arms {
+                        if let Some(ref arm_en) = arm.enum_name {
+                            if arm_en != &enum_name {
+                                return Err(CompileError::TypeMismatch {
+                                    line: arm.line,
+                                    case: Case::Genitive,
+                                    expected: "matching enum type",
+                                    found: format!("{arm_en} (expected {enum_name})"),
+                                });
+                            }
+                        }
+                        let variant = enum_def.find_variant(&arm.variant).ok_or_else(|| {
+                            CompileError::UnknownVariant {
+                                line: arm.line,
+                                enum_name: enum_name.clone(),
+                                variant: arm.variant.clone(),
+                            }
+                        })?;
+                        if !covered.insert(variant.name.clone()) {
+                            return Err(CompileError::DuplicateMatchArm {
+                                line: arm.line,
+                                enum_name: enum_name.clone(),
+                                variant: variant.name.clone(),
+                            });
+                        }
+
+                        let mut arm_scope = scope.clone();
+                        let ir_body = self.check_stmts(&arm.body, &mut arm_scope, true, in_loop)?;
+                        for (name, orig_b) in &scope.bindings {
+                            if orig_b.class == ResourceClass::Live
+                                && orig_b.state == BindingState::Active
+                                && arm_scope.bindings.get(name).map(|b| b.state)
+                                    == Some(BindingState::Consumed)
+                            {
+                                return Err(CompileError::ConditionalLiveConsume {
+                                    line: arm.line,
+                                    name: name.clone(),
+                                });
+                            }
+                        }
+                        check_new_live_cleanup(&arm_scope, scope)?;
+                        ir_arms.push((variant.tag, ir_body));
+                    }
+
+                    let missing: Vec<String> = enum_def
+                        .variants
+                        .iter()
+                        .filter(|v| !covered.contains(&v.name))
+                        .map(|v| v.name.clone())
+                        .collect();
+                    if !missing.is_empty() {
+                        return Err(CompileError::NonExhaustiveMatch {
+                            line: *line,
+                            enum_name,
+                            missing,
+                        });
+                    }
+
+                    out.push(IrStmt::Match {
+                        subject: ir_subj,
+                        arms: ir_arms,
+                    });
+                }
+                Stmt::Assert { line, expr } => {
+                    let (ir_expr, et) = self.check_expr(scope, expr, *line)?;
+                    if et != ValueType::U64 {
+                        return Err(CompileError::TypeMismatch {
+                            line: *line,
+                            case: Case::Genitive,
+                            expected: "U64 assertion condition",
+                            found: format!("{et:?}"),
+                        });
+                    }
+                    let label = self
+                        .test_label
+                        .clone()
+                        .unwrap_or_else(|| "assert".to_string());
+                    out.push(IrStmt::Assert {
+                        line: *line,
+                        label,
+                        expr: ir_expr,
+                    });
+                }
                 Stmt::VerbCall {
                     line,
                     verb,
@@ -1453,6 +1603,14 @@ impl Checker {
                         found: "Sock".into(),
                     });
                 }
+                if b.ty == ValueType::EpollFd {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Accusative,
+                        expected: "non-EpollFd live resource (use close-epoll)",
+                        found: "EpollFd".into(),
+                    });
+                }
                 scope.bindings.get_mut(target).expect("exists").state = BindingState::Consumed;
                 Ok(IrStmt::SealClose {
                     target: target.to_string(),
@@ -1828,11 +1986,8 @@ impl Checker {
             }
             "set-val" => {
                 forbid_cases(cases, line, verb, &[Case::Genitive, Case::Dative])?;
-                let (val, vt) = self.check_expr(
-                    scope,
-                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
-                    line,
-                )?;
+                let gen_expr = req_expr(&cases.genitive, line, verb, Case::Genitive)?;
+                let (val, vt) = self.check_expr(scope, gen_expr, line)?;
                 let is_proven_opt = matches!(&val, IrExpr::Var { name, ty: ValueType::OptRaw }
                     if scope.bindings.get(name).is_some_and(|b| b.proven_some));
                 if vt != ValueType::U64 && !is_proven_opt {
@@ -1845,6 +2000,10 @@ impl Checker {
                 }
                 let out = req(&cases.dative, line, verb, Case::Dative)?;
                 let is_new = self.bind_or_get_u64(scope, out, line)?;
+                let enum_hint = self.infer_enum_name(scope, gen_expr);
+                if let Some(b) = scope.bindings.get_mut(out) {
+                    b.enum_name = enum_hint;
+                }
                 Ok(IrStmt::SetVal {
                     val,
                     out: out.to_string(),
@@ -2088,6 +2247,7 @@ impl Checker {
                         state: BindingState::Active,
                         arena_state: ArenaState::Idle,
                         struct_name: Some(struct_name.clone()),
+                        enum_name: None,
                         proven_some: false,
                     },
                 )?;
@@ -3180,6 +3340,369 @@ impl Checker {
                     sock: sock.to_string(),
                 })
             }
+            "slice-new" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Locative,
+                        Case::Genitive,
+                        Case::AblativeFrom,
+                        Case::AblativeAgainst,
+                        Case::Dative,
+                    ],
+                )?;
+                if let Some(arena) = &cases.locative {
+                    scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                }
+                let ptr_expr = cases
+                    .genitive
+                    .as_ref()
+                    .or(cases.from.as_ref())
+                    .ok_or_else(|| CompileError::MissingCase {
+                        line,
+                        verb: verb.to_string(),
+                        case: Case::Genitive,
+                    })?;
+                let (ptr, pt) = self.check_expr(scope, ptr_expr, line)?;
+                let (len, lt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                    line,
+                )?;
+                if !matches!(pt, ValueType::U64 | ValueType::Ptr) || lt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64/Ptr and U64",
+                        found: format!("{pt:?}, {lt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Raw, ValueType::Slice),
+                )?;
+                Ok(IrStmt::SliceNew {
+                    arena: cases.locative.clone(),
+                    ptr,
+                    len,
+                    out: out.to_string(),
+                })
+            }
+            "slice-len" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Dative])?;
+                let (s_ir, st) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                let IrExpr::Var { name: slice, .. } = s_ir else {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "Slice",
+                        found: format!("{st:?}"),
+                    });
+                };
+                scope.expect_type(&slice, line, Case::Genitive, ValueType::Slice, false, false)?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::SliceLen {
+                    slice,
+                    out: out.to_string(),
+                })
+            }
+            "slice-get-u8" | "slice-get-u32" | "slice-get-u64" => {
+                let width = match verb {
+                    "slice-get-u8" => MemWidth::U8,
+                    "slice-get-u32" => MemWidth::U32,
+                    "slice-get-u64" => MemWidth::U64,
+                    _ => unreachable!(),
+                };
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Locative,
+                        Case::Genitive,
+                        Case::AblativeFrom,
+                        Case::AblativeAgainst,
+                        Case::Dative,
+                    ],
+                )?;
+                if let Some(arena) = &cases.locative {
+                    scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                }
+                let s_expr = cases
+                    .genitive
+                    .as_ref()
+                    .or(cases.from.as_ref())
+                    .ok_or_else(|| CompileError::MissingCase {
+                        line,
+                        verb: verb.to_string(),
+                        case: Case::Genitive,
+                    })?;
+                let (s_ir, st) = self.check_expr(scope, s_expr, line)?;
+                let IrExpr::Var { name: slice, .. } = s_ir else {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "Slice",
+                        found: format!("{st:?}"),
+                    });
+                };
+                scope.expect_type(&slice, line, Case::Genitive, ValueType::Slice, false, false)?;
+                let (idx, it) = self.check_expr(
+                    scope,
+                    req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                    line,
+                )?;
+                if it != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::AblativeAgainst,
+                        expected: "U64 index",
+                        found: format!("{it:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::SliceGet {
+                    width,
+                    arena: cases.locative.clone(),
+                    slice,
+                    idx,
+                    out: out.to_string(),
+                })
+            }
+            "slice-set-u8" | "slice-set-u32" | "slice-set-u64" => {
+                let width = match verb {
+                    "slice-set-u8" => MemWidth::U8,
+                    "slice-set-u32" => MemWidth::U32,
+                    "slice-set-u64" => MemWidth::U64,
+                    _ => unreachable!(),
+                };
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Locative,
+                        Case::Accusative,
+                        Case::AblativeAgainst,
+                        Case::Genitive,
+                    ],
+                )?;
+                if let Some(arena) = &cases.locative {
+                    scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                }
+                let slice = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(slice, line, Case::Accusative, ValueType::Slice, false, false)?;
+                let (idx, it) = self.check_expr(
+                    scope,
+                    req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                    line,
+                )?;
+                if it != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::AblativeAgainst,
+                        expected: "U64 index",
+                        found: format!("{it:?}"),
+                    });
+                }
+                let (val, vt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if vt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{vt:?}"),
+                    });
+                }
+                Ok(IrStmt::SliceSet {
+                    width,
+                    arena: cases.locative.clone(),
+                    slice: slice.to_string(),
+                    idx,
+                    val,
+                })
+            }
+            "rand-bytes" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Locative,
+                        Case::Genitive,
+                        Case::AblativeFrom,
+                        Case::AblativeAgainst,
+                        Case::Instrumental,
+                    ],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let ptr_expr = cases
+                    .genitive
+                    .as_ref()
+                    .or(cases.from.as_ref())
+                    .ok_or_else(|| CompileError::MissingCase {
+                        line,
+                        verb: verb.to_string(),
+                        case: Case::Genitive,
+                    })?;
+                let (ptr, pt) = self.check_expr(scope, ptr_expr, line)?;
+                let (len, lt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                    line,
+                )?;
+                if !matches!(pt, ValueType::U64 | ValueType::Ptr) || lt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64/Ptr and U64",
+                        found: format!("{pt:?}, {lt:?}"),
+                    });
+                }
+                let rng = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(rng, line, Case::Instrumental, ValueType::Rng, true, false)?;
+                Ok(IrStmt::RandBytes {
+                    arena: arena.to_string(),
+                    rng: rng.to_string(),
+                    ptr,
+                    len,
+                })
+            }
+            "epoll-create" => {
+                forbid_cases(cases, line, verb, &[Case::Instrumental, Case::Dative])?;
+                let cap = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                self.expect_epoll_cap(scope, cap, line)?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::EpollFd),
+                )?;
+                Ok(IrStmt::EpollCreate {
+                    cap: cap.to_string(),
+                    out: out.to_string(),
+                })
+            }
+            "epoll-add" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Accusative,
+                        Case::Genitive,
+                        Case::AblativeAgainst,
+                        Case::Instrumental,
+                    ],
+                )?;
+                let ep = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(ep, line, Case::Accusative, ValueType::EpollFd, false, false)?;
+                let (fd_ir, ft) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                let IrExpr::Var { name: fd, .. } = fd_ir else {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "Sock or Fd",
+                        found: format!("{ft:?}"),
+                    });
+                };
+                if !matches!(ft, ValueType::Sock | ValueType::Fd) {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "Sock or Fd",
+                        found: format!("{ft:?}"),
+                    });
+                }
+                let (events, et) = self.check_expr(
+                    scope,
+                    req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                    line,
+                )?;
+                if et != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::AblativeAgainst,
+                        expected: "U64 events bitmask",
+                        found: format!("{et:?}"),
+                    });
+                }
+                let cap = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                self.expect_epoll_cap(scope, cap, line)?;
+                Ok(IrStmt::EpollAdd {
+                    cap: cap.to_string(),
+                    ep: ep.to_string(),
+                    fd,
+                    events,
+                })
+            }
+            "epoll-wait" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Accusative,
+                        Case::Genitive,
+                        Case::Instrumental,
+                        Case::Dative,
+                    ],
+                )?;
+                let ep = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(ep, line, Case::Accusative, ValueType::EpollFd, false, false)?;
+                let (timeout_ms, tt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if tt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64 timeout_ms",
+                        found: format!("{tt:?}"),
+                    });
+                }
+                let cap = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                self.expect_epoll_cap(scope, cap, line)?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::EpollWait {
+                    cap: cap.to_string(),
+                    ep: ep.to_string(),
+                    timeout_ms,
+                    out: out.to_string(),
+                })
+            }
+            "close-epoll" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Instrumental])?;
+                let ep = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(ep, line, Case::Accusative, ValueType::EpollFd, false, false)?;
+                let cap = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                self.expect_epoll_cap(scope, cap, line)?;
+                scope.bindings.get_mut(ep).expect("exists").state = BindingState::Consumed;
+                Ok(IrStmt::CloseEpoll {
+                    cap: cap.to_string(),
+                    ep: ep.to_string(),
+                })
+            }
             "wipe-live" => {
                 forbid_cases(cases, line, verb, &[Case::Accusative])?;
                 let target = req(&cases.accusative, line, verb, Case::Accusative)?;
@@ -3206,6 +3729,14 @@ impl Checker {
                         case: Case::Accusative,
                         expected: "non-Sock live resource (use close-sock)",
                         found: "Sock".into(),
+                    });
+                }
+                if b.ty == ValueType::EpollFd {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Accusative,
+                        expected: "non-EpollFd live resource (use close-epoll)",
+                        found: "EpollFd".into(),
                     });
                 }
                 scope.bindings.get_mut(target).expect("exists").state = BindingState::Consumed;
@@ -3397,11 +3928,47 @@ impl Checker {
             body: ir_body,
         })
     }
+
+    fn infer_enum_name(&self, scope: &Scope, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Field { base, .. } if self.enums.contains_key(base) => Some(base.clone()),
+            Expr::Ident(name) => scope.bindings.get(name).and_then(|b| b.enum_name.clone()),
+            _ => None,
+        }
+    }
+
+    fn expect_epoll_cap(
+        &self,
+        scope: &Scope,
+        name: &str,
+        line: usize,
+    ) -> Result<(), CompileError> {
+        let b = scope.get_checked(name, line, false)?;
+        if b.class != ResourceClass::Cap {
+            return Err(CompileError::TypeMismatch {
+                line,
+                case: Case::Instrumental,
+                expected: "cap Epoll or cap Net",
+                found: format!("{:?} {:?}", b.class, b.ty),
+            });
+        }
+        if !matches!(b.ty, ValueType::Epoll | ValueType::Net) {
+            return Err(CompileError::TypeMismatch {
+                line,
+                case: Case::Instrumental,
+                expected: "Epoll or Net",
+                found: format!("{:?}", b.ty),
+            });
+        }
+        Ok(())
+    }
 }
 
-pub fn check_and_lower(prog: &Program) -> Result<IrProgram, CompileError> {
-    let (stats, fn_rings) = verify_acyclic_call_graph(prog)?;
-
+fn build_checker(
+    prog: &Program,
+    fn_rings: &[u8],
+    test_label: Option<String>,
+) -> Result<Checker, CompileError> {
     let mut structs = BTreeMap::new();
     for s in &prog.structs {
         if structs.contains_key(&s.name) {
@@ -3411,6 +3978,17 @@ pub fn check_and_lower(prog: &Program) -> Result<IrProgram, CompileError> {
             });
         }
         structs.insert(s.name.clone(), s.clone());
+    }
+
+    let mut enums = BTreeMap::new();
+    for e in &prog.enums {
+        if enums.contains_key(&e.name) {
+            return Err(CompileError::DuplicateEnum {
+                line: e.line,
+                name: e.name.clone(),
+            });
+        }
+        enums.insert(e.name.clone(), e.clone());
     }
 
     let mut fn_sigs = BTreeMap::new();
@@ -3437,11 +4015,18 @@ pub fn check_and_lower(prog: &Program) -> Result<IrProgram, CompileError> {
         }
     }
 
-    let checker = Checker {
+    Ok(Checker {
         fn_sigs,
         fn_extra_via,
         structs,
-    };
+        enums,
+        test_label,
+    })
+}
+
+pub fn check_and_lower(prog: &Program) -> Result<IrProgram, CompileError> {
+    let (stats, fn_rings) = verify_acyclic_call_graph(prog)?;
+    let checker = build_checker(prog, &fn_rings, None)?;
 
     let mut entry_scope = Scope::default();
     for d in &prog.decls {
@@ -3461,7 +4046,54 @@ pub fn check_and_lower(prog: &Program) -> Result<IrProgram, CompileError> {
 
     Ok(IrProgram {
         structs: prog.structs.clone(),
+        enums: prog.enums.clone(),
         decls: prog.decls.clone(),
+        fns: ir_fns,
+        stmts: ir_stmts,
+        stats,
+    })
+}
+
+/// Lowers a single `test "name" { ... }` block against `prog`'s types and functions.
+pub fn check_test_def(prog: &Program, test: &TestDef) -> Result<IrProgram, CompileError> {
+    let synthetic = Program {
+        uses: Vec::new(),
+        structs: prog.structs.clone(),
+        enums: prog.enums.clone(),
+        decls: test.decls.clone(),
+        fns: prog.fns.clone(),
+        tests: Vec::new(),
+        stmts: test.body.clone(),
+    };
+    let (stats, fn_rings) = verify_acyclic_call_graph(&synthetic)?;
+    let checker = build_checker(&synthetic, &fn_rings, Some(test.name.clone()))?;
+
+    let mut decls = Vec::new();
+    let mut entry_scope = Scope::default();
+    let test_decl_names: BTreeSet<&str> = test.decls.iter().map(|d| d.name.as_str()).collect();
+    for d in &prog.decls {
+        if d.class == ResourceClass::Cap && !test_decl_names.contains(d.name.as_str()) {
+            entry_scope.insert_new(d.name.clone(), Binding::simple(d.line, d.class, d.ty))?;
+            decls.push(d.clone());
+        }
+    }
+    for d in &test.decls {
+        entry_scope.insert_new(d.name.clone(), Binding::simple(d.line, d.class, d.ty))?;
+        decls.push(d.clone());
+    }
+
+    let mut ir_fns = Vec::with_capacity(prog.fns.len());
+    for f in &prog.fns {
+        ir_fns.push(checker.check_fn_def(f)?);
+    }
+
+    let ir_stmts = checker.check_stmts(&test.body, &mut entry_scope, false, false)?;
+    entry_scope.check_live_cleanup()?;
+
+    Ok(IrProgram {
+        structs: prog.structs.clone(),
+        enums: prog.enums.clone(),
+        decls,
         fns: ir_fns,
         stmts: ir_stmts,
         stats,

@@ -4470,6 +4470,150 @@ unwrap-fd !opt_in to in_fd
 read-fd !in_fd in arena of src_buf against 262144 via fs to src_len
 close-fd !in_fd via fs
 if src_len >= 262144 { abort }
+
+// Expand `use "rel/path.kres"` directives (bounded 8-pass DAG expansion)
+alloc-slab in arena of 262144 to exp_buf
+alloc-slab in arena of 65536  to imp_buf
+alloc-slab in arena of 512    to use_path_buf
+set-val of 0 to dir_len
+set-val of 0 to dpi
+looping fuel of 512 {
+    load-u8 in arena of (in_path + dpi) to dch
+    if dch == 0 { break }
+    if dch == 47 {
+        set-val of (dpi + 1) to dir_len
+    }
+    add-val !dpi of 1
+}
+
+set-val of 0 to use_pass
+looping fuel of 8 {
+    set-val of 0 to found_use
+    set-val of 0 to si
+    set-val of 0 to ei
+    looping fuel of 262144 {
+        if si >= src_len { break }
+        // Find end of current line
+        set-val of si to line_start
+        set-val of si to le
+        looping fuel of 262144 {
+            if le >= src_len { break }
+            load-u8 in arena of (src_buf + le) to lch
+            if lch == 10 { break }
+            add-val !le of 1
+        }
+        // Skip leading spaces/tabs on line
+        set-val of line_start to p
+        looping fuel of 256 {
+            if p >= le { break }
+            load-u8 in arena of (src_buf + p) to pch
+            if pch == 32 {
+                add-val !p of 1
+            } else {
+                if pch == 9 {
+                    add-val !p of 1
+                } else {
+                    break
+                }
+            }
+        }
+        // Match `use "` (117, 115, 101, 32, 34)
+        set-val of 0 to is_use
+        if (p + 6) <= le {
+            load-u8 in arena of (src_buf + p)       to u0
+            load-u8 in arena of (src_buf + (p + 1)) to u1
+            load-u8 in arena of (src_buf + (p + 2)) to u2
+            load-u8 in arena of (src_buf + (p + 3)) to u3
+            load-u8 in arena of (src_buf + (p + 4)) to u4
+            if u0 == 117 {
+                if u1 == 115 {
+                    if u2 == 101 {
+                        if u3 == 32 {
+                            if u4 == 34 {
+                                set-val of 1 to is_use
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if is_use == 1 {
+            set-val of 1 to found_use
+            // Copy directory prefix of `in_path`
+            set-val of 0 to upi
+            looping fuel of dir_len {
+                load-u8 in arena of (in_path + upi) to pch2
+                store-u8 in arena from (use_path_buf + upi) of pch2
+                add-val !upi of 1
+            }
+            // Copy quoted relative path up to closing `"` (34)
+            set-val of (p + 5) to qp
+            looping fuel of 256 {
+                if qp >= le { break }
+                load-u8 in arena of (src_buf + qp) to qch
+                if qch == 34 { break }
+                if upi >= 510 { abort }
+                store-u8 in arena from (use_path_buf + upi) of qch
+                add-val !upi of 1
+                add-val !qp of 1
+            }
+            store-u8 in arena from (use_path_buf + upi) of 0
+            try-open-read of use_path_buf via fs to opt_imp
+            if no opt_imp {
+                out-write of "kresc: error: imported module not found\n" via stdout
+                seal-exit of 1 via proc
+            }
+            unwrap-fd !opt_imp to imp_fd
+            read-fd !imp_fd in arena of imp_buf against 65536 via fs to imp_len
+            close-fd !imp_fd via fs
+            if (ei + imp_len + 1) >= 262144 { abort }
+            set-val of 0 to ii
+            looping fuel of imp_len {
+                load-u8 in arena of (imp_buf + ii) to ib
+                store-u8 in arena from (exp_buf + ei) of ib
+                add-val !ei of 1
+                add-val !ii of 1
+            }
+            store-u8 in arena from (exp_buf + ei) of 10
+            add-val !ei of 1
+        } else {
+            // Copy original line verbatim (+ newline if present)
+            set-val of (le - line_start) to copy_len
+            if le < src_len {
+                add-val !copy_len of 1
+            }
+            if (ei + copy_len) >= 262144 { abort }
+            set-val of 0 to ci
+            looping fuel of copy_len {
+                load-u8 in arena of (src_buf + (line_start + ci)) to cb
+                store-u8 in arena from (exp_buf + ei) of cb
+                add-val !ei of 1
+                add-val !ci of 1
+            }
+        }
+        if le < src_len {
+            set-val of (le + 1) to si
+        } else {
+            set-val of src_len to si
+        }
+    }
+    if found_use == 0 {
+        break
+    }
+    if use_pass == 7 {
+        out-write of "kresc: error: import depth limit exceeded (possible cycle)\n" via stdout
+        seal-exit of 1 via proc
+    }
+    set-val of 0 to wi
+    looping fuel of ei {
+        load-u8 in arena of (exp_buf + wi) to wb
+        store-u8 in arena from (src_buf + wi) of wb
+        add-val !wi of 1
+    }
+    set-val of ei to src_len
+    add-val !use_pass of 1
+}
+
 store-u64 in arena from (ctx + 8) of src_len
 
 // Pre-scan `def-fn` declarations so forward calls work

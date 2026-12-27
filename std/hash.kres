@@ -1,0 +1,67 @@
+// std/hash.kres — Zero-libc ring 0/1 hashing and constant-time equality helpers.
+
+// One FNV-1a 64-bit step (wrapping via 32-bit safe reduction when using standard primes,
+// or pure 32-bit FNV-1a prime 16777619 modulo 2^32 so checked arithmetic never overflows).
+def-fn fnv1a-step ring 0 from h against byte to out {
+    set-val of (((h ^ (byte & 0xFF)) * 16777619) & 0xFFFFFFFF) to out
+}
+
+// Rolling polynomial hash over `len` bytes in arena starting at `ptr`.
+def-fn rolling-hash-buf ring 1 from ptr against len in arena : Arena fuel : Fuel to out {
+    set-val of 2166136261 to h
+    set-val of 0 to i
+    looping fuel of len {
+        load-u8 in arena of (ptr + i) to b
+        fnv1a-step from h against b to h
+        add-val !i of 1
+    }
+    set-val of h to out
+}
+
+// Constant-time byte comparison over two arena buffers of equal length `len`.
+// Expects `a_ptr` in `from`, `b_ptr` in `against`, and `len` in `!len_inout` (preserved).
+// Returns 1 if equal, 0 otherwise, without early exit.
+def-fn ct-eq-bytes ring 1 from a_ptr against b_ptr !len_io in arena : Arena fuel : Fuel to eq {
+    set-val of 0 to acc
+    set-val of 0 to i
+    looping fuel of len_io {
+        load-u8 in arena of (a_ptr + i) to ba
+        load-u8 in arena of (b_ptr + i) to bb
+        set-val of (acc | (ba ^ bb)) to acc
+        add-val !i of 1
+    }
+    if acc == 0 {
+        set-val of 1 to eq
+    } else {
+        set-val of 0 to eq
+    }
+}
+
+test "fnv1a-step determinism" {
+    set-val of 2166136261 to h0
+    fnv1a-step from h0 against 65 to h1
+    fnv1a-step from h1 against 66 to h2
+    assert h1 == 3289118412
+    assert h2 != h1
+    fnv1a-step from h0 against 65 to h1b
+    assert h1 == h1b
+}
+
+test "rolling-hash-buf and ct-eq-bytes" {
+    cap arena : Arena
+    cap fuel : Fuel
+    set-fuel !fuel of 100
+    str-copy in arena of "kres" to p1
+    str-copy in arena of "kres" to p2
+    str-copy in arena of "krez" to p3
+    rolling-hash-buf from p1 against 4 in arena fuel to h1
+    rolling-hash-buf from p2 against 4 in arena fuel to h2
+    rolling-hash-buf from p3 against 4 in arena fuel to h3
+    assert h1 == h2
+    assert h1 != h3
+    set-val of 4 to n
+    ct-eq-bytes from p1 against p2 !n in arena fuel to eq1
+    ct-eq-bytes from p1 against p3 !n in arena fuel to eq2
+    assert eq1 == 1
+    assert eq2 == 0
+}

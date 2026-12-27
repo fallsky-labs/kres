@@ -22,6 +22,7 @@ pub enum TokenKind {
     Pipe,
     Caret,
     EqEq,
+    FatArrow,
     NotEq,
     Lt,
     Le,
@@ -69,6 +70,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             }
             b'=' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
                 out.push(Token { kind: TokenKind::EqEq, line });
+                i += 2;
+            }
+            b'=' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                out.push(Token { kind: TokenKind::FatArrow, line });
                 i += 2;
             }
             b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {

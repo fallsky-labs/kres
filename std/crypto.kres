@@ -1,0 +1,77 @@
+// std/crypto.kres — Zero-libc RFC 8439 ChaCha20 32-bit helpers (overflow-safe).
+
+// Exact 32-bit left rotation by 16 bits without overflow.
+def-fn rotl32_16 ring 0 of x to out {
+    set-val of (x & 0xFFFFFFFF) to v
+    set-val of (((v & 0xFFFF) * 65536) | (v / 65536)) to out
+}
+
+// Exact 32-bit left rotation by 12 bits without overflow.
+def-fn rotl32_12 ring 0 of x to out {
+    set-val of (x & 0xFFFFFFFF) to v
+    set-val of (((v & 0xFFFFF) * 4096) | (v / 1048576)) to out
+}
+
+// Exact 32-bit left rotation by 8 bits without overflow.
+def-fn rotl32_8 ring 0 of x to out {
+    set-val of (x & 0xFFFFFFFF) to v
+    set-val of (((v & 0xFFFFFF) * 256) | (v / 16777216)) to out
+}
+
+// Exact 32-bit left rotation by 7 bits without overflow.
+def-fn rotl32_7 ring 0 of x to out {
+    set-val of (x & 0xFFFFFFFF) to v
+    set-val of (((v & 0x1FFFFFF) * 128) | (v / 33554432)) to out
+}
+
+// ChaCha20 quarter-round operating in-place on 4 consecutive u32 state words at `ptr`.
+// Updates (a, b, c, d) at byte offsets (0, 4, 8, 12) from `ptr`.
+def-fn chacha-qround ring 1 of ptr in arena : Arena {
+    load-u32 in arena of (ptr + 0) to a
+    load-u32 in arena of (ptr + 4) to b
+    load-u32 in arena of (ptr + 8) to c
+    load-u32 in arena of (ptr + 12) to d
+
+    set-val of ((a + b) & 0xFFFFFFFF) to a
+    rotl32_16 of (d ^ a) to d
+
+    set-val of ((c + d) & 0xFFFFFFFF) to c
+    rotl32_12 of (b ^ c) to b
+
+    set-val of ((a + b) & 0xFFFFFFFF) to a
+    rotl32_8 of (d ^ a) to d
+
+    set-val of ((c + d) & 0xFFFFFFFF) to c
+    rotl32_7 of (b ^ c) to b
+
+    store-u32 in arena from (ptr + 0) of a
+    store-u32 in arena from (ptr + 4) of b
+    store-u32 in arena from (ptr + 8) of c
+    store-u32 in arena from (ptr + 12) of d
+}
+
+// Initializes the 4 RFC 8439 "expand 32-byte k" constant words at `state_ptr + 0..16`.
+def-fn chacha-init-constants ring 1 of state_ptr in arena : Arena {
+    store-u32 in arena from (state_ptr + 0) of 0x61707865
+    store-u32 in arena from (state_ptr + 4) of 0x3320646e
+    store-u32 in arena from (state_ptr + 8) of 0x79622d32
+    store-u32 in arena from (state_ptr + 12) of 0x6b206574
+}
+
+test "chacha20 quarter round matches RFC 8439 section 2.1.1" {
+    cap arena : Arena
+    alloc-slab in arena of 16 to q
+    store-u32 in arena from (q + 0) of 0x11111111
+    store-u32 in arena from (q + 4) of 0x01020304
+    store-u32 in arena from (q + 8) of 0x9b8d6f43
+    store-u32 in arena from (q + 12) of 0x01234567
+    chacha-qround of q in arena
+    load-u32 in arena of (q + 0) to a
+    load-u32 in arena of (q + 4) to b
+    load-u32 in arena of (q + 8) to c
+    load-u32 in arena of (q + 12) to d
+    assert a == 0xea2a92f4
+    assert b == 0xcb1cf8ce
+    assert c == 0x4581472e
+    assert d == 0x5881c4bb
+}

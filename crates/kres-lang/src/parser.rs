@@ -3,8 +3,9 @@
 use std::collections::BTreeSet;
 
 use crate::ast::{
-    BinOp, Case, CaseSlots, CompileError, Decl, Expr, FieldType, FnDef, FnParams, Program,
-    ResourceClass, RoleArg, Stmt, StructDef, StructField, ValueType,
+    BinOp, Case, CaseSlots, CompileError, Decl, EnumDef, EnumVariant, Expr, FieldType, FnDef,
+    FnParams, MatchArm, Program, ResourceClass, RoleArg, Stmt, StructDef, StructField, TestDef,
+    UseDecl, ValueType,
 };
 use crate::lexer::{tokenize, Token, TokenKind};
 
@@ -82,6 +83,19 @@ pub const BUILTIN_VERBS: &[&str] = &[
     "sock-recv",
     "close-sock",
     "clock-ns",
+    "slice-new",
+    "slice-len",
+    "slice-get-u8",
+    "slice-get-u32",
+    "slice-get-u64",
+    "slice-set-u8",
+    "slice-set-u32",
+    "slice-set-u64",
+    "rand-bytes",
+    "epoll-create",
+    "epoll-add",
+    "epoll-wait",
+    "close-epoll",
     "wipe-live",
     "out-write",
     "out-num",
@@ -108,14 +122,87 @@ fn build_verb_table(tokens: &[Token]) -> BTreeSet<String> {
 }
 
 pub fn parse_program(src: &str) -> Result<Program, CompileError> {
+    parse_program_with_extra_verbs(src, &BTreeSet::new())
+}
+
+pub fn parse_program_with_extra_verbs(
+    src: &str,
+    extra_verbs: &BTreeSet<String>,
+) -> Result<Program, CompileError> {
     let tokens = tokenize(src)?;
-    let verbs = build_verb_table(&tokens);
+    let mut verbs = build_verb_table(&tokens);
+    verbs.extend(extra_verbs.iter().cloned());
     let mut parser = Parser {
         tokens,
         pos: 0,
         verbs,
     };
     parser.parse_program()
+}
+
+/// Lightweight token scan extracting only top-level `use` declarations so callers
+/// can resolve imported verb names before full statement parsing.
+pub fn scan_uses(src: &str) -> Result<Vec<UseDecl>, CompileError> {
+    let tokens = tokenize(src)?;
+    let mut uses = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let TokenKind::Ident(w) = &tokens[i].kind {
+            if w == "use" {
+                let line = tokens[i].line;
+                if let Some(tok) = tokens.get(i + 1) {
+                    match &tok.kind {
+                        TokenKind::Str(bytes) => {
+                            let path = String::from_utf8(bytes.clone()).map_err(|_| {
+                                CompileError::Parse {
+                                    line: tok.line,
+                                    msg: "import path must be valid UTF-8".into(),
+                                }
+                            })?;
+                            uses.push(UseDecl {
+                                line,
+                                path,
+                                is_std: false,
+                            });
+                            i += 2;
+                            continue;
+                        }
+                        TokenKind::Ident(root) if root == "std" => {
+                            let mut j = i + 2;
+                            let mut parts = Vec::new();
+                            while matches!(
+                                tokens.get(j).map(|t| &t.kind),
+                                Some(TokenKind::Dot)
+                            ) {
+                                if let Some(Token {
+                                    kind: TokenKind::Ident(seg),
+                                    ..
+                                }) = tokens.get(j + 1)
+                                {
+                                    parts.push(seg.clone());
+                                    j += 2;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if !parts.is_empty() {
+                                uses.push(UseDecl {
+                                    line,
+                                    path: parts.join("."),
+                                    is_std: true,
+                                });
+                                i = j;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(uses)
 }
 
 struct Parser {
@@ -178,9 +265,12 @@ impl Parser {
     }
 
     fn parse_program(&mut self) -> Result<Program, CompileError> {
+        let mut uses = Vec::new();
         let mut structs = Vec::new();
+        let mut enums = Vec::new();
         let mut decls = Vec::new();
         let mut fns = Vec::new();
+        let mut tests = Vec::new();
         let mut stmts = Vec::new();
 
         loop {
@@ -188,12 +278,24 @@ impl Parser {
             let Some(tok) = self.peek() else { break };
 
             if let TokenKind::Ident(w) = &tok.kind {
+                if w == "use" {
+                    uses.push(self.parse_use_decl()?);
+                    continue;
+                }
                 if w == "struct" {
                     structs.push(self.parse_struct_def()?);
                     continue;
                 }
+                if w == "enum" {
+                    enums.push(self.parse_enum_def()?);
+                    continue;
+                }
                 if w == "def-fn" {
                     fns.push(self.parse_fn_def()?);
+                    continue;
+                }
+                if w == "test" {
+                    tests.push(self.parse_test_def()?);
                     continue;
                 }
                 if let Some(class) = match w.as_str() {
@@ -212,10 +314,199 @@ impl Parser {
         }
 
         Ok(Program {
+            uses,
             structs,
+            enums,
             decls,
             fns,
+            tests,
             stmts,
+        })
+    }
+
+    fn parse_use_decl(&mut self) -> Result<UseDecl, CompileError> {
+        let kw = self.bump().expect("use keyword");
+        match self.bump() {
+            Some(Token { kind: TokenKind::Str(bytes), line }) => {
+                let path = String::from_utf8(bytes).map_err(|_| CompileError::Parse {
+                    line,
+                    msg: "import path must be valid UTF-8".into(),
+                })?;
+                Ok(UseDecl {
+                    line: kw.line,
+                    path,
+                    is_std: false,
+                })
+            }
+            Some(Token { kind: TokenKind::Ident(root), line }) if root == "std" => {
+                if !matches!(self.peek(), Some(Token { kind: TokenKind::Dot, .. })) {
+                    return Err(CompileError::Parse {
+                        line,
+                        msg: "expected `.<module>` after `use std`".into(),
+                    });
+                }
+                let mut parts = Vec::new();
+                while matches!(self.peek(), Some(Token { kind: TokenKind::Dot, .. })) {
+                    self.bump();
+                    let (seg, _) = self.expect_ident(line)?;
+                    parts.push(seg);
+                }
+                Ok(UseDecl {
+                    line: kw.line,
+                    path: parts.join("."),
+                    is_std: true,
+                })
+            }
+            Some(tok) => Err(CompileError::Parse {
+                line: tok.line,
+                msg: format!("expected string path or `std.<module>` after `use`, got {:?}", tok.kind),
+            }),
+            None => Err(CompileError::Parse {
+                line: kw.line,
+                msg: "unexpected EOF after `use`".into(),
+            }),
+        }
+    }
+
+    fn parse_enum_def(&mut self) -> Result<EnumDef, CompileError> {
+        let kw = self.bump().expect("enum keyword");
+        let (name, _) = self.expect_ident(kw.line)?;
+        self.skip_newlines();
+        let open = self.bump().ok_or_else(|| CompileError::Parse {
+            line: kw.line,
+            msg: format!("expected `{{` after `enum {name}`"),
+        })?;
+        if open.kind != TokenKind::LBrace {
+            return Err(CompileError::Parse {
+                line: open.line,
+                msg: format!("expected `{{`, got {:?}", open.kind),
+            });
+        }
+
+        let mut variants = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut next_tag = 0u64;
+
+        loop {
+            self.skip_newlines();
+            match self.peek() {
+                Some(Token { kind: TokenKind::RBrace, .. }) => {
+                    self.bump();
+                    break;
+                }
+                None => {
+                    return Err(CompileError::Parse {
+                        line: open.line,
+                        msg: format!("unclosed `{{` in `enum {name}`"),
+                    });
+                }
+                _ => {
+                    let (vname, vline) = self.expect_ident(open.line)?;
+                    if !seen.insert(vname.clone()) {
+                        return Err(CompileError::DuplicateVariant {
+                            line: vline,
+                            enum_name: name,
+                            variant: vname,
+                        });
+                    }
+                    variants.push(EnumVariant {
+                        line: vline,
+                        name: vname,
+                        tag: next_tag,
+                    });
+                    next_tag += 1;
+                    if matches!(self.peek(), Some(Token { kind: TokenKind::Comma, .. })) {
+                        self.bump();
+                    }
+                }
+            }
+        }
+
+        if variants.is_empty() {
+            return Err(CompileError::Parse {
+                line: kw.line,
+                msg: format!("`enum {name}` must declare at least one variant"),
+            });
+        }
+
+        Ok(EnumDef {
+            line: kw.line,
+            name,
+            variants,
+        })
+    }
+
+    fn parse_test_def(&mut self) -> Result<TestDef, CompileError> {
+        let kw = self.bump().expect("test keyword");
+        let name = match self.bump() {
+            Some(Token { kind: TokenKind::Str(bytes), line }) => {
+                String::from_utf8(bytes).map_err(|_| CompileError::Parse {
+                    line,
+                    msg: "test name must be valid UTF-8".into(),
+                })?
+            }
+            Some(tok) => {
+                return Err(CompileError::Parse {
+                    line: tok.line,
+                    msg: format!("expected test name string after `test`, got {:?}", tok.kind),
+                });
+            }
+            None => {
+                return Err(CompileError::Parse {
+                    line: kw.line,
+                    msg: "unexpected EOF after `test`".into(),
+                });
+            }
+        };
+        self.skip_newlines();
+        let open = self.bump().ok_or_else(|| CompileError::Parse {
+            line: kw.line,
+            msg: format!("expected `{{` after `test \"{name}\"`"),
+        })?;
+        if open.kind != TokenKind::LBrace {
+            return Err(CompileError::Parse {
+                line: open.line,
+                msg: format!("expected `{{`, got {:?}", open.kind),
+            });
+        }
+
+        let mut decls = Vec::new();
+        let mut body = Vec::new();
+        loop {
+            self.skip_newlines();
+            match self.peek() {
+                Some(Token { kind: TokenKind::RBrace, .. }) => {
+                    self.bump();
+                    break;
+                }
+                None => {
+                    return Err(CompileError::Parse {
+                        line: open.line,
+                        msg: format!("unclosed `{{` in `test \"{name}\"`"),
+                    });
+                }
+                Some(Token { kind: TokenKind::Ident(w), .. }) => {
+                    if let Some(class) = match w.as_str() {
+                        "cap" => Some(ResourceClass::Cap),
+                        "live" => Some(ResourceClass::Live),
+                        "raw" => Some(ResourceClass::Raw),
+                        "pack" => Some(ResourceClass::Pack),
+                        _ => None,
+                    } {
+                        decls.push(self.parse_decl(class)?);
+                        continue;
+                    }
+                    body.push(self.parse_stmt()?);
+                }
+                _ => body.push(self.parse_stmt()?),
+            }
+        }
+
+        Ok(TestDef {
+            line: kw.line,
+            name,
+            decls,
+            body,
         })
     }
 
@@ -653,6 +944,90 @@ impl Parser {
             if w == "break" {
                 self.bump();
                 return Ok(Stmt::Break { line });
+            }
+            if w == "assert" {
+                self.bump();
+                let expr = self.parse_expr()?;
+                return Ok(Stmt::Assert { line, expr });
+            }
+            if w == "match" {
+                self.bump();
+                let subject = self.parse_expr()?;
+                self.skip_newlines();
+                let open = self.bump().ok_or_else(|| CompileError::Parse {
+                    line,
+                    msg: "expected `{` after `match` subject".into(),
+                })?;
+                if open.kind != TokenKind::LBrace {
+                    return Err(CompileError::Parse {
+                        line: open.line,
+                        msg: format!("expected `{{`, got {:?}", open.kind),
+                    });
+                }
+                let mut arms = Vec::new();
+                loop {
+                    self.skip_newlines();
+                    match self.peek() {
+                        Some(Token { kind: TokenKind::RBrace, .. }) => {
+                            self.bump();
+                            break;
+                        }
+                        None => {
+                            return Err(CompileError::Parse {
+                                line: open.line,
+                                msg: "unclosed `{` in `match`".into(),
+                            });
+                        }
+                        _ => {
+                            let (first, fline) = self.expect_ident(open.line)?;
+                            let (enum_name, variant) = if matches!(
+                                self.peek(),
+                                Some(Token { kind: TokenKind::Dot, .. })
+                            ) {
+                                self.bump();
+                                let (v, _) = self.expect_ident(fline)?;
+                                (Some(first), v)
+                            } else {
+                                (None, first)
+                            };
+                            if matches!(
+                                self.peek(),
+                                Some(Token { kind: TokenKind::FatArrow, .. })
+                            ) {
+                                self.bump();
+                            }
+                            self.skip_newlines();
+                            let arm_open = self.bump().ok_or_else(|| CompileError::Parse {
+                                line: fline,
+                                msg: "expected `{` for `match` arm body".into(),
+                            })?;
+                            if arm_open.kind != TokenKind::LBrace {
+                                return Err(CompileError::Parse {
+                                    line: arm_open.line,
+                                    msg: format!("expected `{{`, got {:?}", arm_open.kind),
+                                });
+                            }
+                            let body = self.parse_block(arm_open.line)?;
+                            arms.push(MatchArm {
+                                line: fline,
+                                enum_name,
+                                variant,
+                                body,
+                            });
+                            if matches!(
+                                self.peek(),
+                                Some(Token { kind: TokenKind::Comma, .. })
+                            ) {
+                                self.bump();
+                            }
+                        }
+                    }
+                }
+                return Ok(Stmt::Match {
+                    line,
+                    subject,
+                    arms,
+                });
             }
             if w == "if" {
                 self.bump();

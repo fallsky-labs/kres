@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::ast::{BinOp, Decl, FnParams, ResourceClass, StructDef, ValueType};
+use crate::ast::{BinOp, Decl, EnumDef, FnParams, ResourceClass, StructDef, ValueType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArenaState {
@@ -365,6 +365,56 @@ pub enum IrStmt {
         clock: String,
         out: String,
     },
+    SliceNew {
+        arena: Option<String>,
+        ptr: IrExpr,
+        len: IrExpr,
+        out: String,
+    },
+    SliceLen {
+        slice: String,
+        out: String,
+    },
+    SliceGet {
+        width: MemWidth,
+        arena: Option<String>,
+        slice: String,
+        idx: IrExpr,
+        out: String,
+    },
+    SliceSet {
+        width: MemWidth,
+        arena: Option<String>,
+        slice: String,
+        idx: IrExpr,
+        val: IrExpr,
+    },
+    RandBytes {
+        arena: String,
+        rng: String,
+        ptr: IrExpr,
+        len: IrExpr,
+    },
+    EpollCreate {
+        cap: String,
+        out: String,
+    },
+    EpollAdd {
+        cap: String,
+        ep: String,
+        fd: String,
+        events: IrExpr,
+    },
+    EpollWait {
+        cap: String,
+        ep: String,
+        timeout_ms: IrExpr,
+        out: String,
+    },
+    CloseEpoll {
+        cap: String,
+        ep: String,
+    },
     WipeLive {
         target: String,
     },
@@ -405,6 +455,15 @@ pub enum IrStmt {
         then_body: Vec<IrStmt>,
         else_body: Vec<IrStmt>,
     },
+    Match {
+        subject: IrExpr,
+        arms: Vec<(u64, Vec<IrStmt>)>,
+    },
+    Assert {
+        line: usize,
+        label: String,
+        expr: IrExpr,
+    },
     Abort,
     Break,
 }
@@ -427,6 +486,7 @@ pub struct IrFn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrProgram {
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
     pub decls: Vec<Decl>,
     pub fns: Vec<IrFn>,
     pub stmts: Vec<IrStmt>,

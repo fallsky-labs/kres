@@ -64,6 +64,10 @@ pub enum ValueType {
     Sock,
     Ptr,
     Clock,
+    Slice,
+    Rng,
+    Epoll,
+    EpollFd,
 }
 
 impl ValueType {
@@ -98,6 +102,10 @@ impl ValueType {
             "Sock" => Some(Self::Sock),
             "Ptr" => Some(Self::Ptr),
             "Clock" => Some(Self::Clock),
+            "Slice" => Some(Self::Slice),
+            "Rng" => Some(Self::Rng),
+            "Epoll" => Some(Self::Epoll),
+            "EpollFd" => Some(Self::EpollFd),
             _ => None,
         }
     }
@@ -203,6 +211,49 @@ impl StructDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumVariant {
+    pub line: usize,
+    pub name: String,
+    pub tag: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDef {
+    pub line: usize,
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
+}
+
+impl EnumDef {
+    pub fn find_variant(&self, name: &str) -> Option<&EnumVariant> {
+        self.variants.iter().find(|v| v.name == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UseDecl {
+    pub line: usize,
+    pub path: String,
+    pub is_std: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm {
+    pub line: usize,
+    pub enum_name: Option<String>,
+    pub variant: String,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestDef {
+    pub line: usize,
+    pub name: String,
+    pub decls: Vec<Decl>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     Int(u64),
     Str(Vec<u8>),
@@ -305,6 +356,15 @@ pub enum Stmt {
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
     },
+    Match {
+        line: usize,
+        subject: Expr,
+        arms: Vec<MatchArm>,
+    },
+    Assert {
+        line: usize,
+        expr: Expr,
+    },
     Abort {
         line: usize,
     },
@@ -315,9 +375,12 @@ pub enum Stmt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
+    pub uses: Vec<UseDecl>,
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
     pub decls: Vec<Decl>,
     pub fns: Vec<FnDef>,
+    pub tests: Vec<TestDef>,
     pub stmts: Vec<Stmt>,
 }
 
@@ -361,6 +424,14 @@ pub enum CompileError {
     StackBudgetExceeded { max_depth: usize, max_stack_bytes: usize },
     UnsupportedInBackend { line: usize, backend: &'static str, feature: String },
     BreakOutsideLoop { line: usize },
+    ImportCycle { line: usize, cycle: Vec<String> },
+    ImportNotFound { line: usize, path: String },
+    DuplicateEnum { line: usize, name: String },
+    DuplicateVariant { line: usize, enum_name: String, variant: String },
+    UnknownEnum { line: usize, name: String },
+    UnknownVariant { line: usize, enum_name: String, variant: String },
+    NonExhaustiveMatch { line: usize, enum_name: String, missing: Vec<String> },
+    DuplicateMatchArm { line: usize, enum_name: String, variant: String },
 }
 
 impl fmt::Display for CompileError {

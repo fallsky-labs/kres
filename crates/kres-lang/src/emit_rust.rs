@@ -148,6 +148,30 @@ fn emit_stmts(
                 }
                 writeln!(out, "{pad}}}").unwrap();
             }
+            IrStmt::Match { subject, arms } => {
+                let s = format_expr(subject, in_replay_closure)?;
+                writeln!(out, "{pad}match {s} {{").unwrap();
+                for (tag, body) in arms {
+                    writeln!(out, "{pad}    {tag}u64 => {{").unwrap();
+                    emit_stmts(body, out, indent + 8, in_replay_closure)?;
+                    writeln!(out, "{pad}    }}").unwrap();
+                }
+                writeln!(out, "{pad}    _ => return Err(RoutineError::Aborted),").unwrap();
+                writeln!(out, "{pad}}}").unwrap();
+            }
+            IrStmt::Assert { expr, .. } => {
+                let e = format_expr(expr, in_replay_closure)?;
+                if in_replay_closure {
+                    writeln!(
+                        out,
+                        "{pad}if ({e}) == 0 {{ __replay_err = Some(RoutineError::Aborted); return; }}"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(out, "{pad}if ({e}) == 0 {{ return Err(RoutineError::Aborted); }}")
+                        .unwrap();
+                }
+            }
             IrStmt::BootWal {
                 fuel,
                 key,

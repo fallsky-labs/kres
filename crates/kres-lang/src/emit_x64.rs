@@ -45,8 +45,13 @@ const SYS_FTRUNCATE: u64 = 77;
 const SYS_FCHMOD: u64 = 91;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EXIT_GROUP: u64 = 231;
+const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_EPOLL_CTL: u64 = 233;
 const SYS_OPENAT: u64 = 257;
+const SYS_EPOLL_CREATE1: u64 = 291;
+const SYS_GETRANDOM: u64 = 318;
 const SYS_MEMFD_CREATE: u64 = 319;
+const EPOLL_CTL_ADD: u64 = 1;
 const CLOCK_MONOTONIC: u64 = 1;
 const PROT_READ_WRITE: u64 = 3;
 const MAP_SHARED: u64 = 1;
@@ -831,6 +836,8 @@ struct VarSlot {
     val_slot: usize,
     /// Dedicated presence flag slot (1 = Some, 0 = None) for `OptRaw`.
     present_slot: Option<usize>,
+    /// Dedicated byte-length slot for 2-slot `Slice` `(ptr, len)` bindings.
+    len_slot: Option<usize>,
 }
 
 #[derive(Default)]
@@ -1072,9 +1079,15 @@ impl X64Codegen {
             } else {
                 None
             };
+            let len_slot = if ty == ValueType::Slice {
+                Some(self.alloc_slot()?)
+            } else {
+                None
+            };
             let vs = VarSlot {
                 val_slot,
                 present_slot,
+                len_slot,
             };
             scope.vars.insert(name.to_string(), vs);
             Ok(vs)
@@ -2760,6 +2773,259 @@ impl X64Codegen {
                     self.asm.syscall();
                     self.asm.test_r64_r64(RAX, RAX);
                     self.asm.jcc(CC_JS, "__trap_io");
+                }
+                IrStmt::SliceNew { ptr, len, out, .. } => {
+                    self.emit_expr(scope, ptr)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, len)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.pop_r64(RAX);
+                    // Validate [ptr, ptr + len) inside [ARENA_BASE, r13) -> trap 104 on OOB.
+                    self.asm.emit_arena_range_check();
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::Slice)?;
+                    let len_slot = vs.len_slot.expect("Slice len slot");
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.store_slot(len_slot, RCX);
+                }
+                IrStmt::SliceLen { slice, out } => {
+                    let vs_s = *scope.vars.get(slice).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: slice.clone(),
+                    })?;
+                    let len_slot = vs_s.len_slot.expect("Slice len slot");
+                    self.asm.load_slot(RAX, len_slot);
+                    let vs_out = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.store_var(vs_out.val_slot, RAX);
+                }
+                IrStmt::SliceGet {
+                    width,
+                    slice,
+                    idx,
+                    out,
+                    ..
+                } => {
+                    let vs_s = *scope.vars.get(slice).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: slice.clone(),
+                    })?;
+                    let len_slot = vs_s.len_slot.expect("Slice len slot");
+                    let elem = mem_width_bytes(*width);
+                    self.emit_expr(scope, idx)?;
+                    self.asm.mov_r64_r64(RDX, RAX);
+                    match width {
+                        MemWidth::U8 => {}
+                        MemWidth::U32 => {
+                            self.asm.cmp_r64_imm(RDX, u64::MAX / 4);
+                            self.asm.jcc(CC_JA, "__trap_oob");
+                            self.asm.emit(&[0x48, 0xC1, 0xE2, 0x02]); // shl rdx, 2
+                        }
+                        MemWidth::U64 => {
+                            self.asm.cmp_r64_imm(RDX, u64::MAX / 8);
+                            self.asm.jcc(CC_JA, "__trap_oob");
+                            self.asm.emit(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+                        }
+                    }
+                    self.asm.mov_r64_r64(RCX, RDX);
+                    // end = offset + elem <= slice.len
+                    self.asm.add_r64_imm8(RDX, elem);
+                    self.asm.jcc(CC_JC, "__trap_oob");
+                    self.asm.load_slot(R9, len_slot);
+                    self.asm.cmp_r64_r64(RDX, R9);
+                    self.asm.jcc(CC_JA, "__trap_oob");
+                    // addr = slice.ptr + offset, also verify inside live [ARENA_BASE, r13)
+                    self.asm.load_slot(RAX, vs_s.val_slot);
+                    self.asm.add_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_JC, "__trap_oob");
+                    self.asm.emit_arena_bounds_check(elem);
+                    match width {
+                        MemWidth::U8 => self.asm.emit(&[0x0F, 0xB6, 0x00]),  // movzx eax, byte [rax]
+                        MemWidth::U32 => self.asm.emit(&[0x8B, 0x00]),       // mov eax, [rax]
+                        MemWidth::U64 => self.asm.emit(&[0x48, 0x8B, 0x00]), // mov rax, [rax]
+                    }
+                    let vs_out = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.store_var(vs_out.val_slot, RAX);
+                }
+                IrStmt::SliceSet {
+                    width,
+                    slice,
+                    idx,
+                    val,
+                    ..
+                } => {
+                    let vs_s = *scope.vars.get(slice).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: slice.clone(),
+                    })?;
+                    let len_slot = vs_s.len_slot.expect("Slice len slot");
+                    let elem = mem_width_bytes(*width);
+                    self.emit_expr(scope, idx)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, val)?;
+                    self.asm.mov_r64_r64(R8, RAX); // value in R8
+                    self.asm.pop_r64(RDX);         // idx in RDX
+                    match width {
+                        MemWidth::U8 => {}
+                        MemWidth::U32 => {
+                            self.asm.cmp_r64_imm(RDX, u64::MAX / 4);
+                            self.asm.jcc(CC_JA, "__trap_oob");
+                            self.asm.emit(&[0x48, 0xC1, 0xE2, 0x02]); // shl rdx, 2
+                        }
+                        MemWidth::U64 => {
+                            self.asm.cmp_r64_imm(RDX, u64::MAX / 8);
+                            self.asm.jcc(CC_JA, "__trap_oob");
+                            self.asm.emit(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+                        }
+                    }
+                    self.asm.mov_r64_r64(RCX, RDX);
+                    self.asm.add_r64_imm8(RDX, elem);
+                    self.asm.jcc(CC_JC, "__trap_oob");
+                    self.asm.load_slot(R9, len_slot);
+                    self.asm.cmp_r64_r64(RDX, R9);
+                    self.asm.jcc(CC_JA, "__trap_oob");
+                    self.asm.load_slot(RAX, vs_s.val_slot);
+                    self.asm.add_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_JC, "__trap_oob");
+                    self.asm.emit_arena_bounds_check(elem);
+                    match width {
+                        MemWidth::U8 => self.asm.emit(&[0x44, 0x88, 0x00]),  // mov byte [rax], r8b
+                        MemWidth::U32 => self.asm.emit(&[0x44, 0x89, 0x00]), // mov dword [rax], r8d
+                        MemWidth::U64 => self.asm.emit(&[0x4C, 0x89, 0x00]), // mov qword [rax], r8
+                    }
+                }
+                IrStmt::RandBytes { ptr, len, .. } => {
+                    self.emit_expr(scope, ptr)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, len)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.pop_r64(RAX);
+                    self.asm.emit_arena_range_check();
+                    self.asm.mov_r64_r64(RDI, RAX); // buf
+                    self.asm.mov_r64_r64(RSI, RCX); // buflen
+                    self.asm.xor_r64_r64(RDX, RDX); // flags = 0
+                    self.asm.mov_r64_imm64(RAX, SYS_GETRANDOM);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                }
+                IrStmt::EpollCreate { out, .. } => {
+                    self.asm.xor_r64_r64(RDI, RDI); // flags = 0
+                    self.asm.mov_r64_imm64(RAX, SYS_EPOLL_CREATE1);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::EpollFd)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::EpollAdd { ep, fd, events, .. } => {
+                    let vs_ep = *scope.vars.get(ep).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: ep.clone(),
+                    })?;
+                    let vs_fd = *scope.vars.get(fd).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: fd.clone(),
+                    })?;
+                    self.emit_expr(scope, events)?;
+                    // Linux x86-64 struct epoll_event is packed (12 bytes):
+                    //   [rsp + 0]: u32 events
+                    //   [rsp + 4]: u64 data (= fd)
+                    self.asm.emit(&[0x48, 0x83, 0xEC, 0x10]);       // sub rsp, 16
+                    self.asm.emit(&[0x89, 0x04, 0x24]);             // mov [rsp], eax
+                    self.asm.load_slot(RDX, vs_fd.val_slot);
+                    self.asm.emit(&[0x48, 0x89, 0x54, 0x24, 0x04]); // mov [rsp + 4], rdx
+                    self.asm.load_slot(RDI, vs_ep.val_slot);        // epfd
+                    self.asm.mov_r64_imm64(RSI, EPOLL_CTL_ADD);     // op = EPOLL_CTL_ADD (1)
+                    // rdx already holds target fd
+                    self.asm.mov_r64_r64(R10, RSP);                 // &epoll_event
+                    self.asm.mov_r64_imm64(RAX, SYS_EPOLL_CTL);
+                    self.asm.syscall();
+                    self.asm.emit(&[0x48, 0x83, 0xC4, 0x10]);       // add rsp, 16
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                }
+                IrStmt::EpollWait {
+                    ep,
+                    timeout_ms,
+                    out,
+                    ..
+                } => {
+                    let vs_ep = *scope.vars.get(ep).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: ep.clone(),
+                    })?;
+                    self.emit_expr(scope, timeout_ms)?;
+                    let timeout_lbl = self.fresh_label("epoll_to");
+                    let done_lbl = self.fresh_label("epoll_done");
+                    self.asm.mov_r64_r64(R10, RAX);                 // timeout_ms
+                    self.asm.emit(&[0x48, 0x83, 0xEC, 0x10]);       // sub rsp, 16
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.emit(&[0x48, 0x89, 0x04, 0x24]);       // zero [rsp+0..8]
+                    self.asm.emit(&[0x48, 0x89, 0x44, 0x24, 0x08]); // zero [rsp+8..16]
+                    self.asm.load_slot(RDI, vs_ep.val_slot);        // epfd
+                    self.asm.mov_r64_r64(RSI, RSP);                 // events buf
+                    self.asm.mov_r64_imm64(RDX, 1);                 // maxevents = 1
+                    self.asm.mov_r64_imm64(RAX, SYS_EPOLL_WAIT);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JE, &timeout_lbl);
+                    self.asm.emit(&[0x48, 0x8B, 0x44, 0x24, 0x04]); // mov rax, [rsp + 4] (data = ready_fd)
+                    self.asm.jmp(&done_lbl);
+                    self.asm.label(timeout_lbl);
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.label(done_lbl);
+                    self.asm.emit(&[0x48, 0x83, 0xC4, 0x10]);       // add rsp, 16
+                    let vs_out = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs_out.val_slot, RAX);
+                }
+                IrStmt::CloseEpoll { ep, .. } => {
+                    let vs_ep = *scope.vars.get(ep).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: ep.clone(),
+                    })?;
+                    self.asm.load_slot(RDI, vs_ep.val_slot);
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.store_slot(vs_ep.val_slot, RAX);
+                    self.asm.mov_r64_imm64(RAX, SYS_CLOSE);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                }
+                IrStmt::Match { subject, arms } => {
+                    self.emit_expr(scope, subject)?;
+                    let subj_slot = self.alloc_slot()?;
+                    self.asm.store_slot(subj_slot, RAX);
+                    let end_lbl = self.fresh_label("match_end");
+                    for (tag, body) in arms {
+                        let next_lbl = self.fresh_label("match_next");
+                        self.asm.load_slot(RAX, subj_slot);
+                        self.asm.cmp_rax_imm(*tag);
+                        self.asm.jcc(CC_JNE, &next_lbl);
+                        self.emit_stmts(scope, body)?;
+                        self.asm.jmp(&end_lbl);
+                        self.asm.label(next_lbl);
+                    }
+                    // Exhaustiveness is statically verified; fall-through traps.
+                    self.asm.jmp("__trap_math");
+                    self.asm.label(end_lbl);
+                }
+                IrStmt::Assert { line, label, expr } => {
+                    self.emit_expr(scope, expr)?;
+                    let ok_lbl = self.fresh_label("assert_ok");
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JNE, &ok_lbl);
+                    let msg = format!("[TEST FAIL] {label} (line {line})\n");
+                    let (off, len) = self.asm.add_rodata(msg.as_bytes());
+                    self.asm.mov_r64_imm64(RDI, 2);
+                    self.asm.mov_r64_rodata(RSI, off);
+                    self.asm.mov_r64_imm64(RDX, len as u64);
+                    self.asm.mov_r64_imm64(RAX, SYS_WRITE);
+                    self.asm.syscall();
+                    self.asm.mov_r64_imm64(RDI, 106);
+                    self.asm.mov_r64_imm64(RAX, SYS_EXIT_GROUP);
+                    self.asm.syscall();
+                    self.asm.label(ok_lbl);
                 }
                 IrStmt::WipeLive { target } => {
                     let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {

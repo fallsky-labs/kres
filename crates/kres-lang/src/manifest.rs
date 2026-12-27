@@ -25,12 +25,13 @@ const fn cap_ring(ty: ValueType) -> u8 {
     match ty {
         ValueType::Fuel => 0,
         ValueType::Arena | ValueType::PingPongArena | ValueType::FixedPool => 1,
-        ValueType::Net | ValueType::Transport => 3,
+        ValueType::Net | ValueType::Transport | ValueType::Epoll => 3,
         ValueType::Fs
         | ValueType::Args
         | ValueType::Stdout
         | ValueType::Process
         | ValueType::Clock
+        | ValueType::Rng
         | ValueType::BlockStore
         | ValueType::Logger
         | ValueType::Controller => 2,
@@ -54,6 +55,8 @@ fn cap_type_name(ty: ValueType) -> &'static str {
         ValueType::Fs => "Fs",
         ValueType::Net => "Net",
         ValueType::Clock => "Clock",
+        ValueType::Rng => "Rng",
+        ValueType::Epoll => "Epoll",
         _ => "Unknown",
     }
 }
@@ -79,8 +82,20 @@ fn collect_syscalls(stmts: &[IrStmt], out: &mut BTreeSet<&'static str>) {
             IrStmt::ChmodFd { .. } => {
                 out.insert("fchmod");
             }
-            IrStmt::CloseFd { .. } | IrStmt::CloseSock { .. } => {
+            IrStmt::CloseFd { .. } | IrStmt::CloseSock { .. } | IrStmt::CloseEpoll { .. } => {
                 out.insert("close");
+            }
+            IrStmt::RandBytes { .. } => {
+                out.insert("getrandom");
+            }
+            IrStmt::EpollCreate { .. } => {
+                out.insert("epoll_create1");
+            }
+            IrStmt::EpollAdd { .. } => {
+                out.insert("epoll_ctl");
+            }
+            IrStmt::EpollWait { .. } => {
+                out.insert("epoll_wait");
             }
             IrStmt::MemfdCreate { .. } => {
                 out.insert("memfd_create");
@@ -128,6 +143,15 @@ fn collect_syscalls(stmts: &[IrStmt], out: &mut BTreeSet<&'static str>) {
             }
             IrStmt::Looping { body, .. } | IrStmt::Replaying { body, .. } => {
                 collect_syscalls(body, out);
+            }
+            IrStmt::Match { arms, .. } => {
+                for (_, body) in arms {
+                    collect_syscalls(body, out);
+                }
+            }
+            IrStmt::Assert { .. } => {
+                out.insert("write");
+                out.insert("exit_group");
             }
             _ => {}
         }
@@ -551,6 +575,92 @@ fn error_details(err: &CompileError) -> ErrorDetails {
             message: "`break` used outside of a `looping` block".into(),
             symbol: "break".into(),
             suggested_fix: "Move `break` inside a `looping f of N { ... }` block.".into(),
+        },
+        CompileError::ImportCycle { line, cycle } => {
+            let cyc = cycle.join(" -> ");
+            ErrorDetails {
+                line: *line,
+                invariant: "I-7",
+                kind: "ImportCycle",
+                message: format!("circular module import cycle: {cyc}"),
+                symbol: cycle.first().cloned().unwrap_or_default(),
+                suggested_fix: "Break the circular `use` dependency so module imports form a DAG.".into(),
+            }
+        }
+        CompileError::ImportNotFound { line, path } => ErrorDetails {
+            line: *line,
+            invariant: "Syntax",
+            kind: "ImportNotFound",
+            message: format!("imported module not found: `{path}`"),
+            symbol: path.clone(),
+            suggested_fix: "Check the relative path or set `KRES_STD_DIR` for `std.<name>` imports.".into(),
+        },
+        CompileError::DuplicateEnum { line, name } => ErrorDetails {
+            line: *line,
+            invariant: "I-1",
+            kind: "DuplicateEnum",
+            message: format!("duplicate enum definition `{name}`"),
+            symbol: name.clone(),
+            suggested_fix: format!("Rename or remove the duplicate `enum {name}` declaration."),
+        },
+        CompileError::DuplicateVariant {
+            line,
+            enum_name,
+            variant,
+        } => ErrorDetails {
+            line: *line,
+            invariant: "I-1",
+            kind: "DuplicateVariant",
+            message: format!("duplicate variant `{variant}` in enum `{enum_name}`"),
+            symbol: variant.clone(),
+            suggested_fix: format!("Rename or remove the duplicate variant `{variant}`."),
+        },
+        CompileError::UnknownEnum { line, name } => ErrorDetails {
+            line: *line,
+            invariant: "I-1",
+            kind: "UnknownEnum",
+            message: format!("unknown enum `{name}`"),
+            symbol: name.clone(),
+            suggested_fix: format!("Declare `enum {name} {{ ... }}` or qualify match arms as `Enum.Variant`."),
+        },
+        CompileError::UnknownVariant {
+            line,
+            enum_name,
+            variant,
+        } => ErrorDetails {
+            line: *line,
+            invariant: "I-1",
+            kind: "UnknownVariant",
+            message: format!("enum `{enum_name}` has no variant `{variant}`"),
+            symbol: variant.clone(),
+            suggested_fix: format!("Add `{variant}` to `enum {enum_name}` or fix the variant name."),
+        },
+        CompileError::NonExhaustiveMatch {
+            line,
+            enum_name,
+            missing,
+        } => ErrorDetails {
+            line: *line,
+            invariant: "I-1",
+            kind: "NonExhaustiveMatch",
+            message: format!(
+                "non-exhaustive match on `{enum_name}`: missing {}",
+                missing.join(", ")
+            ),
+            symbol: enum_name.clone(),
+            suggested_fix: format!("Add match arms for: {}.", missing.join(", ")),
+        },
+        CompileError::DuplicateMatchArm {
+            line,
+            enum_name,
+            variant,
+        } => ErrorDetails {
+            line: *line,
+            invariant: "I-1",
+            kind: "DuplicateMatchArm",
+            message: format!("duplicate match arm `{enum_name}.{variant}`"),
+            symbol: variant.clone(),
+            suggested_fix: format!("Remove the duplicate `{enum_name}.{variant}` arm."),
         },
     }
 }

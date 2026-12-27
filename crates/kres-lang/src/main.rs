@@ -2,10 +2,144 @@
 
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process;
+use std::process::Command;
+
+fn run_tests_cli(in_path: &str) {
+    let path = Path::new(in_path);
+    let prog = match kres_lang::parse_file_with_imports(path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("compile error: {e:?}");
+            process::exit(1);
+        }
+    };
+    if prog.tests.is_empty() {
+        println!("0 tests found in {in_path}");
+        return;
+    }
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for (idx, test) in prog.tests.iter().enumerate() {
+        let ir = match kres_lang::checker::check_test_def(&prog, test) {
+            Ok(ir) => ir,
+            Err(e) => {
+                println!("FAIL {} (compile error: {e:?})", test.name);
+                failed += 1;
+                continue;
+            }
+        };
+        let artifact = match kres_lang::emit_x64::emit_elf64(&ir) {
+            Ok(a) => a,
+            Err(e) => {
+                println!("FAIL {} (emit error: {e:?})", test.name);
+                failed += 1;
+                continue;
+            }
+        };
+        let tmp_bin = env::temp_dir().join(format!("kresc_test_{}_{}", process::id(), idx));
+        if let Err(e) = fs::write(&tmp_bin, &artifact.elf) {
+            eprintln!("failed to write temp test binary: {e}");
+            process::exit(1);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755));
+        }
+        let out = {
+            let mut attempt = 0;
+            loop {
+                match Command::new(&tmp_bin).output() {
+                    Ok(o) => break o,
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_bin);
+                        eprintln!("failed to execute test `{}`: {e}", test.name);
+                        process::exit(1);
+                    }
+                }
+            }
+        };
+        let _ = fs::remove_file(&tmp_bin);
+        if out.status.success() {
+            println!("PASS {}", test.name);
+            passed += 1;
+        } else {
+            let code = out.status.code().unwrap_or(-1);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            println!("FAIL {} (exit {code})", test.name);
+            if !stderr.is_empty() {
+                eprint!("{stderr}");
+            }
+            failed += 1;
+        }
+    }
+
+    println!("{passed} passed, {failed} failed");
+    if failed > 0 {
+        process::exit(1);
+    }
+}
+
+fn run_fmt_cli(args: &[String]) {
+    let mut check_only = false;
+    let mut files = Vec::new();
+    for a in &args[2..] {
+        if a == "--check" {
+            check_only = true;
+        } else {
+            files.push(a.as_str());
+        }
+    }
+    if files.is_empty() {
+        eprintln!("Usage: kresc fmt [--check] <file.kres>...");
+        process::exit(2);
+    }
+    let mut needs_fmt = false;
+    for f in files {
+        let src = fs::read_to_string(f).unwrap_or_else(|e| {
+            eprintln!("failed to read `{f}`: {e}");
+            process::exit(1);
+        });
+        let formatted = kres_lang::format_kres(&src);
+        if src != formatted {
+            if check_only {
+                eprintln!("needs formatting: {f}");
+                needs_fmt = true;
+            } else {
+                fs::write(f, formatted).unwrap_or_else(|e| {
+                    eprintln!("failed to write `{f}`: {e}");
+                    process::exit(1);
+                });
+            }
+        }
+    }
+    if check_only && needs_fmt {
+        process::exit(1);
+    }
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && args[1] == "test" {
+        if args.len() != 3 {
+            eprintln!("Usage: kresc test <file.kres>");
+            process::exit(2);
+        }
+        run_tests_cli(&args[2]);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "fmt" {
+        run_fmt_cli(&args);
+        return;
+    }
+
     let mut json_mode = false;
     let mut manifest_mode = false;
     let mut target = "x64";
@@ -43,14 +177,8 @@ fn main() {
             process::exit(2);
         }
         let in_path = positional[0];
-        let src = fs::read_to_string(in_path).unwrap_or_else(|e| {
-            eprintln!("failed to read `{in_path}`: {e}");
-            process::exit(1);
-        });
-        match kres_lang::build_manifest(&src) {
-            Ok(m) => {
-                println!("{}", kres_lang::manifest_to_json(&m));
-            }
+        let ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+            Ok(ir) => ir,
             Err(e) => {
                 if json_mode {
                     println!("{}", kres_lang::format_compile_error_json(&e));
@@ -59,26 +187,25 @@ fn main() {
                 }
                 process::exit(1);
             }
-        }
+        };
+        let m = kres_lang::manifest_from_ir(&ir);
+        println!("{}", kres_lang::manifest_to_json(&m));
         return;
     }
 
     if positional.len() != 2 {
         eprintln!("Usage: kresc [--json] [--target x64|rust] <input.kres> <output>");
         eprintln!("       kresc --manifest <input.kres>");
+        eprintln!("       kresc test <input.kres>");
+        eprintln!("       kresc fmt [--check] <input.kres>...");
         process::exit(2);
     }
     let in_path = positional[0];
     let out_path = positional[1];
 
-    let src = fs::read_to_string(in_path).unwrap_or_else(|e| {
-        eprintln!("failed to read `{in_path}`: {e}");
-        process::exit(1);
-    });
-
     match target {
         "x64" => {
-            let ir = match kres_lang::compile_to_ir(&src) {
+            let ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
                 Ok(ir) => ir,
                 Err(e) => {
                     if json_mode {
@@ -131,7 +258,7 @@ fn main() {
             }
         }
         "rust" => {
-            let ir = match kres_lang::compile_to_ir(&src) {
+            let ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
                 Ok(ir) => ir,
                 Err(e) => {
                     if json_mode {

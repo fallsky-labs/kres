@@ -4,28 +4,46 @@ pub mod ast;
 pub mod checker;
 pub mod emit_rust;
 pub mod emit_x64;
+pub mod fmt;
 pub mod ir;
 pub mod lexer;
 pub mod manifest;
+pub mod modules;
 pub mod parser;
 pub mod runtime;
 
 pub use ast::{
-    BinOp, Case, CaseSlots, CompileError, Decl, Expr, FieldType, FnDef, FnParams, Program,
-    ResourceClass, RoleArg, Stmt, StructDef, StructField, ValueType,
+    BinOp, Case, CaseSlots, CompileError, Decl, EnumDef, EnumVariant, Expr, FieldType, FnDef,
+    FnParams, MatchArm, Program, ResourceClass, RoleArg, Stmt, StructDef, StructField, TestDef,
+    UseDecl, ValueType,
 };
 pub use emit_x64::CompileArtifact;
+pub use fmt::format_kres;
 pub use ir::{ArenaState, CallGraphStats, IrExpr, IrFn, IrProgram, IrStmt, MemWidth};
 pub use manifest::{
     build_manifest, format_compile_error_json, format_compile_ok_json, manifest_from_ir,
     manifest_to_json, ProgramManifest,
 };
+pub use modules::{parse_file_with_imports, parse_source_with_base, resolve_imports};
 pub use runtime::{BufferLogger, Logger, RoutineError};
 
-/// Single unified front-end pipeline: Source -> AST -> Typed/Checked IR.
+/// Single unified front-end pipeline: Source -> AST -> (DAG imports) -> Typed/Checked IR.
 pub fn compile_to_ir(src: &str) -> Result<IrProgram, CompileError> {
-    let prog = parser::parse_program(src)?;
+    let prog = modules::parse_source_with_base(src, None)?;
     checker::check_and_lower(&prog)
+}
+
+/// Reads a `.kres` file, resolves its static `use` DAG relative to the file's directory,
+/// and lowers it to checked IR.
+pub fn compile_file_to_ir(path: &std::path::Path) -> Result<IrProgram, CompileError> {
+    let prog = modules::parse_file_with_imports(path)?;
+    checker::check_and_lower(&prog)
+}
+
+/// Compiles a `.kres` file (with `use` DAG resolution) directly to W^X Linux x86-64 ELF64.
+pub fn compile_file_to_elf64(path: &std::path::Path) -> Result<CompileArtifact, CompileError> {
+    let ir = compile_file_to_ir(path)?;
+    emit_x64::emit_elf64(&ir)
 }
 
 /// Compiles `src` through the unified front-end to idiomatic Rust code.
@@ -2376,5 +2394,408 @@ seal-exit of 42 via proc
         ] {
             assert!(seen.contains(&needed), "missing request {needed:?} in {seen:?}");
         }
+    }
+
+    // ---- 10. v0.6.0: DAG Modules, Enum/Match, Slices, Test/Fmt, Getrandom/Epoll ----
+
+    #[test]
+    fn enum_and_exhaustive_match_enforce_safety_and_emit_rust() {
+        let missing_arm = r#"
+            enum Color { Red, Green, Blue }
+            set-val of Color.Red to c
+            match c {
+                Color.Red => { set-val of 1 to x }
+                Color.Green => { set-val of 2 to x }
+            }
+        "#;
+        assert_eq!(
+            compile_to_ir(missing_arm).unwrap_err(),
+            CompileError::NonExhaustiveMatch {
+                line: 4,
+                enum_name: "Color".into(),
+                missing: vec!["Blue".into()],
+            }
+        );
+
+        let dup_arm = r#"
+            enum Color { Red, Green }
+            set-val of Color.Red to c
+            match c {
+                Color.Red => { set-val of 1 to x }
+                Color.Red => { set-val of 2 to x }
+                Color.Green => { set-val of 3 to x }
+            }
+        "#;
+        assert_eq!(
+            compile_to_ir(dup_arm).unwrap_err(),
+            CompileError::DuplicateMatchArm {
+                line: 6,
+                enum_name: "Color".into(),
+                variant: "Red".into(),
+            }
+        );
+
+        let bad_variant = r#"
+            enum Color { Red, Green }
+            set-val of Color.Yellow to c
+        "#;
+        assert_eq!(
+            compile_to_ir(bad_variant).unwrap_err(),
+            CompileError::UnknownVariant {
+                line: 3,
+                enum_name: "Color".into(),
+                variant: "Yellow".into(),
+            }
+        );
+
+        let cond_consume = r#"
+            cap fs : Fs
+            enum Mode { Close, Keep }
+            open-read of "/dev/null" via fs to fd
+            set-val of Mode.Close to m
+            match m {
+                Mode.Close => { close-fd !fd via fs }
+                Mode.Keep => { set-val of 1 to x }
+            }
+        "#;
+        assert!(matches!(
+            compile_to_ir(cond_consume),
+            Err(CompileError::ConditionalLiveConsume { name, .. }) if name == "fd"
+        ));
+
+        let ok = r#"
+            cap log : Logger
+            enum State { Idle, Active, Stopped }
+            set-val of State.Active to s
+            match s {
+                Idle => { out-log of 10 via log }
+                State.Active => { out-log of 20 via log }
+                State.Stopped => { out-log of 30 via log }
+            }
+        "#;
+        let rust = compile_to_rust("match_demo", ok).unwrap();
+        assert!(rust.contains("match s {"));
+        assert!(rust.contains("1u64 => {"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn enum_match_executes_on_silicon() {
+        let src = r#"
+            cap stdout : Stdout
+            enum Op { Add, Mul, Sub }
+            def-fn apply from op against x to out {
+                set-val of 0 to out
+                match op {
+                    Op.Add => { set-val of (x + 5) to out }
+                    Op.Mul => { set-val of (x * 5) to out }
+                    Op.Sub => { set-val of (x - 5) to out }
+                }
+            }
+            apply from Op.Add against 10 to a
+            apply from Op.Mul against 10 to b
+            apply from Op.Sub against 10 to c
+            out-num of a via stdout
+            out-num of b via stdout
+            out-num of c via stdout
+        "#;
+        let (code, stdout, stderr) = run_elf("enum_match", &compile_to_elf64(src).unwrap());
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "15\n50\n5\n");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn typed_slices_roundtrip_and_trap_104_on_oob_and_wipe() {
+        let ok = r#"
+            cap arena  : Arena
+            cap stdout : Stdout
+            alloc-slab in arena of 32 to raw_buf
+            slice-new of raw_buf against 16 to s
+            slice-len of s to n
+            slice-set-u8 !s against 0 of 42
+            slice-set-u32 !s against 1 of 0xCAFEBABE
+            slice-set-u64 !s against 1 of 0x0102030405060708
+            slice-get-u8 of s against 0 to b0
+            slice-get-u32 of s against 1 to w1
+            slice-get-u64 of s against 1 to q1
+            out-num of n via stdout
+            out-num of b0 via stdout
+            out-num of w1 via stdout
+            out-num of q1 via stdout
+        "#;
+        let (code, stdout, stderr) = run_elf("slice_ok", &compile_to_elf64(ok).unwrap());
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            format!("16\n42\n{}\n{}\n", 0xCAFE_BABEu64, 0x0102_0304_0506_0708u64)
+        );
+
+        let oob_new = r#"
+            cap arena : Arena
+            alloc-slab in arena of 8 to raw_buf
+            slice-new of raw_buf against 9 to s
+        "#;
+        assert_eq!(run_elf("slice_new_oob", &compile_to_elf64(oob_new).unwrap()).0, 104);
+
+        let oob_u32 = r#"
+            cap arena : Arena
+            alloc-slab in arena of 16 to raw_buf
+            slice-new of raw_buf against 10 to s
+            slice-get-u32 of s against 2 to bad
+        "#;
+        assert_eq!(run_elf("slice_u32_oob", &compile_to_elf64(oob_u32).unwrap()).0, 104);
+
+        let oob_u64 = r#"
+            cap arena : Arena
+            alloc-slab in arena of 16 to raw_buf
+            slice-new of raw_buf against 15 to s
+            slice-set-u64 !s against 1 of 99
+        "#;
+        assert_eq!(run_elf("slice_u64_oob", &compile_to_elf64(oob_u64).unwrap()).0, 104);
+
+        let uaw = r#"
+            cap arena : Arena
+            alloc-slab in arena of 16 to raw_buf
+            slice-new of raw_buf against 16 to s
+            wipe-arena !arena
+            slice-get-u8 of s against 0 to bad
+        "#;
+        assert_eq!(run_elf("slice_uaw", &compile_to_elf64(uaw).unwrap()).0, 104);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn dag_modules_dedup_diamonds_reject_cycles_and_compose_std() {
+        let dir = std::env::temp_dir().join(format!("kres_mod_dag_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Diamond DAG: main -> a, b -> common
+        std::fs::write(
+            dir.join("common.kres"),
+            "def-fn add-one ring 0 of x to out { set-val of (x + 1) to out }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("a.kres"),
+            "use \"common.kres\"\ndef-fn inc-two ring 0 of x to out { add-one of x to t; add-one of t to out }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.kres"),
+            "use \"common.kres\"\ndef-fn inc-three ring 0 of x to out { add-one of x to t; add-one of t to u; add-one of u to out }\n",
+        )
+        .unwrap();
+        let main_path = dir.join("main.kres");
+        std::fs::write(
+            &main_path,
+            r#"
+                use "a.kres"
+                use "b.kres"
+                use std.math
+                use std.hash
+                cap arena  : Arena
+                cap fuel   : Fuel
+                cap stdout : Stdout
+                enum Tag { Low, High }
+                set-fuel !fuel of 100
+                inc-two of 5 to v2
+                inc-three of 5 to v3
+                min-u64 from v2 against v3 to lo
+                max-u64 from v2 against v3 to hi
+                str-copy in arena of "abc" to p
+                slice-new of p against 3 to s
+                slice-get-u8 of s against 1 to b1
+                rolling-hash-buf from p against 3 in arena fuel to h
+                set-val of Tag.High to tag
+                match tag {
+                    Tag.Low => { out-num of lo via stdout }
+                    Tag.High => { out-num of hi via stdout }
+                }
+                out-num of b1 via stdout
+                out-num of h via stdout
+            "#,
+        )
+        .unwrap();
+
+        let art = compile_file_to_elf64(&main_path).unwrap();
+        let (code, stdout, stderr) = run_elf("mod_dag_std", &art.elf);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines[0], "8");
+        assert_eq!(lines[1], "98"); // 'b'
+        assert!(lines[2].parse::<u64>().unwrap() > 0);
+
+        // Cycle detection: cyc_a -> cyc_b -> cyc_a
+        let cyc_a = dir.join("cyc_a.kres");
+        let cyc_b = dir.join("cyc_b.kres");
+        std::fs::write(&cyc_a, "use \"cyc_b.kres\"\n").unwrap();
+        std::fs::write(&cyc_b, "use \"cyc_a.kres\"\n").unwrap();
+        let err = compile_file_to_ir(&cyc_a).unwrap_err();
+        assert!(
+            matches!(err, CompileError::ImportCycle { ref cycle, .. } if cycle.len() >= 3),
+            "expected ImportCycle, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn getrandom_and_epoll_work_on_live_silicon_and_enforce_linear_cleanup() {
+        // Linear cleanup check: leaking EpollFd rejected
+        let leak_ep = r#"
+            cap net : Net
+            epoll-create via net to ep
+        "#;
+        assert!(matches!(
+            compile_to_elf64(leak_ep),
+            Err(CompileError::OrphanedLiveResource { name, .. }) if name == "ep"
+        ));
+
+        // Wrong closer rejected
+        let bad_close = r#"
+            cap net : Net
+            epoll-create via net to ep
+            wipe-live !ep
+        "#;
+        assert!(matches!(
+            compile_to_elf64(bad_close),
+            Err(CompileError::TypeMismatch { .. })
+        ));
+
+        // Live getrandom test + manifest check
+        let rng_src = r#"
+            cap arena  : Arena
+            cap rng    : Rng
+            cap stdout : Stdout
+            alloc-slab in arena of 32 to buf
+            rand-bytes in arena of buf against 32 via rng
+            load-u64 in arena of buf to r0
+            load-u64 in arena of (buf + 8) to r1
+            load-u64 in arena of (buf + 16) to r2
+            load-u64 in arena of (buf + 24) to r3
+            out-num of (r0 | r1 | r2 | r3) via stdout
+        "#;
+        let ir = compile_to_ir(rng_src).unwrap();
+        let m = manifest_from_ir(&ir);
+        assert!(m.syscalls_emitted.iter().any(|s| s == "getrandom"));
+        assert!(m.capabilities.iter().any(|c| c == "Rng"));
+        let (code, stdout, stderr) = run_elf("rng_ok", &emit_x64::emit_elf64(&ir).unwrap().elf);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_ne!(stdout.trim(), "0", "expected non-zero random bytes");
+
+        // getrandom OOB trap 104
+        let rng_oob = r#"
+            cap arena : Arena
+            cap rng   : Rng
+            alloc-slab in arena of 8 to buf
+            rand-bytes in arena of buf against 9 via rng
+        "#;
+        assert_eq!(run_elf("rng_oob", &compile_to_elf64(rng_oob).unwrap()).0, 104);
+
+        // Live epoll + sock-pair test
+        let ep_src = r#"
+            cap arena  : Arena
+            cap net    : Net
+            cap stdout : Stdout
+            str-copy in arena of "X" to msg
+            alloc-slab in arena of 8 to rbuf
+            sock-pair via net to a, b
+            epoll-create via net to ep
+            // EPOLLIN = 1
+            epoll-add !ep of b against 1 via net
+            // Non-blocking poll before send -> timeout (0)
+            epoll-wait !ep of 0 via net to ready0
+            // Send 1 byte on `a`, epoll-wait wakes immediately with `b`
+            sock-send !a in arena of msg against 1 via net to nw
+            epoll-wait !ep of 100 via net to ready1
+            sock-recv !b in arena of rbuf against 8 via net to nr
+            load-u8 in arena of rbuf to ch
+            if ready1 >= 3 {
+                out-write of "WAKE_OK\n" via stdout
+            } else {
+                out-write of "WAKE_BAD\n" via stdout
+            }
+            close-epoll !ep via net
+            close-sock !a via net
+            close-sock !b via net
+            out-num of ready0 via stdout
+            out-num of nw via stdout
+            out-num of nr via stdout
+            out-num of ch via stdout
+        "#;
+        let ep_ir = compile_to_ir(ep_src).unwrap();
+        let ep_m = manifest_from_ir(&ep_ir);
+        for sc in ["epoll_create1", "epoll_ctl", "epoll_wait"] {
+            assert!(
+                ep_m.syscalls_emitted.iter().any(|s| s == sc),
+                "missing {sc} in {:?}",
+                ep_m.syscalls_emitted
+            );
+        }
+        let (code, stdout, stderr) =
+            run_elf("epoll_ok", &emit_x64::emit_elf64(&ep_ir).unwrap().elf);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, format!("WAKE_OK\n0\n1\n1\n{}\n", b'X'));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn stage3_selfhost_compiles_multifile_use_program() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("kres_stage3_use_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let selfhost_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("selfhost")
+            .join("kresc.kres");
+        let selfhost_src = std::fs::read_to_string(&selfhost_path).unwrap();
+        let stage1_bin = dir.join("stage1_kresc");
+        let stage2_bin = dir.join("stage2_kresc");
+        std::fs::write(&stage1_bin, compile_to_elf64(&selfhost_src).unwrap()).unwrap();
+        std::fs::set_permissions(&stage1_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let s2 = Command::new(&stage1_bin)
+            .arg(&selfhost_path)
+            .arg(&stage2_bin)
+            .output()
+            .unwrap();
+        assert!(s2.status.success(), "stage1->stage2 failed");
+
+        std::fs::write(
+            dir.join("helper.kres"),
+            "def-fn triple of x to out { set-val of (x * 3) to out }\n",
+        )
+        .unwrap();
+        let app_src = dir.join("app.kres");
+        let app_bin = dir.join("app_bin");
+        std::fs::write(
+            &app_src,
+            "use \"helper.kres\"\ncap stdout : Stdout\ntriple of 14 to res\nout-num of res via stdout\n",
+        )
+        .unwrap();
+
+        let compile = Command::new(&stage2_bin)
+            .arg(&app_src)
+            .arg(&app_bin)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "stage2 multi-file compile failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr),
+        );
+        let run = Command::new(&app_bin).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(run.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
     }
 }

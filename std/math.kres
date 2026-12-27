@@ -1,0 +1,99 @@
+// std/math.kres — Zero-libc pure ring 0 arithmetic & fixed-point trig helpers.
+
+def-fn min-u64 ring 0 from a against b to out {
+    if a <= b {
+        set-val of a to out
+    } else {
+        set-val of b to out
+    }
+}
+
+def-fn max-u64 ring 0 from a against b to out {
+    if a >= b {
+        set-val of a to out
+    } else {
+        set-val of b to out
+    }
+}
+
+def-fn clamp-u64 ring 0 from x against hi to out {
+    if x > hi {
+        set-val of hi to out
+    } else {
+        set-val of x to out
+    }
+}
+
+def-fn abs-diff ring 0 from a against b to out {
+    if a >= b {
+        set-val of (a - b) to out
+    } else {
+        set-val of (b - a) to out
+    }
+}
+
+// Quarter-wave Q12 sine approximation over angle in [0, 1024) (full turn = 1024).
+// Uses Bhaskara-inspired integer parabola: 4*t*(256-t)/16 scaled to 4096 in quadrant [0, 256].
+// Returns magnitude in [0, 4096].
+def-fn sin-q12-mag ring 0 of angle to out {
+    set-val of (angle % 1024) to a
+    set-val of 0 to half
+    set-val of 0 to t
+    if a < 512 {
+        set-val of a to half
+    } else {
+        set-val of (a - 512) to half
+    }
+    if half <= 256 {
+        set-val of half to t
+    } else {
+        set-val of (512 - half) to t
+    }
+    // t in [0, 256]: mag = (4 * t * (512 - t)) / 64, max = 4096 at t = 256
+    set-val of ((t * (512 - t)) / 16) to out
+}
+
+// Returns 0 for non-negative half-turn [0, 512), 1 for negative half-turn [512, 1024).
+def-fn sin-q12-sign ring 0 of angle to out {
+    set-val of (angle % 1024) to a
+    if a < 512 {
+        set-val of 0 to out
+    } else {
+        set-val of 1 to out
+    }
+}
+
+test "min and max u64" {
+    min-u64 from 12 against 7 to lo
+    max-u64 from 12 against 7 to hi
+    assert lo == 7
+    assert hi == 12
+    min-u64 from 0 against 0 to z
+    assert z == 0
+}
+
+test "clamp and abs-diff" {
+    clamp-u64 from 15 against 10 to c1
+    clamp-u64 from 4 against 10 to c2
+    assert c1 == 10
+    assert c2 == 4
+    abs-diff from 3 against 9 to d1
+    abs-diff from 9 against 3 to d2
+    assert d1 == 6
+    assert d2 == 6
+}
+
+test "sin-q12-mag and sign" {
+    sin-q12-mag of 0 to s0
+    sin-q12-mag of 256 to s90
+    sin-q12-mag of 512 to s180
+    sin-q12-mag of 768 to s270
+    assert s0 == 0
+    assert s90 == 4096
+    assert s180 == 0
+    assert s270 == 4096
+    sin-q12-sign of 100 to p0
+    sin-q12-sign of 600 to p1
+    assert p0 == 0
+    assert p1 == 1
+}
