@@ -337,9 +337,28 @@ pub enum IrStmt {
         net: String,
         out: String,
     },
+    SockListenTcp {
+        net: String,
+        port: IrExpr,
+        out: String,
+    },
+    SockListenUnix {
+        net: String,
+        path: IrExpr,
+        out: String,
+    },
     SockUnixConnect {
         net: String,
         path: IrExpr,
+        out: String,
+    },
+    TrySockAccept {
+        net: String,
+        srv: String,
+        out: String,
+    },
+    UnwrapSock {
+        opt_sock: String,
         out: String,
     },
     SockSend {

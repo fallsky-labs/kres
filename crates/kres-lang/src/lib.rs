@@ -3899,4 +3899,136 @@ seal-exit of 0 via proc
         let (dicode, _, _) = run_elf("f64_xmm_loop_div_inf_trap", &di_elf);
         assert_eq!(dicode, 101, "1.0 / (big * big) must trap 101, not silently produce 0.0");
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn kres_http_mcp_serves_http_and_mcp_jsonrpc_over_epoll() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        // Ensure linear I-3 enforcement on server socket primitives.
+        let leaked_srv = r#"
+            cap net : Net
+            sock-listen-tcp of 8080 via net to srv
+        "#;
+        assert!(matches!(
+            compile_to_elf64(leaked_srv),
+            Err(CompileError::OrphanedLiveResource { name, .. }) if name == "srv"
+        ));
+        let leaked_client = r#"
+            cap net : Net
+            sock-listen-unix of "/tmp/unused_kres.sock" via net to srv
+            try-sock-accept !srv via net to opt_c
+            if no opt_c {
+            } else {
+                unwrap-sock !opt_c to c
+            }
+            close-sock !srv via net
+        "#;
+        assert!(matches!(
+            compile_to_elf64(leaked_client),
+            Err(CompileError::OrphanedLiveResource { name, .. }) if name == "c"
+        ));
+
+        let src = include_str!("../../../tools/kres_http_mcp.kres");
+        let elf = compile_to_elf64(src).expect("compile tools/kres_http_mcp.kres");
+        let bin_path = std::env::temp_dir().join(format!("kres_mcp_bin_{}", std::process::id()));
+        let sock_path = std::env::temp_dir().join(format!("kres_mcp_test_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        std::fs::write(&bin_path, &elf).expect("write mcp binary");
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+
+        let mut child = Command::new(&bin_path)
+            .env("KRES_UNIX_SOCK", &sock_path)
+            .env("KRES_MAX_REQUESTS", "6")
+            .spawn()
+            .expect("spawn kres_http_mcp");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for unix socket {}",
+                sock_path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let send_http = |req: &str| -> String {
+            let mut stream = UnixStream::connect(&sock_path).expect("connect to kres-mcp");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("set_read_timeout");
+            stream.write_all(req.as_bytes()).expect("write HTTP request");
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).expect("read HTTP response");
+            resp
+        };
+
+        // 1. GET /health
+        let r1 = send_http("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"), "r1={r1}");
+        assert!(r1.contains("\"status\":\"ok\""), "r1={r1}");
+        assert!(r1.contains("\"engine\":\"kres\""), "r1={r1}");
+
+        // 2. GET /
+        let r2 = send_http("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(r2.starts_with("HTTP/1.1 200 OK\r\n"), "r2={r2}");
+        assert!(r2.contains("text/html"), "r2={r2}");
+        assert!(r2.contains("#E11D3E"), "r2={r2}");
+
+        // 3. POST /mcp (initialize)
+        let init_body = r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}"#;
+        let r3 = send_http(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            init_body.len(),
+            init_body
+        ));
+        assert!(r3.starts_with("HTTP/1.1 200 OK\r\n"), "r3={r3}");
+        assert!(r3.contains("\"id\":7"), "r3={r3}");
+        assert!(r3.contains("\"protocolVersion\":\"2024-11-05\""), "r3={r3}");
+        assert!(r3.contains("kres-mcp"), "r3={r3}");
+
+        // 4. POST /mcp (tools/list)
+        let list_body = r#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#;
+        let r4 = send_http(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            list_body.len(),
+            list_body
+        ));
+        assert!(r4.starts_with("HTTP/1.1 200 OK\r\n"), "r4={r4}");
+        assert!(r4.contains("kres_stats"), "r4={r4}");
+        assert!(r4.contains("kres_rand"), "r4={r4}");
+        assert!(r4.contains("kres_hash"), "r4={r4}");
+
+        // 5. POST /mcp (tools/call kres_rand)
+        let rand_body = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"kres_rand","arguments":{}}}"#;
+        let r5 = send_http(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            rand_body.len(),
+            rand_body
+        ));
+        assert!(r5.starts_with("HTTP/1.1 200 OK\r\n"), "r5={r5}");
+        assert!(r5.contains("\"id\":9"), "r5={r5}");
+        let text_marker = "\"text\":\"";
+        let start = r5.find(text_marker).expect("kres_rand text field") + text_marker.len();
+        let end = start + r5[start..].find('"').expect("closing quote");
+        let num_str = &r5[start..end];
+        let parsed: u64 = num_str.parse().expect("numeric CSPRNG value");
+        assert!(parsed > 0, "expected non-zero CSPRNG u64, got {parsed}");
+
+        // 6. GET /nope
+        let r6 = send_http("GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(r6.starts_with("HTTP/1.1 404 Not Found\r\n"), "r6={r6}");
+        assert!(r6.contains("\"error\":\"not_found\""), "r6={r6}");
+
+        let status = child.wait().expect("wait for kres_http_mcp exit");
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(status.code(), Some(0), "expected clean exit 0, got {status:?}");
+    }
 }

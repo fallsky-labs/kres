@@ -1,0 +1,777 @@
+// tools/kres_http_mcp.kres — Zero-libc Bare-Metal epoll HTTP/1.1 + MCP JSON-RPC 2.0 Server
+//
+// Compiled directly by `kresc` to a tiny W^X static ELF64 with zero external dependencies,
+// zero LLVM, and zero libc.
+//
+// Features:
+//   - Mode selection:
+//       KRES_UNIX_SOCK=<path>  -> listens on AF_UNIX stream socket (sandbox-safe / local IPC)
+//       otherwise              -> listens on 127.0.0.1:<port> (argv[1], default 8080)
+//   - Optional KRES_MAX_REQUESTS=<N> cleanly shuts down after serving N requests (0 = unlimited).
+//   - epoll-driven accept & request loop (EPOLLIN = 1) with non-fatal `try-sock-accept`.
+//   - Per-request 24 KiB scratch slab gated by `try-alloc-slab` (Masach backpressure on full arena),
+//     wiped cleanly with `wipe-arena` after every response for constant memory footprint.
+//   - Stratified 4-Ring architecture:
+//       ring 0  pure math (rolling polynomial hash, ASCII digit predicate)
+//       ring 1  arena HTTP/1.1 parser, JSON-RPC 2.0 matcher, Cold Signal HTML/JSON response builder
+//       ring 2  env vars, argv, clock_gettime, getrandom CSPRNG, stdout logging
+//       ring 3  AF_INET/AF_UNIX listener sockets, epoll event loop, linear client socket lifecycle
+//
+// Endpoints:
+//   GET  /health  -> 200 OK JSON (status, engine, version, uptime_ms, requests, arena_used)
+//   GET  /        -> 200 OK Cold Signal HTML status dashboard
+//   POST /mcp     -> MCP JSON-RPC 2.0 (initialize, tools/list, tools/call: kres_stats/kres_rand/kres_hash)
+//   *             -> 404 Not Found JSON {"error":"not_found"}
+
+arena 4M
+
+cap args   : Args
+cap arena  : Arena
+cap stdout : Stdout
+cap proc   : Process
+cap clock  : Clock
+cap rng    : Rng
+cap net    : Net
+cap fuel   : Fuel
+
+// ============================================================================
+// Per-request slab layout (req_slab = 24576 B):
+//   +0      rx_buf    (4096 B: inbound HTTP request)
+//   +4096   body_buf  (8192 B: outbound HTTP response body)
+//   +12288  tx_buf    (8704 B: outbound HTTP headers + body)
+//   +20992  ctx       (256 B: per-request control block)
+//
+// Control block (ctx):
+//   +0    rx_buf ptr
+//   +8    rx_len
+//   +16   body_buf ptr
+//   +24   body_len
+//   +32   tx_buf ptr
+//   +40   tx_len
+//   +48   uptime_ms
+//   +56   req_count
+//   +64   arena_used
+//   +72   fuel_left
+//   +80   rand_u64
+//   +88   resp_code   (200 or 404)
+//   +96   ctype_kind  (0 = application/json, 1 = text/html)
+//   +104  body_max    (8192)
+//   +112  tx_max      (8704)
+//   +120  id_val      (JSON-RPC numeric id, default 1)
+//   +200  digits      (24 B scratch for decimal formatting)
+// ============================================================================
+
+// ============================================================================
+// Ring 0: Pure Compute (zero capabilities)
+// ============================================================================
+
+def-fn poly-hash-step ring 0 from h against b to out {
+    set-val of (((h * 131) + b) % 1000000007) to out
+}
+
+def-fn is-digit ring 0 of ch to out {
+    set-val of 0 to out
+    if ch >= 48 {
+        if ch <= 57 {
+            set-val of 1 to out
+        }
+    }
+}
+
+def-fn is-json-ws ring 0 of ch to out {
+    set-val of 0 to out
+    if ch == 32 { set-val of 1 to out }
+    if ch == 9  { set-val of 1 to out }
+    if ch == 10 { set-val of 1 to out }
+    if ch == 13 { set-val of 1 to out }
+}
+
+// ============================================================================
+// Ring 1: Arena String, HTTP, JSON-RPC 2.0 & Response Helpers
+// ============================================================================
+
+def-fn cstr-len ring 1 from ptr in arena : Arena f : Fuel to len {
+    set-val of 0 to len
+    looping f of 4096 {
+        load-u8 in arena of (ptr + len) to b
+        if b == 0 { break }
+        add-val !len of 1
+    }
+}
+
+def-fn parse-u64 ring 1 from ptr in arena : Arena f : Fuel to val {
+    set-val of 0 to val
+    set-val of 0 to i
+    looping f of 24 {
+        load-u8 in arena of (ptr + i) to ch
+        is-digit of ch to ok
+        if ok == 0 { break }
+        set-val of ((val * 10) + (ch - 48)) to val
+        add-val !i of 1
+    }
+}
+
+def-fn body-append-byte ring 1 from ctx against ch in arena : Arena {
+    load-u64 in arena of (ctx + 16) to bbuf
+    load-u64 in arena of (ctx + 24) to blen
+    load-u64 in arena of (ctx + 104) to bmax
+    if blen < bmax {
+        store-u8 in arena from (bbuf + blen) of ch
+        add-val !blen of 1
+        store-u64 in arena from (ctx + 24) of blen
+    }
+}
+
+def-fn body-append-cstr ring 1 from ctx against src in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 16) to bbuf
+    load-u64 in arena of (ctx + 24) to blen
+    load-u64 in arena of (ctx + 104) to bmax
+    set-val of 0 to i
+    looping f of 2048 {
+        load-u8 in arena of (src + i) to ch
+        if ch == 0 { break }
+        if blen >= bmax { break }
+        store-u8 in arena from (bbuf + blen) of ch
+        add-val !blen of 1
+        add-val !i of 1
+    }
+    store-u64 in arena from (ctx + 24) of blen
+}
+
+def-fn body-append-u64 ring 1 from ctx against val in arena : Arena f : Fuel {
+    if val == 0 {
+        body-append-byte from ctx against 48 in arena
+    } else {
+        set-val of val to cur
+        set-val of 0 to n
+        looping f of 24 {
+            if cur == 0 { break }
+            set-val of (cur % 10) to d
+            store-u8 in arena from (ctx + 200 + n) of (48 + d)
+            set-val of (cur / 10) to cur
+            add-val !n of 1
+        }
+        looping f of 24 {
+            if n == 0 { break }
+            sub-val !n of 1
+            load-u8 in arena of (ctx + 200 + n) to ch
+            body-append-byte from ctx against ch in arena
+        }
+    }
+}
+
+def-fn tx-append-cstr ring 1 from ctx against src in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 32) to tbuf
+    load-u64 in arena of (ctx + 40) to tlen
+    load-u64 in arena of (ctx + 112) to tmax
+    set-val of 0 to i
+    looping f of 1024 {
+        load-u8 in arena of (src + i) to ch
+        if ch == 0 { break }
+        if tlen >= tmax { break }
+        store-u8 in arena from (tbuf + tlen) of ch
+        add-val !tlen of 1
+        add-val !i of 1
+    }
+    store-u64 in arena from (ctx + 40) of tlen
+}
+
+def-fn tx-append-u64 ring 1 from ctx against val in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 32) to tbuf
+    load-u64 in arena of (ctx + 40) to tlen
+    load-u64 in arena of (ctx + 112) to tmax
+    if val == 0 {
+        if tlen < tmax {
+            store-u8 in arena from (tbuf + tlen) of 48
+            add-val !tlen of 1
+            store-u64 in arena from (ctx + 40) of tlen
+        }
+    } else {
+        set-val of val to cur
+        set-val of 0 to n
+        looping f of 24 {
+            if cur == 0 { break }
+            set-val of (cur % 10) to d
+            store-u8 in arena from (ctx + 200 + n) of (48 + d)
+            set-val of (cur / 10) to cur
+            add-val !n of 1
+        }
+        looping f of 24 {
+            if n == 0 { break }
+            sub-val !n of 1
+            if tlen >= tmax { break }
+            load-u8 in arena of (ctx + 200 + n) to ch
+            store-u8 in arena from (tbuf + tlen) of ch
+            add-val !tlen of 1
+        }
+        store-u64 in arena from (ctx + 40) of tlen
+    }
+}
+
+def-fn rx-starts-with ring 1 from ctx against pat in arena : Arena f : Fuel to matched {
+    load-u64 in arena of (ctx + 0) to rx
+    load-u64 in arena of (ctx + 8) to rlen
+    set-val of 1 to matched
+    set-val of 0 to i
+    looping f of 128 {
+        load-u8 in arena of (pat + i) to pb
+        if pb == 0 { break }
+        if i >= rlen {
+            set-val of 0 to matched
+            break
+        }
+        load-u8 in arena of (rx + i) to rb
+        if rb != pb {
+            set-val of 0 to matched
+            break
+        }
+        add-val !i of 1
+    }
+}
+
+def-fn rx-contains ring 1 from ctx against pat in arena : Arena f : Fuel to found {
+    load-u64 in arena of (ctx + 0) to rx
+    load-u64 in arena of (ctx + 8) to rlen
+    cstr-len from pat in arena f to plen
+    set-val of 0 to found
+    if plen > 0 {
+        if plen <= rlen {
+            set-val of ((rlen - plen) + 1) to max_pos
+            set-val of 0 to pos
+            looping f of 4096 {
+                if pos >= max_pos { break }
+                set-val of 1 to eq
+                set-val of 0 to j
+                looping f of 128 {
+                    if j >= plen { break }
+                    load-u8 in arena of (rx + pos + j) to rb
+                    load-u8 in arena of (pat + j) to pb
+                    if rb != pb {
+                        set-val of 0 to eq
+                        break
+                    }
+                    add-val !j of 1
+                }
+                if eq == 1 {
+                    set-val of 1 to found
+                    break
+                }
+                add-val !pos of 1
+            }
+        }
+    }
+}
+
+// Extracts numeric `"id":<num>` from JSON request body (defaults to 1).
+def-fn extract-json-id ring 1 from ctx in arena : Arena f : Fuel to id_val {
+    load-u64 in arena of (ctx + 0) to rx
+    load-u64 in arena of (ctx + 8) to rlen
+    set-val of 1 to id_val
+    set-val of 0 to pos
+    if rlen >= 5 {
+        set-val of (rlen - 4) to max_pos
+        looping f of 4096 {
+            if pos >= max_pos { break }
+            load-u8 in arena of (rx + pos) to c0
+            load-u8 in arena of (rx + pos + 1) to c1
+            load-u8 in arena of (rx + pos + 2) to c2
+            load-u8 in arena of (rx + pos + 3) to c3
+            // Match `"id"` (34, 105, 100, 34)
+            if c0 == 34 {
+                if c1 == 105 {
+                    if c2 == 100 {
+                        if c3 == 34 {
+                            set-val of (pos + 4) to k
+                            looping f of 16 {
+                                if k >= rlen { break }
+                                load-u8 in arena of (rx + k) to ws
+                                is-json-ws of ws to isws
+                                if isws == 0 { break }
+                                add-val !k of 1
+                            }
+                            if k < rlen {
+                                load-u8 in arena of (rx + k) to colon
+                                if colon == 58 {
+                                    add-val !k of 1
+                                    looping f of 16 {
+                                        if k >= rlen { break }
+                                        load-u8 in arena of (rx + k) to ws2
+                                        is-json-ws of ws2 to isws2
+                                        if isws2 == 0 { break }
+                                        add-val !k of 1
+                                    }
+                                    if k < rlen {
+                                        load-u8 in arena of (rx + k) to d0
+                                        is-digit of d0 to ok0
+                                        if ok0 == 1 {
+                                            set-val of 0 to parsed
+                                            looping f of 20 {
+                                                if k >= rlen { break }
+                                                load-u8 in arena of (rx + k) to dc
+                                                is-digit of dc to okd
+                                                if okd == 0 { break }
+                                                set-val of ((parsed * 10) + (dc - 48)) to parsed
+                                                add-val !k of 1
+                                            }
+                                            set-val of parsed to id_val
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            add-val !pos of 1
+        }
+    }
+    store-u64 in arena from (ctx + 120) of id_val
+}
+
+// Finds byte offset right after `\r\n\r\n` header terminator (0 if absent).
+def-fn find-http-body ring 1 from ctx in arena : Arena f : Fuel to body_off {
+    load-u64 in arena of (ctx + 0) to rx
+    load-u64 in arena of (ctx + 8) to rlen
+    set-val of 0 to body_off
+    if rlen >= 4 {
+        set-val of (rlen - 3) to max_pos
+        set-val of 0 to pos
+        looping f of 4096 {
+            if pos >= max_pos { break }
+            load-u8 in arena of (rx + pos) to c0
+            load-u8 in arena of (rx + pos + 1) to c1
+            load-u8 in arena of (rx + pos + 2) to c2
+            load-u8 in arena of (rx + pos + 3) to c3
+            if c0 == 13 {
+                if c1 == 10 {
+                    if c2 == 13 {
+                        if c3 == 10 {
+                            set-val of (pos + 4) to body_off
+                            break
+                        }
+                    }
+                }
+            }
+            add-val !pos of 1
+        }
+    }
+}
+
+def-fn hash-http-body ring 1 from ctx in arena : Arena f : Fuel to h {
+    load-u64 in arena of (ctx + 0) to rx
+    load-u64 in arena of (ctx + 8) to rlen
+    find-http-body from ctx in arena f to start
+    set-val of 0 to h
+    set-val of start to pos
+    looping f of 4096 {
+        if pos >= rlen { break }
+        load-u8 in arena of (rx + pos) to b
+        poly-hash-step from h against b to h
+        add-val !pos of 1
+    }
+}
+
+def-fn write-health-body ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 48) to up_ms
+    load-u64 in arena of (ctx + 56) to reqs
+    load-u64 in arena of (ctx + 64) to used
+    str-copy in arena of "{\"status\":\"ok\",\"engine\":\"kres\",\"version\":\"1.1.0\",\"uptime_ms\":" to p1
+    body-append-cstr from ctx against p1 in arena f
+    body-append-u64 from ctx against up_ms in arena f
+    str-copy in arena of ",\"requests\":" to p2
+    body-append-cstr from ctx against p2 in arena f
+    body-append-u64 from ctx against reqs in arena f
+    str-copy in arena of ",\"arena_used\":" to p3
+    body-append-cstr from ctx against p3 in arena f
+    body-append-u64 from ctx against used in arena f
+    str-copy in arena of "}" to p4
+    body-append-cstr from ctx against p4 in arena f
+    store-u64 in arena from (ctx + 88) of 200
+    store-u64 in arena from (ctx + 96) of 0
+}
+
+def-fn write-index-html ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 48) to up_ms
+    load-u64 in arena of (ctx + 56) to reqs
+    load-u64 in arena of (ctx + 64) to used
+    str-copy in arena of "<!doctype html><html><head><meta charset=\"utf-8\"><title>Kres HTTP + MCP</title>" to h1
+    body-append-cstr from ctx against h1 in arena f
+    str-copy in arena of "<style>body{background:#080D13;color:#E8F0F4;font-family:ui-monospace,SFMono-Regular,monospace;margin:0;padding:40px}" to h2
+    body-append-cstr from ctx against h2 in arena f
+    str-copy in arena of ".card{max-width:680px;border:1px solid #526371;border-top:3px solid #E11D3E;padding:28px;background:#0D1520}" to h3
+    body-append-cstr from ctx against h3 in arena f
+    str-copy in arena of "h1{margin:0 0 8px;color:#E8F0F4;letter-spacing:.08em}span.red{color:#E11D3E}span.ice{color:#75BBD0}" to h4
+    body-append-cstr from ctx against h4 in arena f
+    str-copy in arena of ".grid{display:flex;gap:24px;margin:20px 0}.stat b{display:block;font-size:22px;color:#75BBD0}" to h5
+    body-append-cstr from ctx against h5 in arena f
+    str-copy in arena of "li{margin:6px 0;color:#E8F0F4}small{color:#526371}</style></head><body><div class=\"card\">" to h6
+    body-append-cstr from ctx against h6 in arena f
+    str-copy in arena of "<h1><span class=\"red\">KRES</span> HTTP/1.1 + MCP</h1><small>Zero-libc W^X epoll engine · v1.1.0</small>" to h7
+    body-append-cstr from ctx against h7 in arena f
+    str-copy in arena of "<div class=\"grid\"><div class=\"stat\"><small>UPTIME (MS)</small><b>" to h8
+    body-append-cstr from ctx against h8 in arena f
+    body-append-u64 from ctx against up_ms in arena f
+    str-copy in arena of "</b></div><div class=\"stat\"><small>REQUESTS</small><b>" to h9
+    body-append-cstr from ctx against h9 in arena f
+    body-append-u64 from ctx against reqs in arena f
+    str-copy in arena of "</b></div><div class=\"stat\"><small>ARENA USED (B)</small><b>" to h10
+    body-append-cstr from ctx against h10 in arena f
+    body-append-u64 from ctx against used in arena f
+    str-copy in arena of "</b></div></div><ul><li><span class=\"ice\">GET /health</span> — runtime metrics JSON</li>" to h11
+    body-append-cstr from ctx against h11 in arena f
+    str-copy in arena of "<li><span class=\"ice\">POST /mcp</span> — JSON-RPC 2.0 (initialize, tools/list, tools/call)</li>" to h12
+    body-append-cstr from ctx against h12 in arena f
+    str-copy in arena of "<li>Tools: <span class=\"red\">kres_stats</span>, <span class=\"red\">kres_rand</span>, <span class=\"red\">kres_hash</span></li></ul>" to h13
+    body-append-cstr from ctx against h13 in arena f
+    str-copy in arena of "</div></body></html>" to h14
+    body-append-cstr from ctx against h14 in arena f
+    store-u64 in arena from (ctx + 88) of 200
+    store-u64 in arena from (ctx + 96) of 1
+}
+
+def-fn write-mcp-response ring 1 from ctx in arena : Arena f : Fuel {
+    extract-json-id from ctx in arena f to id_val
+    load-u64 in arena of (ctx + 48) to up_ms
+    load-u64 in arena of (ctx + 56) to reqs
+    load-u64 in arena of (ctx + 64) to used
+    load-u64 in arena of (ctx + 72) to fleft
+    load-u64 in arena of (ctx + 80) to rnum
+
+    store-u64 in arena from (ctx + 88) of 200
+    store-u64 in arena from (ctx + 96) of 0
+
+    str-copy in arena of "{\"jsonrpc\":\"2.0\",\"id\":" to p_hdr
+    body-append-cstr from ctx against p_hdr in arena f
+    body-append-u64 from ctx against id_val in arena f
+
+    str-copy in arena of "initialize" to m_init
+    rx-contains from ctx against m_init in arena f to is_init
+    if is_init == 1 {
+        str-copy in arena of ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"kres-mcp\",\"version\":\"1.1.0\"}}}" to ri
+        body-append-cstr from ctx against ri in arena f
+    } else {
+        str-copy in arena of "tools/list" to m_list
+        rx-contains from ctx against m_list in arena f to is_list
+        if is_list == 1 {
+            str-copy in arena of ",\"result\":{\"tools\":[{\"name\":\"kres_stats\",\"description\":\"Live uptime, requests, arena usage, fuel left\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," to rl1
+            body-append-cstr from ctx against rl1 in arena f
+            str-copy in arena of "{\"name\":\"kres_rand\",\"description\":\"64-bit CSPRNG integer via SYS_getrandom\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," to rl2
+            body-append-cstr from ctx against rl2 in arena f
+            str-copy in arena of "{\"name\":\"kres_hash\",\"description\":\"Polynomial hash mod 1000000007 over request body\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}}]}}" to rl3
+            body-append-cstr from ctx against rl3 in arena f
+        } else {
+            str-copy in arena of "tools/call" to m_call
+            rx-contains from ctx against m_call in arena f to is_call
+            if is_call == 1 {
+                str-copy in arena of "kres_stats" to t_stats
+                rx-contains from ctx against t_stats in arena f to is_stats
+                if is_stats == 1 {
+                    str-copy in arena of ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"uptime_ms=" to rs1
+                    body-append-cstr from ctx against rs1 in arena f
+                    body-append-u64 from ctx against up_ms in arena f
+                    str-copy in arena of " requests=" to rs2
+                    body-append-cstr from ctx against rs2 in arena f
+                    body-append-u64 from ctx against reqs in arena f
+                    str-copy in arena of " arena_used=" to rs3
+                    body-append-cstr from ctx against rs3 in arena f
+                    body-append-u64 from ctx against used in arena f
+                    str-copy in arena of " fuel_left=" to rs4
+                    body-append-cstr from ctx against rs4 in arena f
+                    body-append-u64 from ctx against fleft in arena f
+                    str-copy in arena of "\"}]}}" to rs5
+                    body-append-cstr from ctx against rs5 in arena f
+                } else {
+                    str-copy in arena of "kres_rand" to t_rand
+                    rx-contains from ctx against t_rand in arena f to is_rand
+                    if is_rand == 1 {
+                        str-copy in arena of ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" to rr1
+                        body-append-cstr from ctx against rr1 in arena f
+                        body-append-u64 from ctx against rnum in arena f
+                        str-copy in arena of "\"}]}}" to rr2
+                        body-append-cstr from ctx against rr2 in arena f
+                    } else {
+                        str-copy in arena of "kres_hash" to t_hash
+                        rx-contains from ctx against t_hash in arena f to is_hash
+                        if is_hash == 1 {
+                            hash-http-body from ctx in arena f to hval
+                            str-copy in arena of ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" to rh1
+                            body-append-cstr from ctx against rh1 in arena f
+                            body-append-u64 from ctx against hval in arena f
+                            str-copy in arena of "\"}]}}" to rh2
+                            body-append-cstr from ctx against rh2 in arena f
+                        } else {
+                            str-copy in arena of ",\"error\":{\"code\":-32601,\"message\":\"unknown tool\"}}" to re_t
+                            body-append-cstr from ctx against re_t in arena f
+                        }
+                    }
+                }
+            } else {
+                str-copy in arena of ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}" to re_m
+                body-append-cstr from ctx against re_m in arena f
+            }
+        }
+    }
+}
+
+def-fn write-not-found ring 1 from ctx in arena : Arena f : Fuel {
+    str-copy in arena of "{\"error\":\"not_found\"}" to nf
+    body-append-cstr from ctx against nf in arena f
+    store-u64 in arena from (ctx + 88) of 404
+    store-u64 in arena from (ctx + 96) of 0
+}
+
+def-fn build-http-response ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 88) to code
+    load-u64 in arena of (ctx + 96) to ckind
+    load-u64 in arena of (ctx + 16) to bbuf
+    load-u64 in arena of (ctx + 24) to blen
+    load-u64 in arena of (ctx + 32) to tbuf
+    load-u64 in arena of (ctx + 112) to tmax
+
+    store-u64 in arena from (ctx + 40) of 0
+    if code == 200 {
+        str-copy in arena of "HTTP/1.1 200 OK\r\n" to s200
+        tx-append-cstr from ctx against s200 in arena f
+    } else {
+        str-copy in arena of "HTTP/1.1 404 Not Found\r\n" to s404
+        tx-append-cstr from ctx against s404 in arena f
+    }
+    if ckind == 1 {
+        str-copy in arena of "Content-Type: text/html; charset=utf-8\r\n" to ct_h
+        tx-append-cstr from ctx against ct_h in arena f
+    } else {
+        str-copy in arena of "Content-Type: application/json\r\n" to ct_j
+        tx-append-cstr from ctx against ct_j in arena f
+    }
+    str-copy in arena of "Content-Length: " to cl_h
+    tx-append-cstr from ctx against cl_h in arena f
+    tx-append-u64 from ctx against blen in arena f
+    str-copy in arena of "\r\nConnection: close\r\n\r\n" to hdr_end
+    tx-append-cstr from ctx against hdr_end in arena f
+
+    // Copy body_buf[0..blen] into tx_buf[tlen..]
+    load-u64 in arena of (ctx + 40) to tlen
+    set-val of 0 to i
+    looping f of 8192 {
+        if i >= blen { break }
+        if tlen >= tmax { break }
+        load-u8 in arena of (bbuf + i) to ch
+        store-u8 in arena from (tbuf + tlen) of ch
+        add-val !tlen of 1
+        add-val !i of 1
+    }
+    store-u64 in arena from (ctx + 40) of tlen
+}
+
+def-fn route-request ring 1 from ctx in arena : Arena f : Fuel {
+    str-copy in arena of "GET /health " to r_health
+    str-copy in arena of "GET /health\r" to r_health_cr
+    str-copy in arena of "GET / " to r_root
+    str-copy in arena of "POST /mcp " to r_mcp
+    str-copy in arena of "POST /mcp\r" to r_mcp_cr
+
+    rx-starts-with from ctx against r_health in arena f to m1
+    rx-starts-with from ctx against r_health_cr in arena f to m1b
+    if (m1 | m1b) == 1 {
+        write-health-body from ctx in arena f
+    } else {
+        rx-starts-with from ctx against r_root in arena f to m2
+        if m2 == 1 {
+            write-index-html from ctx in arena f
+        } else {
+            rx-starts-with from ctx against r_mcp in arena f to m3
+            rx-starts-with from ctx against r_mcp_cr in arena f to m3b
+            if (m3 | m3b) == 1 {
+                write-mcp-response from ctx in arena f
+            } else {
+                write-not-found from ctx in arena f
+            }
+        }
+    }
+    build-http-response from ctx in arena f
+}
+
+// ============================================================================
+// Ring 3 Entry Point: Startup, epoll Event Loop & Linear Resource Cleanup
+// ============================================================================
+
+set-fuel !fuel of 1000000000
+clock-ns via clock to start_ns
+set-val of 0 to req_count
+set-val of 0 to max_reqs
+
+env-copy of "KRES_MAX_REQUESTS" in arena via args to opt_max
+if no opt_max {
+    set-val of 0 to max_reqs
+} else {
+    set-val of opt_max to max_ptr
+    parse-u64 from max_ptr in arena fuel to max_reqs
+}
+
+// Default TCP port from argv[1], falling back to 8080
+set-val of 8080 to port
+arg-count via args to argc
+if argc > 1 {
+    arg-copy of 1 in arena via args to port_ptr
+    parse-u64 from port_ptr in arena fuel to pval
+    if pval > 0 {
+        set-val of pval to port
+    }
+}
+
+// Bind listener: AF_UNIX if KRES_UNIX_SOCK is set, otherwise 127.0.0.1:<port>.
+// Each branch linearly owns and closes `srv` and `ep` (Invariant I-3).
+env-copy of "KRES_UNIX_SOCK" in arena via args to opt_unix
+if no opt_unix {
+    sock-listen-tcp of port via net to srv
+    wipe-arena !arena
+
+    epoll-create via net to ep
+    epoll-add !ep of srv against 1 via net // EPOLLIN = 1
+
+    looping fuel of 10000000 {
+        epoll-wait !ep of 5000 via net to ready_fd
+        if ready_fd > 0 {
+            try-sock-accept !srv via net to opt_client
+            if no opt_client {
+                out-write of "warn: accept returned errno\n" via stdout
+            } else {
+                unwrap-sock !opt_client to client
+                // Masach backpressure: allocate per-request 24 KiB scratch slab non-fatally
+                try-alloc-slab in arena of 24576 to opt_slab
+                if no opt_slab {
+                    out-write of "503 Service Unavailable\n" via stdout
+                } else {
+                    set-val of opt_slab to slab
+                    set-val of slab to rx_buf
+                    set-val of (slab + 4096) to body_buf
+                    set-val of (slab + 12288) to tx_buf
+                    set-val of (slab + 20992) to ctx
+
+                    sock-recv !client in arena of rx_buf against 4096 via net to rx_len
+                    if rx_len > 0 {
+                        add-val !req_count of 1
+                        clock-ns via clock to now_ns
+                        set-val of ((now_ns - start_ns) / 1000000) to uptime_ms
+                        arena-used in arena to used_bytes
+                        fuel-left of fuel to fleft
+
+                        alloc-slab in arena of 8 to rbuf
+                        rand-bytes in arena of rbuf against 8 via rng
+                        load-u64 in arena of rbuf to rnum
+
+                        store-u64 in arena from (ctx + 0) of rx_buf
+                        store-u64 in arena from (ctx + 8) of rx_len
+                        store-u64 in arena from (ctx + 16) of body_buf
+                        store-u64 in arena from (ctx + 24) of 0
+                        store-u64 in arena from (ctx + 32) of tx_buf
+                        store-u64 in arena from (ctx + 40) of 0
+                        store-u64 in arena from (ctx + 48) of uptime_ms
+                        store-u64 in arena from (ctx + 56) of req_count
+                        store-u64 in arena from (ctx + 64) of used_bytes
+                        store-u64 in arena from (ctx + 72) of fleft
+                        store-u64 in arena from (ctx + 80) of rnum
+                        store-u64 in arena from (ctx + 88) of 200
+                        store-u64 in arena from (ctx + 96) of 0
+                        store-u64 in arena from (ctx + 104) of 8192
+                        store-u64 in arena from (ctx + 112) of 8704
+                        store-u64 in arena from (ctx + 120) of 1
+
+                        route-request from ctx in arena fuel
+
+                        load-u64 in arena of (ctx + 40) to tx_len
+                        sock-send !client in arena of tx_buf against tx_len via net
+                    }
+                }
+                close-sock !client via net
+                wipe-arena !arena
+                if max_reqs > 0 {
+                    if req_count >= max_reqs {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    close-epoll !ep via net
+    close-sock !srv via net
+} else {
+    set-val of opt_unix to unix_ptr
+    sock-listen-unix of unix_ptr via net to srv
+    wipe-arena !arena
+
+    epoll-create via net to ep
+    epoll-add !ep of srv against 1 via net // EPOLLIN = 1
+
+    looping fuel of 10000000 {
+        epoll-wait !ep of 5000 via net to ready_fd
+        if ready_fd > 0 {
+            try-sock-accept !srv via net to opt_client
+            if no opt_client {
+                out-write of "warn: accept returned errno\n" via stdout
+            } else {
+                unwrap-sock !opt_client to client
+                // Masach backpressure: allocate per-request 24 KiB scratch slab non-fatally
+                try-alloc-slab in arena of 24576 to opt_slab
+                if no opt_slab {
+                    out-write of "503 Service Unavailable\n" via stdout
+                } else {
+                    set-val of opt_slab to slab
+                    set-val of slab to rx_buf
+                    set-val of (slab + 4096) to body_buf
+                    set-val of (slab + 12288) to tx_buf
+                    set-val of (slab + 20992) to ctx
+
+                    sock-recv !client in arena of rx_buf against 4096 via net to rx_len
+                    if rx_len > 0 {
+                        add-val !req_count of 1
+                        clock-ns via clock to now_ns
+                        set-val of ((now_ns - start_ns) / 1000000) to uptime_ms
+                        arena-used in arena to used_bytes
+                        fuel-left of fuel to fleft
+
+                        alloc-slab in arena of 8 to rbuf
+                        rand-bytes in arena of rbuf against 8 via rng
+                        load-u64 in arena of rbuf to rnum
+
+                        store-u64 in arena from (ctx + 0) of rx_buf
+                        store-u64 in arena from (ctx + 8) of rx_len
+                        store-u64 in arena from (ctx + 16) of body_buf
+                        store-u64 in arena from (ctx + 24) of 0
+                        store-u64 in arena from (ctx + 32) of tx_buf
+                        store-u64 in arena from (ctx + 40) of 0
+                        store-u64 in arena from (ctx + 48) of uptime_ms
+                        store-u64 in arena from (ctx + 56) of req_count
+                        store-u64 in arena from (ctx + 64) of used_bytes
+                        store-u64 in arena from (ctx + 72) of fleft
+                        store-u64 in arena from (ctx + 80) of rnum
+                        store-u64 in arena from (ctx + 88) of 200
+                        store-u64 in arena from (ctx + 96) of 0
+                        store-u64 in arena from (ctx + 104) of 8192
+                        store-u64 in arena from (ctx + 112) of 8704
+                        store-u64 in arena from (ctx + 120) of 1
+
+                        route-request from ctx in arena fuel
+
+                        load-u64 in arena of (ctx + 40) to tx_len
+                        sock-send !client in arena of tx_buf against tx_len via net
+                    }
+                }
+                close-sock !client via net
+                wipe-arena !arena
+                if max_reqs > 0 {
+                    if req_count >= max_reqs {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    close-epoll !ep via net
+    close-sock !srv via net
+}
+
+seal-exit of 0 via proc

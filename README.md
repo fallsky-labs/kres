@@ -99,6 +99,7 @@ kresc lsp                                     # zero-dep JSON-RPC 2.0 Language S
 - `tools/kres_vault.kres` — Self-hosted RFC 8439 ChaCha20 + 256-bit Encrypt-then-MAC CLI vault (`41.8 KB` static W^X)
 - `tools/kres_raycaster.kres` — Zero-libc bare-metal Wayland 640×480 3D raycaster (`33.2 KB` static W^X)
 - `tools/kres_vulkan.kres` — Opt-in Ring 3 Vulkan VRAM probe & 16 MiB GPU allocator (`16.5 KB` dynamic W^X)
+- `tools/kres_http_mcp.kres` — Zero-libc `epoll` HTTP/1.1 + MCP JSON-RPC 2.0 server (`27.4 KB` static W^X)
 
 ## Verify Everything
 

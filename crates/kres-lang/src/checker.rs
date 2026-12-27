@@ -320,6 +320,10 @@ fn scan_edges_iterative(
                         local_stack = local_stack.max(48);
                     } else if verb == "out-f64" {
                         local_stack = local_stack.max(64);
+                    } else if verb == "sock-listen-unix" {
+                        local_stack = local_stack.max(128);
+                    } else if verb == "sock-listen-tcp" {
+                        local_stack = local_stack.max(32);
                     } else if verb == "sock-pair"
                         || verb == "epoll-add"
                         || verb == "epoll-wait"
@@ -3491,6 +3495,106 @@ impl Checker {
                 )?;
                 Ok(IrStmt::SockTcp {
                     net: net.to_string(),
+                    out: out.to_string(),
+                })
+            }
+            "sock-listen-tcp" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Genitive, Case::Instrumental, Case::Dative],
+                )?;
+                let net = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(net, line, Case::Instrumental, ValueType::Net, true, false)?;
+                let (port, pt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if pt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64 port",
+                        found: format!("{pt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::Sock),
+                )?;
+                Ok(IrStmt::SockListenTcp {
+                    net: net.to_string(),
+                    port,
+                    out: out.to_string(),
+                })
+            }
+            "sock-listen-unix" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Genitive, Case::Instrumental, Case::Dative],
+                )?;
+                let net = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(net, line, Case::Instrumental, ValueType::Net, true, false)?;
+                let (path, pt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if !matches!(pt, ValueType::U64 | ValueType::Ptr) && !matches!(path, IrExpr::Str(_)) {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64 path pointer or string literal",
+                        found: format!("{pt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::Sock),
+                )?;
+                Ok(IrStmt::SockListenUnix {
+                    net: net.to_string(),
+                    path,
+                    out: out.to_string(),
+                })
+            }
+            "try-sock-accept" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Accusative, Case::Instrumental, Case::Dative],
+                )?;
+                let srv = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(srv, line, Case::Accusative, ValueType::Sock, false, false)?;
+                let net = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(net, line, Case::Instrumental, ValueType::Net, true, false)?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_opt(scope, out, line)?;
+                Ok(IrStmt::TrySockAccept {
+                    net: net.to_string(),
+                    srv: srv.to_string(),
+                    out: out.to_string(),
+                })
+            }
+            "unwrap-sock" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Dative])?;
+                let opt_sock = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(opt_sock, line, Case::Accusative, ValueType::OptRaw, false, false)?;
+                scope.bindings.get_mut(opt_sock).expect("exists").state = BindingState::Consumed;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::Sock),
+                )?;
+                Ok(IrStmt::UnwrapSock {
+                    opt_sock: opt_sock.to_string(),
                     out: out.to_string(),
                 })
             }

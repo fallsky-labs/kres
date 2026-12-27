@@ -118,6 +118,20 @@ fn collect_syscalls(stmts: &[IrStmt], out: &mut BTreeSet<&'static str>) {
             IrStmt::SockTcp { .. } => {
                 out.insert("socket");
             }
+            IrStmt::SockListenTcp { .. } => {
+                out.insert("socket");
+                out.insert("setsockopt");
+                out.insert("bind");
+                out.insert("listen");
+            }
+            IrStmt::SockListenUnix { .. } => {
+                out.insert("socket");
+                out.insert("bind");
+                out.insert("listen");
+            }
+            IrStmt::TrySockAccept { .. } => {
+                out.insert("accept");
+            }
             IrStmt::SockUnixConnect { .. } => {
                 out.insert("socket");
                 out.insert("connect");
