@@ -8,6 +8,31 @@
 
 *Kres* (Polish for *boundary / limit / edge*) is a self-hosted, bare-metal, bounded systems programming language and deterministic runtime—built with zero external dependencies, no LLVM, and no `libc`.
 
+> **Status & Platform:** Native backends emit static W^X ELF64 binaries for **Linux x86-64** and **Linux AArch64** (`--target rust` for portable builds). `cap ffi` is an opt-in Ring 3 escape hatch explicitly flagged in `kresc --manifest`.
+
+## What Kres Looks Like
+
+```kres
+cap args   : Args       // explicit front-door capabilities (no ambient I/O)
+cap fs     : Fs
+cap arena  : Arena
+cap stdout : Stdout
+cap proc   : Process
+
+arg-copy of 1 in arena via args to path
+alloc-slab in arena of 4096 to buf
+
+try-open-read of path via fs to opt_fd
+if no opt_fd {          // spreading fail-closed negation: `opt_fd` is read-only here
+    out-write of "error: file not found\n" via stdout
+    seal-exit of 1 via proc
+}
+unwrap-fd !opt_fd to fd
+read-fd !fd in arena of buf against 4096 via fs to nbytes
+close-fd !fd via fs     // linear I-3: forgetting this is a compile error
+out-num of nbytes via stdout
+```
+
 ## Core Invariants (I-1 – I-8)
 
 - **Zero ambient I/O (`via`):** Code cannot touch stdout, disk, CLI args, sockets, RNG, clock, or FFI unless the capability is explicitly passed in.
