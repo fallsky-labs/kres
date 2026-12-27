@@ -1,0 +1,2981 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use crate::ast::{
+    BinOp, Case, CaseSlots, CompileError, Expr, FieldType, FnDef, Program, ResourceClass, Stmt,
+    StructDef, ValueType,
+};
+use crate::ir::{
+    ArenaState, CallGraphStats, FnSig, IrExpr, IrFn, IrProgram, IrStmt, MemWidth,
+};
+use crate::parser::BUILTIN_VERBS;
+
+const MAX_CALL_DEPTH: usize = 64;
+const MAX_STACK_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindingState {
+    Active,
+    Consumed,
+    Locked,
+    NegatedAbsence,
+}
+
+#[derive(Debug, Clone)]
+struct Binding {
+    line: usize,
+    class: ResourceClass,
+    ty: ValueType,
+    state: BindingState,
+    arena_state: ArenaState,
+    struct_name: Option<String>,
+}
+
+impl Binding {
+    fn simple(line: usize, class: ResourceClass, ty: ValueType) -> Self {
+        Self {
+            line,
+            class,
+            ty,
+            state: BindingState::Active,
+            arena_state: ArenaState::Idle,
+            struct_name: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Scope {
+    bindings: BTreeMap<String, Binding>,
+}
+
+impl Scope {
+    fn insert_new(&mut self, name: String, binding: Binding) -> Result<(), CompileError> {
+        if self.bindings.contains_key(&name) {
+            return Err(CompileError::DuplicateBinding {
+                line: binding.line,
+                name,
+            });
+        }
+        self.bindings.insert(name, binding);
+        Ok(())
+    }
+
+    fn get_checked(
+        &self,
+        name: &str,
+        line: usize,
+        allow_negated: bool,
+    ) -> Result<&Binding, CompileError> {
+        let b = self.bindings.get(name).ok_or_else(|| CompileError::UndefinedIdent {
+            line,
+            name: name.to_string(),
+        })?;
+        match b.state {
+            BindingState::Consumed => Err(CompileError::UseAfterConsume {
+                line,
+                name: name.to_string(),
+            }),
+            BindingState::Locked => Err(CompileError::ResourceLocked {
+                line,
+                name: name.to_string(),
+            }),
+            BindingState::NegatedAbsence if !allow_negated => {
+                Err(CompileError::WriteToNegatedAbsence {
+                    line,
+                    name: name.to_string(),
+                })
+            }
+            _ => Ok(b),
+        }
+    }
+
+    fn expect_type(
+        &self,
+        name: &str,
+        line: usize,
+        case: Case,
+        expected: ValueType,
+        require_cap: bool,
+        allow_negated: bool,
+    ) -> Result<(), CompileError> {
+        let b = self.get_checked(name, line, allow_negated)?;
+        if require_cap && b.class != ResourceClass::Cap {
+            return Err(CompileError::TypeMismatch {
+                line,
+                case,
+                expected: "cap",
+                found: format!("{:?} {:?}", b.class, b.ty),
+            });
+        }
+        if b.ty != expected {
+            return Err(CompileError::TypeMismatch {
+                line,
+                case,
+                expected: type_name(expected),
+                found: format!("{:?}", b.ty),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_live_cleanup(&self) -> Result<(), CompileError> {
+        for (name, b) in &self.bindings {
+            if b.class == ResourceClass::Live && b.state == BindingState::Active {
+                return Err(CompileError::OrphanedLiveResource {
+                    line: b.line,
+                    name: name.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn type_name(ty: ValueType) -> &'static str {
+    match ty {
+        ValueType::BlockStore => "BlockStore",
+        ValueType::Transport => "Transport",
+        ValueType::Logger => "Logger",
+        ValueType::Fuel => "Fuel",
+        ValueType::PingPongArena => "PingPongArena",
+        ValueType::FixedPool => "FixedPool",
+        ValueType::Controller => "Controller",
+        ValueType::Wal => "Wal",
+        ValueType::Key16 => "Key16",
+        ValueType::Bytes => "Bytes",
+        ValueType::BytesMut => "BytesMut",
+        ValueType::U64 => "U64",
+        ValueType::PeerId => "PeerId",
+        ValueType::Telemetry => "Telemetry",
+        ValueType::Decision => "Decision",
+        ValueType::Ticket => "Ticket",
+        ValueType::Handle => "Handle",
+        ValueType::OptRaw => "OptRaw",
+        ValueType::Stdout => "Stdout",
+        ValueType::Process => "Process",
+        ValueType::Arena => "Arena",
+        ValueType::Key => "Key",
+        ValueType::Args => "Args",
+        ValueType::Fs => "Fs",
+        ValueType::Fd => "Fd",
+        ValueType::Net => "Net",
+        ValueType::Sock => "Sock",
+        ValueType::Ptr => "Ptr",
+    }
+}
+
+fn forbid_cases(
+    cases: &CaseSlots,
+    line: usize,
+    verb: &str,
+    allowed: &[Case],
+) -> Result<(), CompileError> {
+    let flags = [
+        (Case::Nominative, cases.nominative.is_some()),
+        (Case::Accusative, cases.accusative.is_some()),
+        (Case::Genitive, cases.genitive.is_some()),
+        (Case::AblativeFrom, cases.from.is_some()),
+        (Case::AblativeAgainst, cases.against.is_some()),
+        (Case::Dative, cases.dative.is_some()),
+        (Case::Instrumental, cases.instrumental.is_some()),
+        (Case::Locative, cases.locative.is_some()),
+        (Case::Vocative, cases.vocative.is_some()),
+    ];
+    for (c, present) in flags {
+        if present && !allowed.contains(&c) {
+            return Err(CompileError::UnexpectedCase {
+                line,
+                verb: verb.to_string(),
+                case: c,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn req<'a>(
+    opt: &'a Option<String>,
+    line: usize,
+    verb: &str,
+    case: Case,
+) -> Result<&'a str, CompileError> {
+    opt.as_deref().ok_or_else(|| CompileError::MissingCase {
+        line,
+        verb: verb.to_string(),
+        case,
+    })
+}
+
+fn req_expr<'a>(
+    opt: &'a Option<Expr>,
+    line: usize,
+    verb: &str,
+    case: Case,
+) -> Result<&'a Expr, CompileError> {
+    opt.as_ref().ok_or_else(|| CompileError::MissingCase {
+        line,
+        verb: verb.to_string(),
+        case,
+    })
+}
+
+/// Forbids aliasing the same variable in `!x` (Accusative) and `to x` (Dative).
+fn forbid_acc_dat_alias(cases: &CaseSlots, line: usize) -> Result<(), CompileError> {
+    if let (Some(acc), Some(dat)) = (&cases.accusative, &cases.dative) {
+        if acc == dat {
+            return Err(CompileError::AliasedArgs {
+                line,
+                name: acc.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Iterative DAG Cycle Detector & Exact Static Stack-Byte Bounder (Invariant I-7)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct CallEdge {
+    callee: usize,
+    line: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Color {
+    White,
+    Gray,
+    Black,
+}
+
+fn expr_stack_depth(expr: &Expr) -> usize {
+    match expr {
+        Expr::Int(_) | Expr::Str(_) | Expr::Ident(_) | Expr::Field { .. } => 0,
+        Expr::BinOp { lhs, rhs, .. } => {
+            (8 + expr_stack_depth(rhs)).max(expr_stack_depth(lhs))
+        }
+        Expr::Call { args, .. } => args
+            .iter()
+            .map(|a| expr_stack_depth(&a.expr))
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+fn collect_expr_edges(
+    expr: &Expr,
+    fn_index: &BTreeMap<String, usize>,
+    edges: &mut Vec<CallEdge>,
+) -> Result<(), CompileError> {
+    match expr {
+        Expr::BinOp { lhs, rhs, .. } => {
+            collect_expr_edges(lhs, fn_index, edges)?;
+            collect_expr_edges(rhs, fn_index, edges)?;
+        }
+        Expr::Call { verb, args, line: cl } => {
+            if verb != "diff" && !BUILTIN_VERBS.contains(&verb.as_str()) {
+                let &callee = fn_index.get(verb).ok_or_else(|| CompileError::UnknownVerb {
+                    line: *cl,
+                    verb: verb.clone(),
+                })?;
+                edges.push(CallEdge { callee, line: *cl });
+            }
+            for arg in args {
+                collect_expr_edges(&arg.expr, fn_index, edges)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn scan_edges_iterative(
+    root: &[Stmt],
+    fn_index: &BTreeMap<String, usize>,
+) -> Result<(Vec<CallEdge>, usize), CompileError> {
+    let mut edges = Vec::new();
+    let mut local_stack = 0usize;
+    let mut worklist: Vec<&[Stmt]> = vec![root];
+
+    while let Some(slice) = worklist.pop() {
+        for s in slice {
+            match s {
+                Stmt::VerbCall { line, verb, cases, body } => {
+                    if verb == "out-num" {
+                        local_stack = local_stack.max(48);
+                    } else if verb == "sock-pair" {
+                        local_stack = local_stack.max(16);
+                    } else if verb == "zong-swap" || verb == "kingwen-step" {
+                        local_stack = local_stack.max(8);
+                    } else if !BUILTIN_VERBS.contains(&verb.as_str()) {
+                        let &callee =
+                            fn_index.get(verb).ok_or_else(|| CompileError::UnknownVerb {
+                                line: *line,
+                                verb: verb.clone(),
+                            })?;
+                        edges.push(CallEdge {
+                            callee,
+                            line: *line,
+                        });
+                    }
+                    for e in [&cases.genitive, &cases.from, &cases.against]
+                        .into_iter()
+                        .flatten()
+                    {
+                        collect_expr_edges(e, fn_index, &mut edges)?;
+                        local_stack = local_stack.max(expr_stack_depth(e));
+                    }
+                    if let Some(b) = body {
+                        worklist.push(b.as_slice());
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect_expr_edges(cond, fn_index, &mut edges)?;
+                    local_stack = local_stack.max(expr_stack_depth(cond));
+                    worklist.push(then_body.as_slice());
+                    worklist.push(else_body.as_slice());
+                }
+                Stmt::IfNo {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    worklist.push(then_body.as_slice());
+                    worklist.push(else_body.as_slice());
+                }
+                Stmt::Abort { .. } | Stmt::Break { .. } => {}
+            }
+        }
+    }
+
+    Ok((edges, local_stack))
+}
+
+fn verify_acyclic_call_graph(prog: &Program) -> Result<CallGraphStats, CompileError> {
+    let mut fn_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut node_names: Vec<String> = Vec::with_capacity(prog.fns.len() + 1);
+    node_names.push("__entry".into());
+
+    for f in &prog.fns {
+        if fn_index.contains_key(&f.name) {
+            return Err(CompileError::DuplicateBinding {
+                line: f.line,
+                name: f.name.clone(),
+            });
+        }
+        let idx = node_names.len();
+        fn_index.insert(f.name.clone(), idx);
+        node_names.push(f.name.clone());
+    }
+
+    let n = node_names.len();
+    let mut adj: Vec<Vec<CallEdge>> = Vec::with_capacity(n);
+    let mut local_stack: Vec<usize> = Vec::with_capacity(n);
+
+    let (e0, s0) = scan_edges_iterative(&prog.stmts, &fn_index)?;
+    adj.push(e0);
+    local_stack.push(s0);
+
+    for f in &prog.fns {
+        let (ef, sf) = scan_edges_iterative(&f.body, &fn_index)?;
+        adj.push(ef);
+        local_stack.push(sf);
+    }
+
+    let mut color = vec![Color::White; n];
+    let mut max_depth = vec![0usize; n];
+    let mut max_stack = vec![0usize; n];
+
+    for start in 0..n {
+        if color[start] != Color::White {
+            continue;
+        }
+        color[start] = Color::Gray;
+        let mut active_path: Vec<usize> = vec![start];
+        let mut dfs_stack: Vec<(usize, usize)> = vec![(start, 0)];
+
+        while let Some((u, edge_idx)) = dfs_stack.last_mut() {
+            let u_idx = *u;
+            if *edge_idx < adj[u_idx].len() {
+                let edge = adj[u_idx][*edge_idx];
+                *edge_idx += 1;
+                let v = edge.callee;
+
+                match color[v] {
+                    Color::Gray => {
+                        let pos = active_path
+                            .iter()
+                            .position(|&x| x == v)
+                            .expect("gray node on active_path");
+                        let mut cycle: Vec<String> = active_path[pos..]
+                            .iter()
+                            .map(|&idx| node_names[idx].clone())
+                            .collect();
+                        cycle.push(node_names[v].clone());
+                        return Err(CompileError::RecursionCycle {
+                            line: edge.line,
+                            cycle,
+                        });
+                    }
+                    Color::White => {
+                        color[v] = Color::Gray;
+                        active_path.push(v);
+                        dfs_stack.push((v, 0));
+                    }
+                    Color::Black => {}
+                }
+            } else {
+                let mut best_depth = 0usize;
+                let mut best_bytes = local_stack[u_idx];
+                for edge in &adj[u_idx] {
+                    let v = edge.callee;
+                    best_depth = best_depth.max(1 + max_depth[v]);
+                    best_bytes = best_bytes.max(8 + max_stack[v]);
+                }
+                max_depth[u_idx] = best_depth;
+                max_stack[u_idx] = best_bytes;
+                color[u_idx] = Color::Black;
+                active_path.pop();
+                dfs_stack.pop();
+            }
+        }
+    }
+
+    let entry_depth = max_depth[0];
+    let entry_stack_bytes = max_stack[0];
+    if entry_depth > MAX_CALL_DEPTH || entry_stack_bytes > MAX_STACK_BYTES {
+        return Err(CompileError::StackBudgetExceeded {
+            max_depth: entry_depth,
+            max_stack_bytes: entry_stack_bytes,
+        });
+    }
+
+    Ok(CallGraphStats {
+        fn_count: prog.fns.len(),
+        max_call_depth: entry_depth,
+        max_stack_bytes: entry_stack_bytes,
+    })
+}
+
+// ============================================================================
+// Unified Type, Invariant, Alias, Typestate & IR Lowering Checker
+// ============================================================================
+
+struct Checker {
+    fn_sigs: BTreeMap<String, FnSig>,
+    structs: BTreeMap<String, StructDef>,
+}
+
+fn field_width(ty: FieldType) -> MemWidth {
+    match ty {
+        FieldType::U8 => MemWidth::U8,
+        FieldType::U32 => MemWidth::U32,
+        FieldType::U64 => MemWidth::U64,
+    }
+}
+
+fn check_new_live_cleanup(branch: &Scope, parent: &Scope) -> Result<(), CompileError> {
+    for (name, b) in &branch.bindings {
+        if !parent.bindings.contains_key(name)
+            && b.class == ResourceClass::Live
+            && b.state == BindingState::Active
+        {
+            return Err(CompileError::OrphanedLiveResource {
+                line: b.line,
+                name: name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+impl Checker {
+    fn check_expr(&self, scope: &Scope, expr: &Expr, line: usize) -> Result<(IrExpr, ValueType), CompileError> {
+        match expr {
+            Expr::Int(n) => Ok((IrExpr::Int(*n), ValueType::U64)),
+            Expr::Str(b) => Ok((IrExpr::Str(b.clone()), ValueType::Bytes)),
+            Expr::Field { .. } => Err(CompileError::TypeMismatch {
+                line,
+                case: Case::Genitive,
+                expected: "value expression (use `get-field` for struct fields)",
+                found: "field access".into(),
+            }),
+            Expr::Ident(name) => {
+                let b = scope.get_checked(name, line, true)?;
+                Ok((
+                    IrExpr::Var {
+                        name: name.clone(),
+                        ty: b.ty,
+                    },
+                    b.ty,
+                ))
+            }
+            Expr::BinOp { op, lhs, rhs } => {
+                let (ir_l, lt) = self.check_expr(scope, lhs, line)?;
+                let (ir_r, rt) = self.check_expr(scope, rhs, line)?;
+                if lt != ValueType::U64 || rt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{lt:?}, {rt:?}"),
+                    });
+                }
+                let out_ty = match op {
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Rem
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or => ValueType::U64,
+                };
+                Ok((
+                    IrExpr::BinOp {
+                        op: *op,
+                        lhs: Box::new(ir_l),
+                        rhs: Box::new(ir_r),
+                        ty: out_ty,
+                    },
+                    out_ty,
+                ))
+            }
+            Expr::Call { verb, args, line: cl } => {
+                if verb == "diff" {
+                    let mut read_args = Vec::new();
+                    for a in args {
+                        if !matches!(
+                            a.case,
+                            Case::Genitive | Case::AblativeFrom | Case::AblativeAgainst
+                        ) {
+                            return Err(CompileError::UnexpectedCase {
+                                line: a.line,
+                                verb: verb.clone(),
+                                case: a.case,
+                            });
+                        }
+                        let (ir_a, at) = self.check_expr(scope, &a.expr, a.line)?;
+                        if at != ValueType::U64 {
+                            return Err(CompileError::TypeMismatch {
+                                line: a.line,
+                                case: a.case,
+                                expected: "U64",
+                                found: format!("{at:?}"),
+                            });
+                        }
+                        read_args.push(ir_a);
+                    }
+                    if read_args.len() != 2 {
+                        return Err(CompileError::MissingCase {
+                            line: *cl,
+                            verb: verb.clone(),
+                            case: Case::AblativeAgainst,
+                        });
+                    }
+                    let rhs = read_args.pop().expect("len 2");
+                    let lhs = read_args.pop().expect("len 2");
+                    return Ok((
+                        IrExpr::BuiltinDiff {
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        },
+                        ValueType::U64,
+                    ));
+                }
+
+                let sig = self
+                    .fn_sigs
+                    .get(verb)
+                    .copied()
+                    .ok_or_else(|| CompileError::UnknownVerb {
+                        line: *cl,
+                        verb: verb.clone(),
+                    })?;
+
+                let mut in_arg = None;
+                let mut in2_arg = None;
+                let mut mut_arg = None;
+                let mut via_cap = None;
+                let mut arena_cap = None;
+                let mut fuel_cap = None;
+
+                for a in args {
+                    match a.case {
+                        Case::Genitive => {
+                            let (e, t) = self.check_expr(scope, &a.expr, a.line)?;
+                            if t != ValueType::U64 {
+                                return Err(CompileError::TypeMismatch {
+                                    line: a.line,
+                                    case: a.case,
+                                    expected: "U64",
+                                    found: format!("{t:?}"),
+                                });
+                            }
+                            if in_arg.is_none() {
+                                in_arg = Some(Box::new(e));
+                            } else if in2_arg.is_none() {
+                                in2_arg = Some(Box::new(e));
+                            } else {
+                                return Err(CompileError::DuplicateCase {
+                                    line: a.line,
+                                    case: a.case,
+                                });
+                            }
+                        }
+                        Case::AblativeFrom => {
+                            let (e, t) = self.check_expr(scope, &a.expr, a.line)?;
+                            if t != ValueType::U64 {
+                                return Err(CompileError::TypeMismatch {
+                                    line: a.line,
+                                    case: a.case,
+                                    expected: "U64",
+                                    found: format!("{t:?}"),
+                                });
+                            }
+                            in_arg = Some(Box::new(e));
+                        }
+                        Case::AblativeAgainst => {
+                            let (e, t) = self.check_expr(scope, &a.expr, a.line)?;
+                            if t != ValueType::U64 {
+                                return Err(CompileError::TypeMismatch {
+                                    line: a.line,
+                                    case: a.case,
+                                    expected: "U64",
+                                    found: format!("{t:?}"),
+                                });
+                            }
+                            in2_arg = Some(Box::new(e));
+                        }
+                        Case::Accusative => {
+                            let Expr::Ident(n) = &a.expr else {
+                                return Err(CompileError::TypeMismatch {
+                                    line: a.line,
+                                    case: a.case,
+                                    expected: "identifier",
+                                    found: "expr".into(),
+                                });
+                            };
+                            scope.expect_type(n, a.line, a.case, ValueType::U64, false, false)?;
+                            mut_arg = Some(n.clone());
+                        }
+                        Case::Instrumental => {
+                            let Expr::Ident(n) = &a.expr else {
+                                return Err(CompileError::TypeMismatch {
+                                    line: a.line,
+                                    case: a.case,
+                                    expected: "cap",
+                                    found: "expr".into(),
+                                });
+                            };
+                            let ty = sig.via_cap.ok_or_else(|| CompileError::UnexpectedCase {
+                                line: a.line,
+                                verb: verb.clone(),
+                                case: a.case,
+                            })?;
+                            scope.expect_type(n, a.line, a.case, ty, true, false)?;
+                            via_cap = Some(n.clone());
+                        }
+                        Case::Locative => {
+                            let Expr::Ident(n) = &a.expr else {
+                                return Err(CompileError::TypeMismatch {
+                                    line: a.line,
+                                    case: a.case,
+                                    expected: "arena cap",
+                                    found: "expr".into(),
+                                });
+                            };
+                            let ty = sig.arena_cap.ok_or_else(|| CompileError::UnexpectedCase {
+                                line: a.line,
+                                verb: verb.clone(),
+                                case: a.case,
+                            })?;
+                            scope.expect_type(n, a.line, a.case, ty, true, false)?;
+                            arena_cap = Some(n.clone());
+                        }
+                        Case::Nominative => {
+                            let Expr::Ident(n) = &a.expr else {
+                                return Err(CompileError::TypeMismatch {
+                                    line: a.line,
+                                    case: a.case,
+                                    expected: "Fuel cap",
+                                    found: "expr".into(),
+                                });
+                            };
+                            scope.expect_type(n, a.line, a.case, ValueType::Fuel, true, false)?;
+                            fuel_cap = Some(n.clone());
+                        }
+                        Case::Dative | Case::Vocative => {
+                            return Err(CompileError::UnexpectedCase {
+                                line: a.line,
+                                verb: verb.clone(),
+                                case: a.case,
+                            });
+                        }
+                    }
+                }
+
+                if sig.has_in && in_arg.is_none() {
+                    return Err(CompileError::MissingCase {
+                        line: *cl,
+                        verb: verb.clone(),
+                        case: Case::Genitive,
+                    });
+                }
+                if sig.has_in2 && in2_arg.is_none() {
+                    return Err(CompileError::MissingCase {
+                        line: *cl,
+                        verb: verb.clone(),
+                        case: Case::AblativeAgainst,
+                    });
+                }
+                if sig.has_mut && mut_arg.is_none() {
+                    return Err(CompileError::MissingCase {
+                        line: *cl,
+                        verb: verb.clone(),
+                        case: Case::Accusative,
+                    });
+                }
+                if sig.via_cap.is_some() && via_cap.is_none() {
+                    return Err(CompileError::MissingCase {
+                        line: *cl,
+                        verb: verb.clone(),
+                        case: Case::Instrumental,
+                    });
+                }
+                if sig.arena_cap.is_some() && arena_cap.is_none() {
+                    return Err(CompileError::MissingCase {
+                        line: *cl,
+                        verb: verb.clone(),
+                        case: Case::Locative,
+                    });
+                }
+                if sig.needs_fuel && fuel_cap.is_none() {
+                    return Err(CompileError::MissingCase {
+                        line: *cl,
+                        verb: verb.clone(),
+                        case: Case::Nominative,
+                    });
+                }
+
+                Ok((
+                    IrExpr::UserCallExpr {
+                        verb: verb.clone(),
+                        in_arg,
+                        in2_arg,
+                        mut_arg,
+                        via_cap,
+                        arena_cap,
+                        fuel_cap,
+                    },
+                    ValueType::U64,
+                ))
+            }
+        }
+    }
+
+    fn bind_or_get_u64(
+        &self,
+        scope: &mut Scope,
+        name: &str,
+        line: usize,
+    ) -> Result<bool, CompileError> {
+        if let Some(b) = scope.bindings.get(name) {
+            if b.state == BindingState::Consumed {
+                return Err(CompileError::UseAfterConsume {
+                    line,
+                    name: name.to_string(),
+                });
+            }
+            if b.state == BindingState::NegatedAbsence {
+                return Err(CompileError::WriteToNegatedAbsence {
+                    line,
+                    name: name.to_string(),
+                });
+            }
+            if b.ty != ValueType::U64 {
+                return Err(CompileError::TypeMismatch {
+                    line,
+                    case: Case::Dative,
+                    expected: "U64",
+                    found: format!("{:?}", b.ty),
+                });
+            }
+            Ok(false)
+        } else {
+            scope.insert_new(
+                name.to_string(),
+                Binding::simple(line, ResourceClass::Raw, ValueType::U64),
+            )?;
+            Ok(true)
+        }
+    }
+
+    fn bind_or_get_opt(
+        &self,
+        scope: &mut Scope,
+        name: &str,
+        line: usize,
+    ) -> Result<bool, CompileError> {
+        if let Some(b) = scope.bindings.get(name) {
+            if b.state == BindingState::Consumed {
+                return Err(CompileError::UseAfterConsume {
+                    line,
+                    name: name.to_string(),
+                });
+            }
+            if b.state == BindingState::NegatedAbsence {
+                return Err(CompileError::WriteToNegatedAbsence {
+                    line,
+                    name: name.to_string(),
+                });
+            }
+            if b.ty != ValueType::OptRaw {
+                return Err(CompileError::TypeMismatch {
+                    line,
+                    case: Case::Dative,
+                    expected: "OptRaw",
+                    found: format!("{:?}", b.ty),
+                });
+            }
+            Ok(false)
+        } else {
+            scope.insert_new(
+                name.to_string(),
+                Binding::simple(line, ResourceClass::Raw, ValueType::OptRaw),
+            )?;
+            Ok(true)
+        }
+    }
+
+    fn check_stmts(
+        &self,
+        stmts: &[Stmt],
+        scope: &mut Scope,
+        in_conditional: bool,
+        in_loop: bool,
+    ) -> Result<Vec<IrStmt>, CompileError> {
+        let mut out = Vec::with_capacity(stmts.len());
+
+        for stmt in stmts {
+            match stmt {
+                Stmt::Abort { .. } => out.push(IrStmt::Abort),
+                Stmt::Break { line } => {
+                    if !in_loop {
+                        return Err(CompileError::BreakOutsideLoop { line: *line });
+                    }
+                    out.push(IrStmt::Break);
+                }
+                Stmt::If {
+                    line,
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let (ir_cond, ct) = self.check_expr(scope, cond, *line)?;
+                    if ct != ValueType::U64 {
+                        return Err(CompileError::TypeMismatch {
+                            line: *line,
+                            case: Case::Genitive,
+                            expected: "U64 condition",
+                            found: format!("{ct:?}"),
+                        });
+                    }
+                    let mut then_scope = scope.clone();
+                    let ir_then = self.check_stmts(then_body, &mut then_scope, true, in_loop)?;
+                    let mut else_scope = scope.clone();
+                    let ir_else = self.check_stmts(else_body, &mut else_scope, true, in_loop)?;
+
+                    for (name, orig_b) in &scope.bindings {
+                        if orig_b.class == ResourceClass::Live
+                            && orig_b.state == BindingState::Active
+                            && (then_scope.bindings.get(name).map(|b| b.state)
+                                == Some(BindingState::Consumed)
+                                || else_scope.bindings.get(name).map(|b| b.state)
+                                    == Some(BindingState::Consumed))
+                        {
+                            return Err(CompileError::ConditionalLiveConsume {
+                                line: *line,
+                                name: name.clone(),
+                            });
+                        }
+                    }
+
+                    check_new_live_cleanup(&then_scope, scope)?;
+                    check_new_live_cleanup(&else_scope, scope)?;
+
+                    out.push(IrStmt::If {
+                        cond: ir_cond,
+                        then_body: ir_then,
+                        else_body: ir_else,
+                    });
+                }
+                Stmt::IfNo {
+                    line,
+                    target,
+                    then_body,
+                    else_body,
+                } => {
+                    let b = scope.get_checked(target, *line, true)?;
+                    if b.state == BindingState::NegatedAbsence {
+                        return Err(CompileError::DoubleNegation { line: *line });
+                    }
+                    // Strictly enforce `if no x` on `OptRaw` only.
+                    if b.ty != ValueType::OptRaw {
+                        return Err(CompileError::NonOptionalIfNo {
+                            line: *line,
+                            name: target.clone(),
+                            found: b.ty,
+                        });
+                    }
+
+                    let mut then_scope = scope.clone();
+                    // Genitive downgrade inside `if no x`: `!x` is illegal, `of x` allowed.
+                    then_scope.bindings.get_mut(target).expect("exists").state =
+                        BindingState::NegatedAbsence;
+                    let ir_then = self.check_stmts(then_body, &mut then_scope, true, in_loop)?;
+
+                    let mut else_scope = scope.clone();
+                    let ir_else = self.check_stmts(else_body, &mut else_scope, true, in_loop)?;
+
+                    for (name, orig_b) in &scope.bindings {
+                        if orig_b.class == ResourceClass::Live
+                            && orig_b.state == BindingState::Active
+                            && (then_scope.bindings.get(name).map(|b| b.state)
+                                == Some(BindingState::Consumed)
+                                || else_scope.bindings.get(name).map(|b| b.state)
+                                    == Some(BindingState::Consumed))
+                        {
+                            return Err(CompileError::ConditionalLiveConsume {
+                                line: *line,
+                                name: name.clone(),
+                            });
+                        }
+                    }
+
+                    check_new_live_cleanup(&then_scope, scope)?;
+                    check_new_live_cleanup(&else_scope, scope)?;
+
+                    out.push(IrStmt::IfNo {
+                        target: target.clone(),
+                        then_body: ir_then,
+                        else_body: ir_else,
+                    });
+                }
+                Stmt::VerbCall {
+                    line,
+                    verb,
+                    cases,
+                    body,
+                } => {
+                    // 1. Forbid `!x` and `to x` aliasing at every call site.
+                    forbid_acc_dat_alias(cases, *line)?;
+                    // 2. Fail-closed Genitive downgrade check on `!x`.
+                    if let Some(acc) = &cases.accusative {
+                        let _ = scope.get_checked(acc, *line, false)?;
+                    }
+
+                    if let Some(sig) = self.fn_sigs.get(verb).copied() {
+                        if body.is_some() {
+                            return Err(CompileError::Parse {
+                                line: *line,
+                                msg: format!("user function `{verb}` does not take a block"),
+                            });
+                        }
+                        let ir = self.check_user_call(scope, *line, verb, cases, sig)?;
+                        out.push(ir);
+                        continue;
+                    }
+
+                    let ir = self.check_builtin_call(scope, *line, verb, cases, body.as_deref(), in_conditional)?;
+                    out.push(ir);
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn check_user_call(
+        &self,
+        scope: &mut Scope,
+        line: usize,
+        verb: &str,
+        cases: &CaseSlots,
+        sig: FnSig,
+    ) -> Result<IrStmt, CompileError> {
+        let mut allowed = Vec::new();
+        if sig.needs_fuel {
+            allowed.push(Case::Nominative);
+        }
+        if sig.has_mut {
+            allowed.push(Case::Accusative);
+        }
+        if sig.has_in {
+            allowed.push(Case::Genitive);
+            allowed.push(Case::AblativeFrom);
+        }
+        if sig.has_in2 {
+            allowed.push(Case::AblativeAgainst);
+        }
+        if sig.has_out {
+            allowed.push(Case::Dative);
+        }
+        if sig.via_cap.is_some() {
+            allowed.push(Case::Instrumental);
+        }
+        if sig.arena_cap.is_some() {
+            allowed.push(Case::Locative);
+        }
+        forbid_cases(cases, line, verb, &allowed)?;
+
+        let fuel_cap = if sig.needs_fuel {
+            let f = req(&cases.nominative, line, verb, Case::Nominative)?;
+            scope.expect_type(f, line, Case::Nominative, ValueType::Fuel, true, false)?;
+            Some(f.to_string())
+        } else {
+            None
+        };
+
+        let via_cap = if let Some(ty) = sig.via_cap {
+            let c = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+            scope.expect_type(c, line, Case::Instrumental, ty, true, false)?;
+            Some(c.to_string())
+        } else {
+            None
+        };
+
+        let arena_cap = if let Some(ty) = sig.arena_cap {
+            let a = req(&cases.locative, line, verb, Case::Locative)?;
+            scope.expect_type(a, line, Case::Locative, ty, true, false)?;
+            Some(a.to_string())
+        } else {
+            None
+        };
+
+        let in_arg = if sig.has_in {
+            let e = cases
+                .genitive
+                .as_ref()
+                .or(cases.from.as_ref())
+                .ok_or_else(|| CompileError::MissingCase {
+                    line,
+                    verb: verb.to_string(),
+                    case: Case::Genitive,
+                })?;
+            let (ir_e, et) = self.check_expr(scope, e, line)?;
+            if et != ValueType::U64 {
+                return Err(CompileError::TypeMismatch {
+                    line,
+                    case: Case::Genitive,
+                    expected: "U64",
+                    found: format!("{et:?}"),
+                });
+            }
+            Some(ir_e)
+        } else {
+            None
+        };
+
+        let in2_arg = if sig.has_in2 {
+            let e = req_expr(&cases.against, line, verb, Case::AblativeAgainst)?;
+            let (ir_e, et) = self.check_expr(scope, e, line)?;
+            if et != ValueType::U64 {
+                return Err(CompileError::TypeMismatch {
+                    line,
+                    case: Case::AblativeAgainst,
+                    expected: "U64",
+                    found: format!("{et:?}"),
+                });
+            }
+            Some(ir_e)
+        } else {
+            None
+        };
+
+        let mut_arg = if sig.has_mut {
+            let t = req(&cases.accusative, line, verb, Case::Accusative)?;
+            scope.expect_type(t, line, Case::Accusative, ValueType::U64, false, false)?;
+            Some(t.to_string())
+        } else {
+            None
+        };
+
+        let out_arg = if sig.has_out {
+            let d = req(&cases.dative, line, verb, Case::Dative)?;
+            let _ = self.bind_or_get_u64(scope, d, line)?;
+            Some(d.to_string())
+        } else {
+            None
+        };
+
+        Ok(IrStmt::UserCall {
+            verb: verb.to_string(),
+            in_arg,
+            in2_arg,
+            mut_arg,
+            out_arg,
+            via_cap,
+            arena_cap,
+            fuel_cap,
+        })
+    }
+
+    fn check_builtin_call(
+        &self,
+        scope: &mut Scope,
+        line: usize,
+        verb: &str,
+        cases: &CaseSlots,
+        body: Option<&[Stmt]>,
+        _in_conditional: bool,
+    ) -> Result<IrStmt, CompileError> {
+        let is_block_verb = matches!(verb, "replaying" | "looping");
+        if is_block_verb && body.is_none() {
+            return Err(CompileError::Parse {
+                line,
+                msg: format!("`{verb}` requires a `{{ ... }}` block"),
+            });
+        }
+        if !is_block_verb && body.is_some() {
+            return Err(CompileError::Parse {
+                line,
+                msg: format!("`{verb}` does not accept a block"),
+            });
+        }
+
+        if !matches!(verb, "set-field") && cases.accusative_field.is_some() {
+            return Err(CompileError::UnexpectedCase {
+                line,
+                verb: verb.to_string(),
+                case: Case::Accusative,
+            });
+        }
+        if !matches!(verb, "sock-pair") && cases.dative2.is_some() {
+            return Err(CompileError::UnexpectedCase {
+                line,
+                verb: verb.to_string(),
+                case: Case::Dative,
+            });
+        }
+
+        match verb {
+            "boot-wal" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Nominative,
+                        Case::Genitive,
+                        Case::Instrumental,
+                        Case::Dative,
+                    ],
+                )?;
+                let fuel = req(&cases.nominative, line, verb, Case::Nominative)?;
+                scope.expect_type(fuel, line, Case::Nominative, ValueType::Fuel, true, false)?;
+                let (key_ir, kt) =
+                    self.check_expr(scope, req_expr(&cases.genitive, line, verb, Case::Genitive)?, line)?;
+                if kt != ValueType::Key16 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "Key16",
+                        found: format!("{kt:?}"),
+                    });
+                }
+                let storage = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(
+                    storage,
+                    line,
+                    Case::Instrumental,
+                    ValueType::BlockStore,
+                    true,
+                    false,
+                )?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::Wal),
+                )?;
+                Ok(IrStmt::BootWal {
+                    fuel: fuel.to_string(),
+                    key: key_ir,
+                    storage: storage.to_string(),
+                    out: out.to_string(),
+                })
+            }
+            "add-append" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Nominative,
+                        Case::Accusative,
+                        Case::Genitive,
+                        Case::Instrumental,
+                        Case::Dative,
+                    ],
+                )?;
+                let fuel = req(&cases.nominative, line, verb, Case::Nominative)?;
+                scope.expect_type(fuel, line, Case::Nominative, ValueType::Fuel, true, false)?;
+                let wal = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(wal, line, Case::Accusative, ValueType::Wal, false, false)?;
+                let (payload, pt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if pt != ValueType::Bytes {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "Bytes",
+                        found: format!("{pt:?}"),
+                    });
+                }
+                let storage = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(
+                    storage,
+                    line,
+                    Case::Instrumental,
+                    ValueType::BlockStore,
+                    true,
+                    false,
+                )?;
+                if let Some(d) = &cases.dative {
+                    let _ = self.bind_or_get_u64(scope, d, line)?;
+                }
+                Ok(IrStmt::AddAppend {
+                    fuel: fuel.to_string(),
+                    wal: wal.to_string(),
+                    payload,
+                    storage: storage.to_string(),
+                    out: cases.dative.clone(),
+                })
+            }
+            "seal-commit" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Nominative,
+                        Case::Accusative,
+                        Case::Instrumental,
+                        Case::Dative,
+                    ],
+                )?;
+                let fuel = req(&cases.nominative, line, verb, Case::Nominative)?;
+                scope.expect_type(fuel, line, Case::Nominative, ValueType::Fuel, true, false)?;
+                let wal = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(wal, line, Case::Accusative, ValueType::Wal, false, false)?;
+                let storage = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(
+                    storage,
+                    line,
+                    Case::Instrumental,
+                    ValueType::BlockStore,
+                    true,
+                    false,
+                )?;
+                if let Some(d) = &cases.dative {
+                    let _ = self.bind_or_get_u64(scope, d, line)?;
+                }
+                Ok(IrStmt::SealCommit {
+                    fuel: fuel.to_string(),
+                    wal: wal.to_string(),
+                    storage: storage.to_string(),
+                    out: cases.dative.clone(),
+                })
+            }
+            "seal-close" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                let b = scope.get_checked(target, line, false)?;
+                if b.class != ResourceClass::Live {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Accusative,
+                        expected: "live resource",
+                        found: format!("{:?} {:?}", b.class, b.ty),
+                    });
+                }
+                if b.ty == ValueType::Fd {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Accusative,
+                        expected: "non-Fd live resource (use close-fd)",
+                        found: "Fd".into(),
+                    });
+                }
+                if b.ty == ValueType::Sock {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Accusative,
+                        expected: "non-Sock live resource (use close-sock)",
+                        found: "Sock".into(),
+                    });
+                }
+                scope.bindings.get_mut(target).expect("exists").state = BindingState::Consumed;
+                Ok(IrStmt::SealClose {
+                    target: target.to_string(),
+                })
+            }
+            "wipe-secret" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(target, line, Case::Accusative, ValueType::Key16, false, false)?;
+                scope.bindings.get_mut(target).expect("exists").state = BindingState::Consumed;
+                Ok(IrStmt::WipeSecret {
+                    target: target.to_string(),
+                })
+            }
+            "alloc-bytes" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::Genitive, Case::Dative],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(
+                    arena,
+                    line,
+                    Case::Locative,
+                    ValueType::PingPongArena,
+                    true,
+                    false,
+                )?;
+                let (len, lt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if lt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{lt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Raw, ValueType::BytesMut),
+                )?;
+                Ok(IrStmt::AllocBytes {
+                    arena: arena.to_string(),
+                    len,
+                    out: out.to_string(),
+                })
+            }
+            "swap-arena" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative])?;
+                let arena = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(
+                    arena,
+                    line,
+                    Case::Accusative,
+                    ValueType::PingPongArena,
+                    true,
+                    false,
+                )?;
+                let b = scope.bindings.get_mut(arena).expect("exists");
+                if b.arena_state != ArenaState::Idle {
+                    return Err(CompileError::InvalidArenaState {
+                        line,
+                        verb: verb.to_string(),
+                        name: arena.to_string(),
+                        expected: "Idle",
+                    });
+                }
+                b.arena_state = ArenaState::StandbyFlushing;
+                Ok(IrStmt::SwapArena {
+                    arena: arena.to_string(),
+                })
+            }
+            "wipe-standby" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative])?;
+                let arena = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(
+                    arena,
+                    line,
+                    Case::Accusative,
+                    ValueType::PingPongArena,
+                    true,
+                    false,
+                )?;
+                let b = scope.bindings.get_mut(arena).expect("exists");
+                if b.arena_state != ArenaState::StandbyFlushing {
+                    return Err(CompileError::InvalidArenaState {
+                        line,
+                        verb: verb.to_string(),
+                        name: arena.to_string(),
+                        expected: "StandbyFlushing (must call swap-arena first)",
+                    });
+                }
+                b.arena_state = ArenaState::Idle;
+                Ok(IrStmt::WipeStandby {
+                    arena: arena.to_string(),
+                })
+            }
+            "alloc-slot" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::Accusative, Case::Dative],
+                )?;
+                let pool = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(pool, line, Case::Locative, ValueType::FixedPool, true, false)?;
+                let item = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(item, line, Case::Accusative, ValueType::Ticket, false, false)?;
+                if scope.bindings.get(item).expect("exists").class == ResourceClass::Live {
+                    scope.bindings.get_mut(item).expect("exists").state = BindingState::Consumed;
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::Handle),
+                )?;
+                Ok(IrStmt::AllocSlot {
+                    pool: pool.to_string(),
+                    item: item.to_string(),
+                    out: out.to_string(),
+                })
+            }
+            "free-slot" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::Accusative, Case::Dative],
+                )?;
+                let pool = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(pool, line, Case::Locative, ValueType::FixedPool, true, false)?;
+                let handle = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(handle, line, Case::Accusative, ValueType::Handle, false, false)?;
+                scope.bindings.get_mut(handle).expect("exists").state = BindingState::Consumed;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Raw, ValueType::OptRaw),
+                )?;
+                Ok(IrStmt::FreeSlot {
+                    pool: pool.to_string(),
+                    handle: handle.to_string(),
+                    out: out.to_string(),
+                })
+            }
+            "step-ctrl" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Accusative, Case::Genitive, Case::Dative],
+                )?;
+                let ctrl = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(
+                    ctrl,
+                    line,
+                    Case::Accusative,
+                    ValueType::Controller,
+                    true,
+                    false,
+                )?;
+                let (tel, tt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if tt != ValueType::Telemetry {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "Telemetry",
+                        found: format!("{tt:?}"),
+                    });
+                }
+                if let Some(d) = &cases.dative {
+                    scope.insert_new(
+                        d.clone(),
+                        Binding::simple(line, ResourceClass::Raw, ValueType::Decision),
+                    )?;
+                }
+                Ok(IrStmt::StepCtrl {
+                    ctrl: ctrl.to_string(),
+                    telemetry: tel,
+                    out: cases.dative.clone(),
+                })
+            }
+            "send-signal" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Vocative, Case::Genitive, Case::Instrumental],
+                )?;
+                let peer = req(&cases.vocative, line, verb, Case::Vocative)?;
+                scope.expect_type(peer, line, Case::Vocative, ValueType::PeerId, false, false)?;
+                let (frame, ft) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if ft != ValueType::Bytes {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "Bytes",
+                        found: format!("{ft:?}"),
+                    });
+                }
+                let net = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(
+                    net,
+                    line,
+                    Case::Instrumental,
+                    ValueType::Transport,
+                    true,
+                    false,
+                )?;
+                Ok(IrStmt::SendSignal {
+                    peer: peer.to_string(),
+                    frame,
+                    net: net.to_string(),
+                })
+            }
+            "out-log" => {
+                // `out-log` strictly requires an explicit `via log: Logger` capability.
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Instrumental])?;
+                let (val, _) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                let logger = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(
+                    logger,
+                    line,
+                    Case::Instrumental,
+                    ValueType::Logger,
+                    true,
+                    false,
+                )?;
+                Ok(IrStmt::OutLog {
+                    val,
+                    logger: logger.to_string(),
+                })
+            }
+            "replaying" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Nominative,
+                        Case::Genitive,
+                        Case::Instrumental,
+                        Case::Dative,
+                    ],
+                )?;
+                let fuel = req(&cases.nominative, line, verb, Case::Nominative)?;
+                scope.expect_type(fuel, line, Case::Nominative, ValueType::Fuel, true, false)?;
+                let (wal_ir, wt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                let IrExpr::Var { name: wal_name, .. } = wal_ir else {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "Wal identifier",
+                        found: format!("{wt:?}"),
+                    });
+                };
+                if wt != ValueType::Wal {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "Wal",
+                        found: format!("{wt:?}"),
+                    });
+                }
+                let storage = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(
+                    storage,
+                    line,
+                    Case::Instrumental,
+                    ValueType::BlockStore,
+                    true,
+                    false,
+                )?;
+                let rec = req(&cases.dative, line, verb, Case::Dative)?;
+
+                let mut inner = scope.clone();
+                inner.bindings.get_mut(fuel).expect("exists").state = BindingState::Locked;
+                inner.bindings.get_mut(storage).expect("exists").state = BindingState::Locked;
+                inner.bindings.get_mut(&wal_name).expect("exists").state = BindingState::Locked;
+                inner.insert_new(
+                    rec.to_string(),
+                    Binding::simple(line, ResourceClass::Raw, ValueType::Bytes),
+                )?;
+                let ir_body = self.check_stmts(body.expect("block"), &mut inner, true, false)?;
+                for (name, b) in &inner.bindings {
+                    if !scope.bindings.contains_key(name)
+                        && b.class == ResourceClass::Live
+                        && b.state == BindingState::Active
+                    {
+                        return Err(CompileError::OrphanedLiveResource {
+                            line: b.line,
+                            name: name.clone(),
+                        });
+                    }
+                }
+                Ok(IrStmt::Replaying {
+                    fuel: fuel.to_string(),
+                    wal: wal_name,
+                    storage: storage.to_string(),
+                    rec: rec.to_string(),
+                    body: ir_body,
+                })
+            }
+
+            // ---- Shared / x64 Bare-Metal Verbs ----
+            "set-fuel" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Genitive])?;
+                let fuel = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(fuel, line, Case::Accusative, ValueType::Fuel, true, false)?;
+                let (amount, at) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if at != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{at:?}"),
+                    });
+                }
+                Ok(IrStmt::SetFuel {
+                    fuel: fuel.to_string(),
+                    amount,
+                })
+            }
+            "fuel-left" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Dative])?;
+                let (f_ir, ft) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                let IrExpr::Var { name: fuel, .. } = f_ir else {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "cap Fuel",
+                        found: format!("{ft:?}"),
+                    });
+                };
+                scope.expect_type(&fuel, line, Case::Genitive, ValueType::Fuel, true, false)?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::FuelLeft {
+                    fuel,
+                    out: out.to_string(),
+                })
+            }
+            "set-val" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Dative])?;
+                let (val, vt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if vt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{vt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let is_new = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::SetVal {
+                    val,
+                    out: out.to_string(),
+                    is_new,
+                })
+            }
+            "set-some" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Dative])?;
+                let (val, vt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if vt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{vt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let is_new = self.bind_or_get_opt(scope, out, line)?;
+                Ok(IrStmt::SetSome {
+                    val,
+                    out: out.to_string(),
+                    is_new,
+                })
+            }
+            "set-none" => {
+                forbid_cases(cases, line, verb, &[Case::Dative])?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let is_new = self.bind_or_get_opt(scope, out, line)?;
+                Ok(IrStmt::SetNone {
+                    out: out.to_string(),
+                    is_new,
+                })
+            }
+            "add-val" | "sub-val" | "mul-val" | "div-val" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Genitive])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(target, line, Case::Accusative, ValueType::U64, false, false)?;
+                let (rhs, rt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if rt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{rt:?}"),
+                    });
+                }
+                let op = match verb {
+                    "add-val" => BinOp::Add,
+                    "sub-val" => BinOp::Sub,
+                    "mul-val" => BinOp::Mul,
+                    _ => BinOp::Div,
+                };
+                Ok(IrStmt::AssignBinOp {
+                    op,
+                    target: target.to_string(),
+                    rhs,
+                })
+            }
+            "diff" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::AblativeFrom, Case::AblativeAgainst, Case::Dative],
+                )?;
+                let (lhs, lt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.from, line, verb, Case::AblativeFrom)?,
+                    line,
+                )?;
+                let (rhs, rt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                    line,
+                )?;
+                if lt != ValueType::U64 || rt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::AblativeFrom,
+                        expected: "U64",
+                        found: format!("{lt:?}, {rt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let is_new = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::Diff {
+                    lhs,
+                    rhs,
+                    out: out.to_string(),
+                    is_new,
+                })
+            }
+            "xor-state" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Genitive])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(target, line, Case::Accusative, ValueType::U64, false, false)?;
+                let (mask, mt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if mt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{mt:?}"),
+                    });
+                }
+                Ok(IrStmt::XorState {
+                    target: target.to_string(),
+                    mask,
+                })
+            }
+            "cuo-flip" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(target, line, Case::Accusative, ValueType::U64, false, false)?;
+                Ok(IrStmt::CuoFlip {
+                    target: target.to_string(),
+                })
+            }
+            "zong-swap" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(target, line, Case::Accusative, ValueType::U64, false, false)?;
+                Ok(IrStmt::ZongSwap {
+                    target: target.to_string(),
+                })
+            }
+            "kingwen-step" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(target, line, Case::Accusative, ValueType::U64, false, false)?;
+                Ok(IrStmt::KingWenStep {
+                    target: target.to_string(),
+                })
+            }
+            "alloc-slab" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::Genitive, Case::Dative],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let (size, st) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if st != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{st:?}"),
+                    });
+                }
+                if let Some(d) = &cases.dative {
+                    let _ = self.bind_or_get_u64(scope, d, line)?;
+                }
+                Ok(IrStmt::AllocSlab {
+                    arena: arena.to_string(),
+                    size,
+                    out: cases.dative.clone(),
+                })
+            }
+            "alloc-struct" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::Genitive, Case::Dative],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let Expr::Ident(struct_name) = req_expr(&cases.genitive, line, verb, Case::Genitive)? else {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "struct name",
+                        found: "expression".into(),
+                    });
+                };
+                let sdef = self.structs.get(struct_name).ok_or_else(|| {
+                    CompileError::UnknownStruct {
+                        line,
+                        name: struct_name.clone(),
+                    }
+                })?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding {
+                        line,
+                        class: ResourceClass::Raw,
+                        ty: ValueType::Ptr,
+                        state: BindingState::Active,
+                        arena_state: ArenaState::Idle,
+                        struct_name: Some(struct_name.clone()),
+                    },
+                )?;
+                Ok(IrStmt::AllocStruct {
+                    arena: arena.to_string(),
+                    struct_name: struct_name.clone(),
+                    size: sdef.size,
+                    out: out.to_string(),
+                })
+            }
+            "get-field" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::Genitive, Case::Dative],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let Expr::Field { base, field } = req_expr(&cases.genitive, line, verb, Case::Genitive)? else {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "ptr.field",
+                        found: "non-field expression".into(),
+                    });
+                };
+                let b = scope.get_checked(base, line, false)?;
+                if b.ty != ValueType::Ptr {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "Ptr",
+                        found: format!("{:?}", b.ty),
+                    });
+                }
+                let sname = b.struct_name.as_deref().ok_or_else(|| CompileError::UnknownStruct {
+                    line,
+                    name: base.clone(),
+                })?;
+                let sdef = self.structs.get(sname).ok_or_else(|| CompileError::UnknownStruct {
+                    line,
+                    name: sname.to_string(),
+                })?;
+                let sf = sdef.find_field(field).ok_or_else(|| CompileError::UnknownField {
+                    line,
+                    struct_name: sname.to_string(),
+                    field: field.clone(),
+                })?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::GetField {
+                    arena: arena.to_string(),
+                    ptr: base.clone(),
+                    field: field.clone(),
+                    offset: sf.offset,
+                    width: field_width(sf.ty),
+                    out: out.to_string(),
+                })
+            }
+            "set-field" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::Accusative, Case::Genitive],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let base = req(&cases.accusative, line, verb, Case::Accusative)?;
+                let field = cases.accusative_field.as_deref().ok_or_else(|| CompileError::TypeMismatch {
+                    line,
+                    case: Case::Accusative,
+                    expected: "!ptr.field",
+                    found: format!("!{base}"),
+                })?;
+                let b = scope.get_checked(base, line, false)?;
+                if b.ty != ValueType::Ptr {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Accusative,
+                        expected: "Ptr",
+                        found: format!("{:?}", b.ty),
+                    });
+                }
+                let sname = b.struct_name.as_deref().ok_or_else(|| CompileError::UnknownStruct {
+                    line,
+                    name: base.to_string(),
+                })?;
+                let sdef = self.structs.get(sname).ok_or_else(|| CompileError::UnknownStruct {
+                    line,
+                    name: sname.to_string(),
+                })?;
+                let sf = sdef.find_field(field).ok_or_else(|| CompileError::UnknownField {
+                    line,
+                    struct_name: sname.to_string(),
+                    field: field.to_string(),
+                })?;
+                let (val, vt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if vt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{vt:?}"),
+                    });
+                }
+                Ok(IrStmt::SetField {
+                    arena: arena.to_string(),
+                    ptr: base.to_string(),
+                    field: field.to_string(),
+                    offset: sf.offset,
+                    width: field_width(sf.ty),
+                    val,
+                })
+            }
+            "arena-used" => {
+                forbid_cases(cases, line, verb, &[Case::Locative, Case::Dative])?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::ArenaUsed {
+                    arena: arena.to_string(),
+                    out: out.to_string(),
+                })
+            }
+            "wipe-arena" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative])?;
+                let arena = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(arena, line, Case::Accusative, ValueType::Arena, true, false)?;
+                Ok(IrStmt::WipeArena {
+                    arena: arena.to_string(),
+                })
+            }
+            "load-u8" | "load-u32" | "load-u64" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::Genitive, Case::AblativeFrom, Case::Dative],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let addr_expr = cases
+                    .genitive
+                    .as_ref()
+                    .or(cases.from.as_ref())
+                    .ok_or_else(|| CompileError::MissingCase {
+                        line,
+                        verb: verb.to_string(),
+                        case: Case::Genitive,
+                    })?;
+                let (addr, at) = self.check_expr(scope, addr_expr, line)?;
+                if at != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64 address",
+                        found: format!("{at:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                let width = match verb {
+                    "load-u8" => MemWidth::U8,
+                    "load-u32" => MemWidth::U32,
+                    _ => MemWidth::U64,
+                };
+                Ok(IrStmt::LoadMem {
+                    width,
+                    arena: arena.to_string(),
+                    addr,
+                    out: out.to_string(),
+                })
+            }
+            "store-u8" | "store-u32" | "store-u64" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::AblativeFrom, Case::Genitive],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let (addr, at) = self.check_expr(
+                    scope,
+                    req_expr(&cases.from, line, verb, Case::AblativeFrom)?,
+                    line,
+                )?;
+                let (val, vt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if at != ValueType::U64 || vt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::AblativeFrom,
+                        expected: "U64",
+                        found: format!("{at:?}, {vt:?}"),
+                    });
+                }
+                let width = match verb {
+                    "store-u8" => MemWidth::U8,
+                    "store-u32" => MemWidth::U32,
+                    _ => MemWidth::U64,
+                };
+                Ok(IrStmt::StoreMem {
+                    width,
+                    arena: arena.to_string(),
+                    addr,
+                    val,
+                })
+            }
+            "mem-copy" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Locative,
+                        Case::Accusative,
+                        Case::AblativeFrom,
+                        Case::AblativeAgainst,
+                    ],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let dst = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(dst, line, Case::Accusative, ValueType::U64, false, false)?;
+                let (src, st) = self.check_expr(
+                    scope,
+                    req_expr(&cases.from, line, verb, Case::AblativeFrom)?,
+                    line,
+                )?;
+                let (len, lt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                    line,
+                )?;
+                if st != ValueType::U64 || lt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::AblativeFrom,
+                        expected: "U64",
+                        found: format!("{st:?}, {lt:?}"),
+                    });
+                }
+                Ok(IrStmt::MemCopy {
+                    arena: arena.to_string(),
+                    dst: dst.to_string(),
+                    src,
+                    len,
+                })
+            }
+            "str-copy" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::Genitive, Case::Dative],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let Expr::Str(bytes) = req_expr(&cases.genitive, line, verb, Case::Genitive)? else {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "string literal",
+                        found: "non-string".into(),
+                    });
+                };
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::StrCopy {
+                    arena: arena.to_string(),
+                    bytes: bytes.clone(),
+                    out: out.to_string(),
+                })
+            }
+            "arg-count" => {
+                forbid_cases(cases, line, verb, &[Case::Instrumental, Case::Dative])?;
+                let args = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(args, line, Case::Instrumental, ValueType::Args, true, false)?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::ArgCount {
+                    args: args.to_string(),
+                    out: out.to_string(),
+                })
+            }
+            "arg-len" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Genitive, Case::Instrumental, Case::Dative],
+                )?;
+                let args = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(args, line, Case::Instrumental, ValueType::Args, true, false)?;
+                let (idx, it) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if it != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64 index",
+                        found: format!("{it:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::ArgLen {
+                    args: args.to_string(),
+                    idx,
+                    out: out.to_string(),
+                })
+            }
+            "arg-copy" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Genitive,
+                        Case::Locative,
+                        Case::Instrumental,
+                        Case::Dative,
+                    ],
+                )?;
+                let args = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(args, line, Case::Instrumental, ValueType::Args, true, false)?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let (idx, it) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if it != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64 index",
+                        found: format!("{it:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::ArgCopy {
+                    args: args.to_string(),
+                    arena: arena.to_string(),
+                    idx,
+                    out: out.to_string(),
+                })
+            }
+            "open-read" | "open-create" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Genitive, Case::Instrumental, Case::Dative],
+                )?;
+                let fs = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(fs, line, Case::Instrumental, ValueType::Fs, true, false)?;
+                let (path, pt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if pt != ValueType::U64 && !matches!(path, IrExpr::Str(_)) {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64 path pointer or string literal",
+                        found: format!("{pt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::Fd),
+                )?;
+                if verb == "open-read" {
+                    Ok(IrStmt::OpenRead {
+                        fs: fs.to_string(),
+                        path,
+                        out: out.to_string(),
+                    })
+                } else {
+                    Ok(IrStmt::OpenCreate {
+                        fs: fs.to_string(),
+                        path,
+                        out: out.to_string(),
+                    })
+                }
+            }
+            "try-open-read" | "try-open-create" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Genitive, Case::Instrumental, Case::Dative],
+                )?;
+                let fs = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(fs, line, Case::Instrumental, ValueType::Fs, true, false)?;
+                let (path, pt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if pt != ValueType::U64 && !matches!(path, IrExpr::Str(_)) {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64 path pointer or string literal",
+                        found: format!("{pt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_opt(scope, out, line)?;
+                if verb == "try-open-read" {
+                    Ok(IrStmt::TryOpenRead {
+                        fs: fs.to_string(),
+                        path,
+                        out: out.to_string(),
+                    })
+                } else {
+                    Ok(IrStmt::TryOpenCreate {
+                        fs: fs.to_string(),
+                        path,
+                        out: out.to_string(),
+                    })
+                }
+            }
+            "unwrap-fd" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Dative])?;
+                let opt_fd = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(opt_fd, line, Case::Accusative, ValueType::OptRaw, false, false)?;
+                scope.bindings.get_mut(opt_fd).expect("exists").state = BindingState::Consumed;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::Fd),
+                )?;
+                Ok(IrStmt::UnwrapFd {
+                    opt_fd: opt_fd.to_string(),
+                    out: out.to_string(),
+                })
+            }
+            "read-fd" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Accusative,
+                        Case::Locative,
+                        Case::Genitive,
+                        Case::AblativeFrom,
+                        Case::AblativeAgainst,
+                        Case::Instrumental,
+                        Case::Dative,
+                    ],
+                )?;
+                let fd = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(fd, line, Case::Accusative, ValueType::Fd, false, false)?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let ptr_expr = cases
+                    .genitive
+                    .as_ref()
+                    .or(cases.from.as_ref())
+                    .ok_or_else(|| CompileError::MissingCase {
+                        line,
+                        verb: verb.to_string(),
+                        case: Case::Genitive,
+                    })?;
+                let (ptr, pt) = self.check_expr(scope, ptr_expr, line)?;
+                let (max_len, lt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                    line,
+                )?;
+                if !matches!(pt, ValueType::U64 | ValueType::Ptr) || lt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64/Ptr",
+                        found: format!("{pt:?}, {lt:?}"),
+                    });
+                }
+                let fs = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(fs, line, Case::Instrumental, ValueType::Fs, true, false)?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::ReadFd {
+                    fs: fs.to_string(),
+                    fd: fd.to_string(),
+                    arena: arena.to_string(),
+                    ptr,
+                    max_len,
+                    out: out.to_string(),
+                })
+            }
+            "write-fd" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Accusative,
+                        Case::Locative,
+                        Case::Genitive,
+                        Case::AblativeFrom,
+                        Case::AblativeAgainst,
+                        Case::Instrumental,
+                        Case::Dative,
+                    ],
+                )?;
+                let fd = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(fd, line, Case::Accusative, ValueType::Fd, false, false)?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let ptr_expr = cases
+                    .genitive
+                    .as_ref()
+                    .or(cases.from.as_ref())
+                    .ok_or_else(|| CompileError::MissingCase {
+                        line,
+                        verb: verb.to_string(),
+                        case: Case::Genitive,
+                    })?;
+                let (ptr, pt) = self.check_expr(scope, ptr_expr, line)?;
+                let (len, lt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                    line,
+                )?;
+                if !matches!(pt, ValueType::U64 | ValueType::Ptr) || lt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64/Ptr",
+                        found: format!("{pt:?}, {lt:?}"),
+                    });
+                }
+                let fs = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(fs, line, Case::Instrumental, ValueType::Fs, true, false)?;
+                if let Some(d) = &cases.dative {
+                    let _ = self.bind_or_get_u64(scope, d, line)?;
+                }
+                Ok(IrStmt::WriteFd {
+                    fs: fs.to_string(),
+                    fd: fd.to_string(),
+                    arena: arena.to_string(),
+                    ptr,
+                    len,
+                    out: cases.dative.clone(),
+                })
+            }
+            "chmod-fd" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Accusative, Case::Genitive, Case::Instrumental],
+                )?;
+                let fd = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(fd, line, Case::Accusative, ValueType::Fd, false, false)?;
+                let (mode, mt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if mt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64 mode",
+                        found: format!("{mt:?}"),
+                    });
+                }
+                let fs = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(fs, line, Case::Instrumental, ValueType::Fs, true, false)?;
+                Ok(IrStmt::ChmodFd {
+                    fs: fs.to_string(),
+                    fd: fd.to_string(),
+                    mode,
+                })
+            }
+            "close-fd" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Instrumental])?;
+                let fd = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(fd, line, Case::Accusative, ValueType::Fd, false, false)?;
+                let fs = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(fs, line, Case::Instrumental, ValueType::Fs, true, false)?;
+                scope.bindings.get_mut(fd).expect("exists").state = BindingState::Consumed;
+                Ok(IrStmt::CloseFd {
+                    fs: fs.to_string(),
+                    fd: fd.to_string(),
+                })
+            }
+            "sock-pair" => {
+                forbid_cases(cases, line, verb, &[Case::Instrumental, Case::Dative])?;
+                let net = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(net, line, Case::Instrumental, ValueType::Net, true, false)?;
+                let out_a = req(&cases.dative, line, verb, Case::Dative)?;
+                let out_b = cases.dative2.as_deref().ok_or_else(|| CompileError::MissingCase {
+                    line,
+                    verb: verb.to_string(),
+                    case: Case::Dative,
+                })?;
+                if out_a == out_b {
+                    return Err(CompileError::AliasedArgs {
+                        line,
+                        name: out_a.to_string(),
+                    });
+                }
+                scope.insert_new(
+                    out_a.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::Sock),
+                )?;
+                scope.insert_new(
+                    out_b.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::Sock),
+                )?;
+                Ok(IrStmt::SockPair {
+                    net: net.to_string(),
+                    out_a: out_a.to_string(),
+                    out_b: out_b.to_string(),
+                })
+            }
+            "sock-tcp" => {
+                forbid_cases(cases, line, verb, &[Case::Instrumental, Case::Dative])?;
+                let net = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(net, line, Case::Instrumental, ValueType::Net, true, false)?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::Sock),
+                )?;
+                Ok(IrStmt::SockTcp {
+                    net: net.to_string(),
+                    out: out.to_string(),
+                })
+            }
+            "sock-send" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Accusative,
+                        Case::Locative,
+                        Case::Genitive,
+                        Case::AblativeFrom,
+                        Case::AblativeAgainst,
+                        Case::Instrumental,
+                        Case::Dative,
+                    ],
+                )?;
+                let sock = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(sock, line, Case::Accusative, ValueType::Sock, false, false)?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let ptr_expr = cases
+                    .genitive
+                    .as_ref()
+                    .or(cases.from.as_ref())
+                    .ok_or_else(|| CompileError::MissingCase {
+                        line,
+                        verb: verb.to_string(),
+                        case: Case::Genitive,
+                    })?;
+                let (ptr, pt) = self.check_expr(scope, ptr_expr, line)?;
+                let (len, lt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                    line,
+                )?;
+                if !matches!(pt, ValueType::U64 | ValueType::Ptr) || lt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64/Ptr",
+                        found: format!("{pt:?}, {lt:?}"),
+                    });
+                }
+                let net = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(net, line, Case::Instrumental, ValueType::Net, true, false)?;
+                if let Some(d) = &cases.dative {
+                    let _ = self.bind_or_get_u64(scope, d, line)?;
+                }
+                Ok(IrStmt::SockSend {
+                    net: net.to_string(),
+                    sock: sock.to_string(),
+                    arena: arena.to_string(),
+                    ptr,
+                    len,
+                    out: cases.dative.clone(),
+                })
+            }
+            "sock-recv" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[
+                        Case::Accusative,
+                        Case::Locative,
+                        Case::Genitive,
+                        Case::AblativeFrom,
+                        Case::AblativeAgainst,
+                        Case::Instrumental,
+                        Case::Dative,
+                    ],
+                )?;
+                let sock = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(sock, line, Case::Accusative, ValueType::Sock, false, false)?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let ptr_expr = cases
+                    .genitive
+                    .as_ref()
+                    .or(cases.from.as_ref())
+                    .ok_or_else(|| CompileError::MissingCase {
+                        line,
+                        verb: verb.to_string(),
+                        case: Case::Genitive,
+                    })?;
+                let (ptr, pt) = self.check_expr(scope, ptr_expr, line)?;
+                let (max_len, lt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                    line,
+                )?;
+                if !matches!(pt, ValueType::U64 | ValueType::Ptr) || lt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64/Ptr",
+                        found: format!("{pt:?}, {lt:?}"),
+                    });
+                }
+                let net = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(net, line, Case::Instrumental, ValueType::Net, true, false)?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::SockRecv {
+                    net: net.to_string(),
+                    sock: sock.to_string(),
+                    arena: arena.to_string(),
+                    ptr,
+                    max_len,
+                    out: out.to_string(),
+                })
+            }
+            "close-sock" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Instrumental])?;
+                let sock = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(sock, line, Case::Accusative, ValueType::Sock, false, false)?;
+                let net = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(net, line, Case::Instrumental, ValueType::Net, true, false)?;
+                scope.bindings.get_mut(sock).expect("exists").state = BindingState::Consumed;
+                Ok(IrStmt::CloseSock {
+                    net: net.to_string(),
+                    sock: sock.to_string(),
+                })
+            }
+            "wipe-live" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                let b = scope.get_checked(target, line, false)?;
+                if b.class != ResourceClass::Live {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Accusative,
+                        expected: "live resource",
+                        found: format!("{:?} {:?}", b.class, b.ty),
+                    });
+                }
+                if b.ty == ValueType::Fd {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Accusative,
+                        expected: "non-Fd live resource (use close-fd)",
+                        found: "Fd".into(),
+                    });
+                }
+                if b.ty == ValueType::Sock {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Accusative,
+                        expected: "non-Sock live resource (use close-sock)",
+                        found: "Sock".into(),
+                    });
+                }
+                scope.bindings.get_mut(target).expect("exists").state = BindingState::Consumed;
+                Ok(IrStmt::WipeLive {
+                    target: target.to_string(),
+                })
+            }
+            "out-write" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Instrumental])?;
+                let stdout = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(
+                    stdout,
+                    line,
+                    Case::Instrumental,
+                    ValueType::Stdout,
+                    true,
+                    false,
+                )?;
+                let Expr::Str(bytes) = req_expr(&cases.genitive, line, verb, Case::Genitive)? else {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "string literal",
+                        found: "non-string".into(),
+                    });
+                };
+                Ok(IrStmt::OutWrite {
+                    bytes: bytes.clone(),
+                    stdout: stdout.to_string(),
+                })
+            }
+            "out-num" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Instrumental])?;
+                let stdout = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(
+                    stdout,
+                    line,
+                    Case::Instrumental,
+                    ValueType::Stdout,
+                    true,
+                    false,
+                )?;
+                let (val, vt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if vt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{vt:?}"),
+                    });
+                }
+                Ok(IrStmt::OutNum {
+                    val,
+                    stdout: stdout.to_string(),
+                })
+            }
+            "seal-exit" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Instrumental])?;
+                let process = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(
+                    process,
+                    line,
+                    Case::Instrumental,
+                    ValueType::Process,
+                    true,
+                    false,
+                )?;
+                let (code, ct) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if ct != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{ct:?}"),
+                    });
+                }
+                Ok(IrStmt::SealExit {
+                    code,
+                    process: process.to_string(),
+                })
+            }
+            "looping" => {
+                forbid_cases(cases, line, verb, &[Case::Nominative, Case::Genitive])?;
+                let fuel = req(&cases.nominative, line, verb, Case::Nominative)?;
+                scope.expect_type(fuel, line, Case::Nominative, ValueType::Fuel, true, false)?;
+                let (count, ct) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if ct != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{ct:?}"),
+                    });
+                }
+                let ir_body = self.check_stmts(body.expect("block"), scope, false, true)?;
+                Ok(IrStmt::Looping {
+                    fuel: fuel.to_string(),
+                    count,
+                    body: ir_body,
+                })
+            }
+            _ => Err(CompileError::UnknownVerb {
+                line,
+                verb: verb.to_string(),
+            }),
+        }
+    }
+
+    fn check_fn_def(&self, f: &FnDef) -> Result<IrFn, CompileError> {
+        let mut scope = Scope::default();
+
+        if let Some((name, line)) = &f.params.in_param {
+            scope.insert_new(
+                name.clone(),
+                Binding::simple(*line, ResourceClass::Raw, ValueType::U64),
+            )?;
+        }
+        if let Some((name, line)) = &f.params.in2_param {
+            scope.insert_new(
+                name.clone(),
+                Binding::simple(*line, ResourceClass::Raw, ValueType::U64),
+            )?;
+        }
+        if let Some((name, line)) = &f.params.mut_param {
+            scope.insert_new(
+                name.clone(),
+                Binding::simple(*line, ResourceClass::Raw, ValueType::U64),
+            )?;
+        }
+        if let Some((name, line)) = &f.params.out_param {
+            scope.insert_new(
+                name.clone(),
+                Binding::simple(*line, ResourceClass::Raw, ValueType::U64),
+            )?;
+        }
+        if let Some((name, ty, line)) = &f.params.via_cap {
+            scope.insert_new(
+                name.clone(),
+                Binding::simple(*line, ResourceClass::Cap, *ty),
+            )?;
+        }
+        if let Some((name, ty, line)) = &f.params.arena_cap {
+            scope.insert_new(
+                name.clone(),
+                Binding::simple(*line, ResourceClass::Cap, *ty),
+            )?;
+        }
+        if let Some((name, line)) = &f.params.fuel_cap {
+            scope.insert_new(
+                name.clone(),
+                Binding::simple(*line, ResourceClass::Cap, ValueType::Fuel),
+            )?;
+        }
+
+        for d in &f.local_decls {
+            scope.insert_new(
+                d.name.clone(),
+                Binding::simple(d.line, d.class, d.ty),
+            )?;
+        }
+
+        let ir_body = self.check_stmts(&f.body, &mut scope, false, false)?;
+        scope.check_live_cleanup()?;
+
+        Ok(IrFn {
+            name: f.name.clone(),
+            params: f.params.clone(),
+            local_decls: f.local_decls.clone(),
+            body: ir_body,
+        })
+    }
+}
+
+pub fn check_and_lower(prog: &Program) -> Result<IrProgram, CompileError> {
+    let stats = verify_acyclic_call_graph(prog)?;
+
+    let mut structs = BTreeMap::new();
+    for s in &prog.structs {
+        if structs.contains_key(&s.name) {
+            return Err(CompileError::DuplicateStruct {
+                line: s.line,
+                name: s.name.clone(),
+            });
+        }
+        structs.insert(s.name.clone(), s.clone());
+    }
+
+    let mut fn_sigs = BTreeMap::new();
+    for f in &prog.fns {
+        fn_sigs.insert(
+            f.name.clone(),
+            FnSig {
+                has_in: f.params.in_param.is_some(),
+                has_in2: f.params.in2_param.is_some(),
+                has_mut: f.params.mut_param.is_some(),
+                has_out: f.params.out_param.is_some(),
+                via_cap: f.params.via_cap.as_ref().map(|(_, ty, _)| *ty),
+                arena_cap: f.params.arena_cap.as_ref().map(|(_, ty, _)| *ty),
+                needs_fuel: f.params.fuel_cap.is_some(),
+            },
+        );
+    }
+
+    let checker = Checker { fn_sigs, structs };
+
+    let mut entry_scope = Scope::default();
+    for d in &prog.decls {
+        entry_scope.insert_new(
+            d.name.clone(),
+            Binding::simple(d.line, d.class, d.ty),
+        )?;
+    }
+
+    let mut ir_fns = Vec::with_capacity(prog.fns.len());
+    for f in &prog.fns {
+        ir_fns.push(checker.check_fn_def(f)?);
+    }
+
+    let ir_stmts = checker.check_stmts(&prog.stmts, &mut entry_scope, false, false)?;
+    entry_scope.check_live_cleanup()?;
+
+    Ok(IrProgram {
+        structs: prog.structs.clone(),
+        decls: prog.decls.clone(),
+        fns: ir_fns,
+        stmts: ir_stmts,
+        stats,
+    })
+}

@@ -1,0 +1,890 @@
+// mini_kresc.kres — Stage-1 Mini Self-Hosting Kres Compiler written in Kres.
+//
+// Reads a `.kres` source file from argv[1] (using recoverable `try-open-read` +
+// `if no`), lexes and parses a genuine subset of Kres syntax, emits a
+// standalone W^X Linux x86-64 ELF64 binary (3 PT_LOAD segments + PT_GNU_STACK)
+// inside the 4 MiB arena, writes it to argv[2], chmods it 0o755, and linearly
+// closes every file descriptor.
+//
+// Supported subset:
+//   // line comments
+//   cap <name> : <Type>
+//   out-write of "<string>" via <stdout>   (\n, \t, \r, \\, \")
+//   set-val of <u64> to <var>
+//   add-val !<var> of <u64|var>
+//   sub-val !<var> of <u64|var>
+//   out-num of <u64|var> via <stdout>
+//   seal-exit of <u64|var> via <proc>
+//
+// Usage: mini_kresc <input.kres> <output-elf64>
+
+struct CompilerCtx {
+    src_len  : U64,
+    pos      : U64,
+    code_pos : U64,
+    ro_pos   : U64,
+    sym_cnt  : U64,
+    tok_len  : U64,
+    tok_num  : U64,
+    tok_kind : U64,
+}
+
+cap args   : Args
+cap fs     : Fs
+cap arena  : Arena
+cap stdout : Stdout
+cap proc   : Process
+cap fuel   : Fuel
+
+// Emit little-endian machine-code primitives into `elf` at `!pos`.
+def-fn emit-u8 from base against val !pos in arena : Arena {
+    store-u8 in arena from (base + pos) of val
+    add-val !pos of 1
+}
+
+def-fn emit-u32 from base against val !pos in arena : Arena {
+    store-u32 in arena from (base + pos) of val
+    add-val !pos of 4
+}
+
+def-fn emit-u64 from base against val !pos in arena : Arena {
+    store-u64 in arena from (base + pos) of val
+    add-val !pos of 8
+}
+
+// Compare two NUL-terminated strings in the arena byte-for-byte.
+def-fn str-eq from a against b in arena : Arena f : Fuel to eq {
+    set-val of 1 to eq
+    set-val of 0 to done
+    set-val of 0 to i
+    looping f of 32 {
+        if done == 0 {
+            load-u8 in arena of (a + i) to ca
+            load-u8 in arena of (b + i) to cb
+            if ca != cb {
+                set-val of 0 to eq
+                set-val of 1 to done
+            } else {
+                if ca == 0 {
+                    set-val of 1 to done
+                }
+            }
+            add-val !i of 1
+        }
+    }
+}
+
+// Emit `mov [rbx + slot*8], rax` (48 89 83 <disp32>)
+def-fn emit-store-slot from base against slot !pos in arena : Arena {
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x89 !pos in arena
+    emit-u8 from base against 0x83 !pos in arena
+    emit-u32 from base against (slot * 8) !pos in arena
+}
+
+// Emit `mov rax, [rbx + slot*8]` (48 8B 83 <disp32>)
+def-fn emit-load-rax-slot from base against slot !pos in arena : Arena {
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x8B !pos in arena
+    emit-u8 from base against 0x83 !pos in arena
+    emit-u32 from base against (slot * 8) !pos in arena
+}
+
+// Emit `mov rdi, [rbx + slot*8]` (48 8B BB <disp32>)
+def-fn emit-load-rdi-slot from base against slot !pos in arena : Arena {
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x8B !pos in arena
+    emit-u8 from base against 0xBB !pos in arena
+    emit-u32 from base against (slot * 8) !pos in arena
+}
+
+// Check if byte `c` is valid in an identifier (ASCII alnum, '_', or '-').
+def-fn is-ident-ch from c to ok {
+    set-val of 0 to ok
+    if c >= 97 and c <= 122 { set-val of 1 to ok }
+    if c >= 65 and c <= 90  { set-val of 1 to ok }
+    if c >= 48 and c <= 57  { set-val of 1 to ok }
+    if c == 95 { set-val of 1 to ok }
+    if c == 45 { set-val of 1 to ok }
+}
+
+// Emit __rt_print_u64(rdi = val) at fixed vaddr 0x400120 (offset 0x120 = 288).
+// Total length: 85 bytes.
+def-fn emit-rt-print from base !pos in arena : Arena {
+    // sub rsp, 40 (48 83 EC 28)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x83 !pos in arena
+    emit-u8 from base against 0xEC !pos in arena
+    emit-u8 from base against 0x28 !pos in arena
+    // lea rcx, [rsp + 32] (48 8D 4C 24 20)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x8D !pos in arena
+    emit-u8 from base against 0x4C !pos in arena
+    emit-u8 from base against 0x24 !pos in arena
+    emit-u8 from base against 0x20 !pos in arena
+    // dec rcx (48 FF C9)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0xFF !pos in arena
+    emit-u8 from base against 0xC9 !pos in arena
+    // mov byte ptr [rcx], '\n' (C6 01 0A)
+    emit-u8 from base against 0xC6 !pos in arena
+    emit-u8 from base against 0x01 !pos in arena
+    emit-u8 from base against 0x0A !pos in arena
+    // mov rax, rdi (48 89 F8)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x89 !pos in arena
+    emit-u8 from base against 0xF8 !pos in arena
+    // mov r8, 10 (49 B8 0A00000000000000)
+    emit-u8 from base against 0x49 !pos in arena
+    emit-u8 from base against 0xB8 !pos in arena
+    emit-u64 from base against 10 !pos in arena
+    // digit_loop (offset +28):
+    // xor rdx, rdx (48 31 D2)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x31 !pos in arena
+    emit-u8 from base against 0xD2 !pos in arena
+    // div r8 (49 F7 F0)
+    emit-u8 from base against 0x49 !pos in arena
+    emit-u8 from base against 0xF7 !pos in arena
+    emit-u8 from base against 0xF0 !pos in arena
+    // add dl, '0' (80 C2 30)
+    emit-u8 from base against 0x80 !pos in arena
+    emit-u8 from base against 0xC2 !pos in arena
+    emit-u8 from base against 0x30 !pos in arena
+    // dec rcx (48 FF C9)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0xFF !pos in arena
+    emit-u8 from base against 0xC9 !pos in arena
+    // mov byte ptr [rcx], dl (88 11)
+    emit-u8 from base against 0x88 !pos in arena
+    emit-u8 from base against 0x11 !pos in arena
+    // test rax, rax (48 85 C0)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x85 !pos in arena
+    emit-u8 from base against 0xC0 !pos in arena
+    // jnz digit_loop (-19 = 0xED)
+    emit-u8 from base against 0x75 !pos in arena
+    emit-u8 from base against 0xED !pos in arena
+    // lea rdx, [rsp + 32] (48 8D 54 24 20)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x8D !pos in arena
+    emit-u8 from base against 0x54 !pos in arena
+    emit-u8 from base against 0x24 !pos in arena
+    emit-u8 from base against 0x20 !pos in arena
+    // sub rdx, rcx (48 29 CA)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x29 !pos in arena
+    emit-u8 from base against 0xCA !pos in arena
+    // mov rsi, rcx (48 89 CE)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x89 !pos in arena
+    emit-u8 from base against 0xCE !pos in arena
+    // mov rdi, 1 (48 BF 1u64)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0xBF !pos in arena
+    emit-u64 from base against 1 !pos in arena
+    // mov rax, 1 (48 B8 1u64)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0xB8 !pos in arena
+    emit-u64 from base against 1 !pos in arena
+    // syscall (0F 05)
+    emit-u8 from base against 0x0F !pos in arena
+    emit-u8 from base against 0x05 !pos in arena
+    // add rsp, 40 (48 83 C4 28)
+    emit-u8 from base against 0x48 !pos in arena
+    emit-u8 from base against 0x83 !pos in arena
+    emit-u8 from base against 0xC4 !pos in arena
+    emit-u8 from base against 0x28 !pos in arena
+    // ret (C3)
+    emit-u8 from base against 0xC3 !pos in arena
+}
+
+// Lookup or insert NUL-terminated identifier at `tok_buf` into `sym_buf`.
+// Each symbol entry is 32 bytes (NUL-terminated name up to 31 chars).
+def-fn intern-sym from sym_buf against tok_buf !sym_cnt in arena : Arena f : Fuel to slot {
+    set-val of 0 to found
+    set-val of 0 to slot
+    set-val of 0 to idx
+    looping f of sym_cnt {
+        if found == 0 {
+            str-eq from (sym_buf + (idx * 32)) against tok_buf in arena f to eq
+            if eq == 1 {
+                set-val of idx to slot
+                set-val of 1 to found
+            }
+            add-val !idx of 1
+        }
+    }
+    if found == 0 {
+        if sym_cnt >= 64 {
+            abort
+        }
+        set-val of sym_cnt to slot
+        set-val of (sym_buf + (slot * 32)) to dst
+        set-val of 0 to j
+        looping f of 31 {
+            load-u8 in arena of (tok_buf + j) to ch
+            store-u8 in arena from (dst + j) of ch
+            add-val !j of 1
+        }
+        store-u8 in arena from (dst + 31) of 0
+        add-val !sym_cnt of 1
+    }
+}
+
+// ============================================================================
+// Main Compiler Driver
+// ============================================================================
+
+set-fuel !fuel of 2000000
+
+arg-count via args to argc
+if argc < 3 {
+    out-write of "usage: mini_kresc <input.kres> <output>\n" via stdout
+    seal-exit of 2 via proc
+}
+
+arg-copy of 1 in arena via args to in_path
+arg-copy of 2 in arena via args to out_path
+
+// Allocate arena buffers
+alloc-struct of CompilerCtx in arena to ctx
+alloc-slab in arena of 65536 to src_buf
+alloc-slab in arena of 24576 to elf_buf   // [0..8192) header+text, [8192..24576) rodata
+alloc-slab in arena of 2048  to sym_buf   // 64 * 32B symbol table
+alloc-slab in arena of 256   to tok_buf   // scratch token string
+
+// Interned keyword strings in arena
+str-copy in arena of "cap"       to kw_cap
+str-copy in arena of "out-write" to kw_out_write
+str-copy in arena of "set-val"   to kw_set_val
+str-copy in arena of "add-val"   to kw_add_val
+str-copy in arena of "sub-val"   to kw_sub_val
+str-copy in arena of "out-num"   to kw_out_num
+str-copy in arena of "seal-exit" to kw_seal_exit
+str-copy in arena of "of"        to kw_of
+str-copy in arena of "to"        to kw_to
+str-copy in arena of "via"       to kw_via
+
+// Recoverable open of input source file (`if no` instead of trap 105!)
+try-open-read of in_path via fs to opt_in_fd
+if no opt_in_fd {
+    out-write of "mini_kresc: error: input file not found\n" via stdout
+    seal-exit of 1 via proc
+}
+unwrap-fd !opt_in_fd to in_fd
+read-fd !in_fd in arena of src_buf against 65536 via fs to src_len
+close-fd !in_fd via fs
+
+set-field !ctx.src_len  of src_len in arena
+set-field !ctx.pos      of 0       in arena
+set-field !ctx.code_pos of 0x120   in arena   // 64B ehdr + 4*56B phdrs
+set-field !ctx.ro_pos   of 0       in arena
+set-field !ctx.sym_cnt  of 0       in arena
+
+// Zero first 8192 bytes of elf_buf for clean header/padding
+set-val of 0 to zi
+looping fuel of 1024 {
+    store-u64 in arena from (elf_buf + (zi * 8)) of 0
+    add-val !zi of 1
+}
+
+// Emit __rt_print_u64 at fixed offset 0x120 (vaddr 0x400120)
+get-field of ctx.code_pos in arena to cpos
+emit-rt-print from elf_buf !cpos in arena
+
+// _start begins right after __rt_print_u64
+set-val of (0x400000 + cpos) to entry_vaddr
+
+// mov rbx, 0x600000 (var table base in .bss)
+emit-u8  from elf_buf against 0x48     !cpos in arena
+emit-u8  from elf_buf against 0xBB     !cpos in arena
+emit-u64 from elf_buf against 0x600000 !cpos in arena
+set-field !ctx.code_pos of cpos in arena
+
+// ============================================================================
+// Single-Pass Statement Loop (Lexer + Parser + x86-64 Codegen)
+// ============================================================================
+
+set-val of 0 to pos
+set-val of 0 to ro_pos
+set-val of 0 to sym_cnt
+set-val of 0 to stmt_done
+
+looping fuel of 256 {
+    if stmt_done == 0 {
+    // Skip whitespace and `//` line comments
+    set-val of 0 to ws_done
+    looping fuel of 512 {
+        if ws_done == 0 {
+            if pos >= src_len {
+                set-val of 1 to ws_done
+                set-val of 1 to stmt_done
+            } else {
+                load-u8 in arena of (src_buf + pos) to ch
+                set-val of 0 to skipped
+                if ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 59 {
+                    add-val !pos of 1
+                    set-val of 1 to skipped
+                }
+                if skipped == 0 {
+                    if ch == 47 and (pos + 1) < src_len {
+                        load-u8 in arena of (src_buf + pos + 1) to ch2
+                        if ch2 == 47 {
+                            add-val !pos of 2
+                            set-val of 0 to c_done
+                            looping fuel of 512 {
+                                if c_done == 0 {
+                                    if pos >= src_len {
+                                        set-val of 1 to c_done
+                                    } else {
+                                        load-u8 in arena of (src_buf + pos) to cc
+                                        add-val !pos of 1
+                                        if cc == 10 {
+                                            set-val of 1 to c_done
+                                        }
+                                    }
+                                }
+                            }
+                            set-val of 1 to skipped
+                        }
+                    }
+                }
+                if skipped == 0 {
+                    set-val of 1 to ws_done
+                }
+            }
+        }
+    }
+    }
+
+    if stmt_done == 0 {
+        // Read statement verb identifier into `tok_buf`
+        set-val of 0 to tlen
+        set-val of 0 to id_done
+        looping fuel of 31 {
+            if id_done == 0 {
+                if pos >= src_len {
+                    set-val of 1 to id_done
+                } else {
+                    load-u8 in arena of (src_buf + pos) to ch
+                    is-ident-ch from ch to ok
+                    if ok == 1 {
+                        store-u8 in arena from (tok_buf + tlen) of ch
+                        add-val !tlen of 1
+                        add-val !pos of 1
+                    } else {
+                        set-val of 1 to id_done
+                    }
+                }
+            }
+        }
+        store-u8 in arena from (tok_buf + tlen) of 0
+
+        if tlen == 0 {
+            out-write of "mini_kresc: unexpected token\n" via stdout
+            seal-exit of 1 via proc
+        }
+
+        // Dispatch statement verb
+        str-eq from tok_buf against kw_cap in arena fuel to is_cap
+        str-eq from tok_buf against kw_out_write in arena fuel to is_out_write
+        str-eq from tok_buf against kw_set_val in arena fuel to is_set_val
+        str-eq from tok_buf against kw_add_val in arena fuel to is_add_val
+        str-eq from tok_buf against kw_sub_val in arena fuel to is_sub_val
+        str-eq from tok_buf against kw_out_num in arena fuel to is_out_num
+        str-eq from tok_buf against kw_seal_exit in arena fuel to is_seal_exit
+
+        // ---- 1. `cap ...` (skip to end of line) ----
+        if is_cap == 1 {
+            set-val of 0 to nl_done
+            looping fuel of 256 {
+                if nl_done == 0 {
+                    if pos >= src_len {
+                        set-val of 1 to nl_done
+                    } else {
+                        load-u8 in arena of (src_buf + pos) to cc
+                        add-val !pos of 1
+                        if cc == 10 { set-val of 1 to nl_done }
+                    }
+                }
+            }
+        }
+
+        // ---- 2. `out-write of "<str>" via <stdout>` ----
+        if is_out_write == 1 {
+            // Skip spaces
+            set-val of 0 to d0
+            looping fuel of 64 {
+                if d0 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d0 }
+                }
+            }
+            // Skip `of`
+            add-val !pos of 2
+            set-val of 0 to d1
+            looping fuel of 64 {
+                if d1 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d1 }
+                }
+            }
+            // Expect opening `"` (34)
+            load-u8 in arena of (src_buf + pos) to q0
+            if q0 != 34 {
+                out-write of "mini_kresc: expected string literal after out-write of\n" via stdout
+                seal-exit of 1 via proc
+            }
+            add-val !pos of 1
+
+            // Copy decoded string bytes directly into .rodata region (elf_buf + 0x2000 + ro_pos)
+            set-val of ro_pos to str_start
+            set-val of 0 to str_len
+            set-val of 0 to sd
+            looping fuel of 1024 {
+                if sd == 0 {
+                    if pos >= src_len {
+                        out-write of "mini_kresc: unterminated string\n" via stdout
+                        seal-exit of 1 via proc
+                    }
+                    load-u8 in arena of (src_buf + pos) to sc
+                    add-val !pos of 1
+                    if sc == 34 {
+                        set-val of 1 to sd
+                    } else {
+                        if sc == 92 and pos < src_len {
+                            load-u8 in arena of (src_buf + pos) to esc
+                            add-val !pos of 1
+                            set-val of esc to out_ch
+                            if esc == 110 { set-val of 10 to out_ch } // \n
+                            if esc == 116 { set-val of 9  to out_ch } // \t
+                            if esc == 114 { set-val of 13 to out_ch } // \r
+                            store-u8 in arena from (elf_buf + 0x2000 + ro_pos) of out_ch
+                        } else {
+                            store-u8 in arena from (elf_buf + 0x2000 + ro_pos) of sc
+                        }
+                        add-val !ro_pos of 1
+                        add-val !str_len of 1
+                    }
+                }
+            }
+            // Skip rest of line (`via stdout`)
+            set-val of 0 to nl_done
+            looping fuel of 128 {
+                if nl_done == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 10 { set-val of 1 to nl_done } else { add-val !pos of 1 }
+                }
+            }
+            // Emit SYS_write(1, 0x402000 + str_start, str_len)
+            emit-u8  from elf_buf against 0xBF !cpos in arena
+            emit-u32 from elf_buf against 1    !cpos in arena
+            emit-u8  from elf_buf against 0x48 !cpos in arena
+            emit-u8  from elf_buf against 0xBE !cpos in arena
+            emit-u64 from elf_buf against (0x402000 + str_start) !cpos in arena
+            emit-u8  from elf_buf against 0x48 !cpos in arena
+            emit-u8  from elf_buf against 0xBA !cpos in arena
+            emit-u64 from elf_buf against str_len !cpos in arena
+            emit-u8  from elf_buf against 0xB8 !cpos in arena
+            emit-u32 from elf_buf against 1    !cpos in arena
+            emit-u8  from elf_buf against 0x0F !cpos in arena
+            emit-u8  from elf_buf against 0x05 !cpos in arena
+        }
+
+        // ---- 3. `set-val of <u64> to <var>` ----
+        if is_set_val == 1 {
+            // Skip spaces + `of` + spaces
+            set-val of 0 to d0
+            looping fuel of 64 {
+                if d0 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d0 }
+                }
+            }
+            add-val !pos of 2
+            set-val of 0 to d1
+            looping fuel of 64 {
+                if d1 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d1 }
+                }
+            }
+            // Parse decimal u64 literal
+            set-val of 0 to imm_val
+            set-val of 0 to nd
+            looping fuel of 24 {
+                if nd == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to dc
+                    if dc >= 48 and dc <= 57 {
+                        mul-val !imm_val of 10
+                        add-val !imm_val of (dc - 48)
+                        add-val !pos of 1
+                    } else {
+                        set-val of 1 to nd
+                    }
+                }
+            }
+            // Skip spaces + `to` + spaces
+            set-val of 0 to d2
+            looping fuel of 64 {
+                if d2 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d2 }
+                }
+            }
+            add-val !pos of 2
+            set-val of 0 to d3
+            looping fuel of 64 {
+                if d3 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d3 }
+                }
+            }
+            // Read var name
+            set-val of 0 to vlen
+            set-val of 0 to vd
+            looping fuel of 31 {
+                if vd == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to ch
+                    is-ident-ch from ch to ok
+                    if ok == 1 {
+                        store-u8 in arena from (tok_buf + vlen) of ch
+                        add-val !vlen of 1
+                        add-val !pos of 1
+                    } else {
+                        set-val of 1 to vd
+                    }
+                }
+            }
+            store-u8 in arena from (tok_buf + vlen) of 0
+            intern-sym from sym_buf against tok_buf !sym_cnt in arena fuel to vslot
+
+            // mov rax, imm_val; mov [rbx + vslot*8], rax
+            emit-u8  from elf_buf against 0x48    !cpos in arena
+            emit-u8  from elf_buf against 0xB8    !cpos in arena
+            emit-u64 from elf_buf against imm_val !cpos in arena
+            emit-store-slot from elf_buf against vslot !cpos in arena
+        }
+
+        // ---- 4. `add-val !<var> of <u64|var>` / `sub-val !<var> of <u64|var>` ----
+        if is_add_val == 1 or is_sub_val == 1 {
+            // Skip spaces + `!`
+            set-val of 0 to d0
+            looping fuel of 64 {
+                if d0 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d0 }
+                }
+            }
+            add-val !pos of 1 // skip `!`
+            // Read target var name
+            set-val of 0 to vlen
+            set-val of 0 to vd
+            looping fuel of 31 {
+                if vd == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to ch
+                    is-ident-ch from ch to ok
+                    if ok == 1 {
+                        store-u8 in arena from (tok_buf + vlen) of ch
+                        add-val !vlen of 1
+                        add-val !pos of 1
+                    } else {
+                        set-val of 1 to vd
+                    }
+                }
+            }
+            store-u8 in arena from (tok_buf + vlen) of 0
+            intern-sym from sym_buf against tok_buf !sym_cnt in arena fuel to dst_slot
+
+            // Skip spaces + `of` + spaces
+            set-val of 0 to d1
+            looping fuel of 64 {
+                if d1 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d1 }
+                }
+            }
+            add-val !pos of 2
+            set-val of 0 to d2
+            looping fuel of 64 {
+                if d2 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d2 }
+                }
+            }
+            // Operand: integer literal or variable
+            load-u8 in arena of (src_buf + pos) to fc
+            if fc >= 48 and fc <= 57 {
+                set-val of 0 to imm_val
+                set-val of 0 to nd
+                looping fuel of 24 {
+                    if nd == 0 and pos < src_len {
+                        load-u8 in arena of (src_buf + pos) to dc
+                        if dc >= 48 and dc <= 57 {
+                            mul-val !imm_val of 10
+                            add-val !imm_val of (dc - 48)
+                            add-val !pos of 1
+                        } else {
+                            set-val of 1 to nd
+                        }
+                    }
+                }
+                emit-u8  from elf_buf against 0x48    !cpos in arena
+                emit-u8  from elf_buf against 0xB8    !cpos in arena
+                emit-u64 from elf_buf against imm_val !cpos in arena
+            } else {
+                set-val of 0 to rlen
+                set-val of 0 to rd
+                looping fuel of 31 {
+                    if rd == 0 and pos < src_len {
+                        load-u8 in arena of (src_buf + pos) to ch
+                        is-ident-ch from ch to ok
+                        if ok == 1 {
+                            store-u8 in arena from (tok_buf + rlen) of ch
+                            add-val !rlen of 1
+                            add-val !pos of 1
+                        } else {
+                            set-val of 1 to rd
+                        }
+                    }
+                }
+                store-u8 in arena from (tok_buf + rlen) of 0
+                intern-sym from sym_buf against tok_buf !sym_cnt in arena fuel to src_slot
+                emit-load-rax-slot from elf_buf against src_slot !cpos in arena
+            }
+            // add [rbx + dst_slot*8], rax (48 01 83) | sub [rbx + dst_slot*8], rax (48 29 83)
+            emit-u8 from elf_buf against 0x48 !cpos in arena
+            if is_add_val == 1 {
+                emit-u8 from elf_buf against 0x01 !cpos in arena
+            } else {
+                emit-u8 from elf_buf against 0x29 !cpos in arena
+            }
+            emit-u8  from elf_buf against 0x83 !cpos in arena
+            emit-u32 from elf_buf against (dst_slot * 8) !cpos in arena
+        }
+
+        // ---- 5. `out-num of <u64|var> via <stdout>` ----
+        if is_out_num == 1 {
+            set-val of 0 to d0
+            looping fuel of 64 {
+                if d0 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d0 }
+                }
+            }
+            add-val !pos of 2
+            set-val of 0 to d1
+            looping fuel of 64 {
+                if d1 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d1 }
+                }
+            }
+            load-u8 in arena of (src_buf + pos) to fc
+            if fc >= 48 and fc <= 57 {
+                set-val of 0 to imm_val
+                set-val of 0 to nd
+                looping fuel of 24 {
+                    if nd == 0 and pos < src_len {
+                        load-u8 in arena of (src_buf + pos) to dc
+                        if dc >= 48 and dc <= 57 {
+                            mul-val !imm_val of 10
+                            add-val !imm_val of (dc - 48)
+                            add-val !pos of 1
+                        } else {
+                            set-val of 1 to nd
+                        }
+                    }
+                }
+                emit-u8  from elf_buf against 0x48    !cpos in arena
+                emit-u8  from elf_buf against 0xBF    !cpos in arena
+                emit-u64 from elf_buf against imm_val !cpos in arena
+            } else {
+                set-val of 0 to rlen
+                set-val of 0 to rd
+                looping fuel of 31 {
+                    if rd == 0 and pos < src_len {
+                        load-u8 in arena of (src_buf + pos) to ch
+                        is-ident-ch from ch to ok
+                        if ok == 1 {
+                            store-u8 in arena from (tok_buf + rlen) of ch
+                            add-val !rlen of 1
+                            add-val !pos of 1
+                        } else {
+                            set-val of 1 to rd
+                        }
+                    }
+                }
+                store-u8 in arena from (tok_buf + rlen) of 0
+                intern-sym from sym_buf against tok_buf !sym_cnt in arena fuel to src_slot
+                emit-load-rdi-slot from elf_buf against src_slot !cpos in arena
+            }
+            // Skip rest of line (`via stdout`)
+            set-val of 0 to nl_done
+            looping fuel of 128 {
+                if nl_done == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 10 { set-val of 1 to nl_done } else { add-val !pos of 1 }
+                }
+            }
+            // mov rax, 0x400120; call rax
+            emit-u8  from elf_buf against 0x48     !cpos in arena
+            emit-u8  from elf_buf against 0xB8     !cpos in arena
+            emit-u64 from elf_buf against 0x400120 !cpos in arena
+            emit-u8  from elf_buf against 0xFF     !cpos in arena
+            emit-u8  from elf_buf against 0xD0     !cpos in arena
+        }
+
+        // ---- 6. `seal-exit of <u64|var> via <proc>` ----
+        if is_seal_exit == 1 {
+            set-val of 0 to d0
+            looping fuel of 64 {
+                if d0 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d0 }
+                }
+            }
+            add-val !pos of 2
+            set-val of 0 to d1
+            looping fuel of 64 {
+                if d1 == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 32 or cc == 9 { add-val !pos of 1 } else { set-val of 1 to d1 }
+                }
+            }
+            load-u8 in arena of (src_buf + pos) to fc
+            if fc >= 48 and fc <= 57 {
+                set-val of 0 to imm_val
+                set-val of 0 to nd
+                looping fuel of 24 {
+                    if nd == 0 and pos < src_len {
+                        load-u8 in arena of (src_buf + pos) to dc
+                        if dc >= 48 and dc <= 57 {
+                            mul-val !imm_val of 10
+                            add-val !imm_val of (dc - 48)
+                            add-val !pos of 1
+                        } else {
+                            set-val of 1 to nd
+                        }
+                    }
+                }
+                emit-u8  from elf_buf against 0x48    !cpos in arena
+                emit-u8  from elf_buf against 0xBF    !cpos in arena
+                emit-u64 from elf_buf against imm_val !cpos in arena
+            } else {
+                set-val of 0 to rlen
+                set-val of 0 to rd
+                looping fuel of 31 {
+                    if rd == 0 and pos < src_len {
+                        load-u8 in arena of (src_buf + pos) to ch
+                        is-ident-ch from ch to ok
+                        if ok == 1 {
+                            store-u8 in arena from (tok_buf + rlen) of ch
+                            add-val !rlen of 1
+                            add-val !pos of 1
+                        } else {
+                            set-val of 1 to rd
+                        }
+                    }
+                }
+                store-u8 in arena from (tok_buf + rlen) of 0
+                intern-sym from sym_buf against tok_buf !sym_cnt in arena fuel to src_slot
+                emit-load-rdi-slot from elf_buf against src_slot !cpos in arena
+            }
+            // Skip rest of line (`via proc`)
+            set-val of 0 to nl_done
+            looping fuel of 128 {
+                if nl_done == 0 and pos < src_len {
+                    load-u8 in arena of (src_buf + pos) to cc
+                    if cc == 10 { set-val of 1 to nl_done } else { add-val !pos of 1 }
+                }
+            }
+            // mov eax, 231; syscall
+            emit-u8  from elf_buf against 0xB8 !cpos in arena
+            emit-u32 from elf_buf against 231  !cpos in arena
+            emit-u8  from elf_buf against 0x0F !cpos in arena
+            emit-u8  from elf_buf against 0x05 !cpos in arena
+        }
+
+        if is_cap == 0 and is_out_write == 0 and is_set_val == 0 and is_add_val == 0 and is_sub_val == 0 and is_out_num == 0 and is_seal_exit == 0 {
+            out-write of "mini_kresc: unknown verb\n" via stdout
+            seal-exit of 1 via proc
+        }
+    }
+}
+
+// Epilogue: xor edi, edi; mov eax, 231; syscall
+emit-u8  from elf_buf against 0x31 !cpos in arena
+emit-u8  from elf_buf against 0xFF !cpos in arena
+emit-u8  from elf_buf against 0xB8 !cpos in arena
+emit-u32 from elf_buf against 231  !cpos in arena
+emit-u8  from elf_buf against 0x0F !cpos in arena
+emit-u8  from elf_buf against 0x05 !cpos in arena
+
+set-field !ctx.code_pos of cpos   in arena
+set-field !ctx.ro_pos   of ro_pos in arena
+set-field !ctx.sym_cnt  of sym_cnt in arena
+
+// ============================================================================
+// Stamp ELF64 Header + 3 W^X PT_LOAD Segments + PT_GNU_STACK (RW)
+// ============================================================================
+
+// ELF64 Header (64 bytes)
+store-u32 in arena from (elf_buf + 0)  of 0x464C457F  // "\x7fELF"
+store-u32 in arena from (elf_buf + 4)  of 0x00010102  // 64-bit, LE, v1, SysV
+store-u32 in arena from (elf_buf + 16) of 0x003E0002  // ET_EXEC, EM_X86_64
+store-u32 in arena from (elf_buf + 20) of 1           // EV_CURRENT
+store-u64 in arena from (elf_buf + 24) of entry_vaddr // e_entry (_start)
+store-u64 in arena from (elf_buf + 32) of 64          // e_phoff
+store-u32 in arena from (elf_buf + 52) of 0x00380040  // e_ehsize=64, e_phentsize=56
+store-u32 in arena from (elf_buf + 56) of 4           // e_phnum=4
+
+// Phdr 0: PT_LOAD .text (PF_R | PF_X = 5)
+store-u32 in arena from (elf_buf + 64)  of 1          // PT_LOAD
+store-u32 in arena from (elf_buf + 68)  of 5          // PF_R | PF_X
+store-u64 in arena from (elf_buf + 72)  of 0          // p_offset
+store-u64 in arena from (elf_buf + 80)  of 0x00400000 // p_vaddr
+store-u64 in arena from (elf_buf + 88)  of 0x00400000 // p_paddr
+store-u64 in arena from (elf_buf + 96)  of 0x2000     // p_filesz
+store-u64 in arena from (elf_buf + 104) of 0x2000     // p_memsz
+store-u64 in arena from (elf_buf + 112) of 0x1000     // p_align
+
+// Phdr 1: PT_LOAD .rodata (PF_R = 4, separate page)
+store-u32 in arena from (elf_buf + 120) of 1          // PT_LOAD
+store-u32 in arena from (elf_buf + 124) of 4          // PF_R
+store-u64 in arena from (elf_buf + 128) of 0x2000     // p_offset
+store-u64 in arena from (elf_buf + 136) of 0x00402000 // p_vaddr
+store-u64 in arena from (elf_buf + 144) of 0x00402000 // p_paddr
+store-u64 in arena from (elf_buf + 152) of ro_pos     // p_filesz
+store-u64 in arena from (elf_buf + 160) of ro_pos     // p_memsz
+store-u64 in arena from (elf_buf + 168) of 0x1000     // p_align
+
+// Phdr 2: PT_LOAD .bss (PF_R | PF_W = 6, filesz = 0)
+store-u32 in arena from (elf_buf + 176) of 1          // PT_LOAD
+store-u32 in arena from (elf_buf + 180) of 6          // PF_R | PF_W
+store-u64 in arena from (elf_buf + 184) of 0          // p_offset
+store-u64 in arena from (elf_buf + 192) of 0x00600000 // p_vaddr
+store-u64 in arena from (elf_buf + 200) of 0x00600000 // p_paddr
+store-u64 in arena from (elf_buf + 208) of 0          // p_filesz
+store-u64 in arena from (elf_buf + 216) of 0x1000     // p_memsz
+store-u64 in arena from (elf_buf + 224) of 0x1000     // p_align
+
+// Phdr 3: PT_GNU_STACK (PF_R | PF_W = 6 — non-executable stack)
+store-u32 in arena from (elf_buf + 232) of 0x6474E551 // PT_GNU_STACK
+store-u32 in arena from (elf_buf + 236) of 6          // PF_R | PF_W
+store-u64 in arena from (elf_buf + 240) of 0
+store-u64 in arena from (elf_buf + 248) of 0
+store-u64 in arena from (elf_buf + 256) of 0
+store-u64 in arena from (elf_buf + 264) of 0
+store-u64 in arena from (elf_buf + 272) of 0
+store-u64 in arena from (elf_buf + 280) of 16
+
+set-val of (0x2000 + ro_pos) to total_elf_size
+open-create of out_path via fs to out_fd
+write-fd !out_fd in arena of elf_buf against total_elf_size via fs to written
+chmod-fd !out_fd of 0o755 via fs
+close-fd !out_fd via fs
+
+out-write of "stage1_bytes=" via stdout
+out-num of written via stdout

@@ -1,0 +1,12 @@
+[package]
+name = "kres-wal"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+sim = ["kres-env/sim"]
+
+[dependencies]
+kres-arena = { path = "../kres-arena" }
+kres-env = { path = "../kres-env" }

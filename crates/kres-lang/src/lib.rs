@@ -1,0 +1,1387 @@
+#![forbid(unsafe_code)]
+
+pub mod ast;
+pub mod checker;
+pub mod emit_rust;
+pub mod emit_x64;
+pub mod ir;
+pub mod lexer;
+pub mod parser;
+pub mod runtime;
+
+pub use ast::{
+    BinOp, Case, CaseSlots, CompileError, Decl, Expr, FieldType, FnDef, FnParams, Program,
+    ResourceClass, RoleArg, Stmt, StructDef, StructField, ValueType,
+};
+pub use emit_x64::CompileArtifact;
+pub use ir::{ArenaState, CallGraphStats, IrExpr, IrFn, IrProgram, IrStmt, MemWidth};
+pub use runtime::{BufferLogger, Logger, RoutineError};
+
+/// Single unified front-end pipeline: Source -> AST -> Typed/Checked IR.
+pub fn compile_to_ir(src: &str) -> Result<IrProgram, CompileError> {
+    let prog = parser::parse_program(src)?;
+    checker::check_and_lower(&prog)
+}
+
+/// Compiles `src` through the unified front-end to idiomatic Rust code.
+pub fn compile_to_rust(fn_name: &str, src: &str) -> Result<String, CompileError> {
+    let ir = compile_to_ir(src)?;
+    emit_rust::emit_rust(fn_name, &ir)
+}
+
+/// Compiles `src` through the unified front-end to standalone Rust code with embedded runtime.
+pub fn compile_to_rust_standalone(fn_name: &str, src: &str) -> Result<String, CompileError> {
+    let ir = compile_to_ir(src)?;
+    emit_rust::emit_rust_with_runtime(fn_name, &ir)
+}
+
+/// Compiles `src` through the unified front-end directly to a W^X Linux x86-64 ELF64 binary.
+pub fn compile_with_stats(src: &str) -> Result<CompileArtifact, CompileError> {
+    let ir = compile_to_ir(src)?;
+    emit_x64::emit_elf64(&ir)
+}
+
+/// Convenience wrapper returning only raw ELF64 bytes.
+pub fn compile_to_elf64(src: &str) -> Result<Vec<u8>, CompileError> {
+    Ok(compile_with_stats(src)?.elf)
+}
+
+// ============================================================================
+// Comprehensive Unified Frontend + Dual Backend Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn run_elf_args(name: &str, elf: &[u8], args: &[&str]) -> (i32, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let path = std::env::temp_dir().join(format!(
+            "kres_lang_{name}_{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, elf).expect("write temp elf");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+
+        let out = {
+            let mut attempt = 0;
+            loop {
+                match Command::new(&path).args(args).output() {
+                    Ok(o) => break o,
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("execute emitted ELF64: {e:?}"),
+                }
+            }
+        };
+        let _ = std::fs::remove_file(&path);
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn run_elf(name: &str, elf: &[u8]) -> (i32, String, String) {
+        run_elf_args(name, elf, &[])
+    }
+
+    // ---- 1. Lexer & Ergonomics: No `-` / `-ing` Morphological Guessing ----
+
+    #[test]
+    fn identifiers_with_ing_and_hyphens_are_parsed_as_nouns_not_verbs() {
+        let src = r#"
+            cap log : Logger
+            raw ring : U64
+            raw string : Bytes
+            raw padding : U64
+            raw missing : OptRaw
+            raw scratch-buf : U64
+
+            set-val of ((ring + padding) * (scratch-buf + 2)) to total
+            out-log of string via log
+            out-log of total via log
+            if no missing {
+                out-log of missing via log
+                abort
+            }
+        "#;
+        let rust = compile_to_rust("noun_check", src).unwrap();
+        assert!(rust.contains("let mut total: u64 ="));
+        assert!(rust.contains("scratch_buf"));
+        assert!(rust.contains("log.log(&format!(\"{:?}\", &(string)));"));
+        assert!(rust.contains("if missing.is_none() {"));
+    }
+
+    #[test]
+    fn nested_expressions_and_multi_arg_diff_work_across_order_free_and_paren_calls() {
+        let a = "
+            raw x : U64
+            raw y : U64
+            diff from x against y to d1
+            set-val of diff(of x, of y) to d2
+            set-val of ((x + y) * 3) to scaled
+        ";
+        let b = "
+            raw x : U64
+            raw y : U64
+            to d1 against y from x diff
+            to d2 of diff(of x, of y) set-val
+            to scaled of ((x + y) * 3) set-val
+        ";
+        assert_eq!(
+            compile_to_rust("expr_fn", a).unwrap(),
+            compile_to_rust("expr_fn", b).unwrap()
+        );
+    }
+
+    // ---- 2. Invariants: OptRaw `if no`, Aliasing Ban, Arena Typestate, Logger Cap ----
+
+    #[test]
+    fn enforces_if_no_strictly_on_opt_raw_and_bans_double_negation() {
+        let non_opt = "
+            raw count : U64
+            if no count {
+                abort
+            }
+        ";
+        assert_eq!(
+            compile_to_rust("bad_opt", non_opt).unwrap_err(),
+            CompileError::NonOptionalIfNo {
+                line: 3,
+                name: "count".into(),
+                found: ValueType::U64,
+            }
+        );
+
+        let double_neg = "
+            raw item : OptRaw
+            if no no item {
+                abort
+            }
+        ";
+        assert_eq!(
+            compile_to_rust("double_neg", double_neg).unwrap_err(),
+            CompileError::DoubleNegation { line: 3 }
+        );
+
+        let write_neg = "
+            cap log : Logger
+            raw item : OptRaw
+            if no item {
+                out-log of item via log
+                set-some of 1 to item
+            }
+        ";
+        assert_eq!(
+            compile_to_rust("write_neg", write_neg).unwrap_err(),
+            CompileError::WriteToNegatedAbsence {
+                line: 6,
+                name: "item".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn forbids_aliasing_same_variable_in_accusative_and_dative() {
+        let src = "
+            cap fuel : Fuel
+            def-fn bump !x to out {
+                add-val !x of 1
+                set-val of x to out
+            }
+            set-val of 10 to val
+            bump !val to val
+        ";
+        assert_eq!(
+            compile_to_rust("alias", src).unwrap_err(),
+            CompileError::AliasedArgs {
+                line: 8,
+                name: "val".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn enforces_ping_pong_arena_typestate_statically() {
+        // Calling `wipe-standby` without prior `swap-arena` is a compile error.
+        let bad_wipe = "
+            cap arena : PingPongArena
+            wipe-standby !arena
+        ";
+        assert!(matches!(
+            compile_to_rust("bad_wipe", bad_wipe),
+            Err(CompileError::InvalidArenaState { .. })
+        ));
+
+        // Double `swap-arena` without `wipe-standby` is a compile error.
+        let double_swap = "
+            cap arena : PingPongArena
+            swap-arena !arena
+            swap-arena !arena
+        ";
+        assert!(matches!(
+            compile_to_rust("double_swap", double_swap),
+            Err(CompileError::InvalidArenaState { .. })
+        ));
+
+        // Valid sequence: Idle -> StandbyFlushing -> Idle -> StandbyFlushing -> Idle.
+        let ok = "
+            cap arena : PingPongArena
+            swap-arena !arena
+            wipe-standby !arena
+            swap-arena !arena
+            wipe-standby !arena
+        ";
+        let emitted = compile_to_rust("ok_arena", ok).unwrap();
+        assert!(emitted.contains("arena.swap_for_flush()?;"));
+        assert!(emitted.contains("arena.complete_standby_flush(true);"));
+    }
+
+    #[test]
+    fn out_log_requires_logger_capability_and_never_emits_dead_let() {
+        let missing_log = "
+            raw x : U64
+            out-log of x
+        ";
+        assert_eq!(
+            compile_to_rust("no_log", missing_log).unwrap_err(),
+            CompileError::MissingCase {
+                line: 3,
+                verb: "out-log".into(),
+                case: Case::Instrumental,
+            }
+        );
+
+        let with_log = "
+            cap log : Logger
+            raw x : U64
+            out-log of x via log
+        ";
+        let rust = compile_to_rust("with_log", with_log).unwrap();
+        assert!(rust.contains("log.log("));
+        assert!(!rust.contains("let _ = &"));
+    }
+
+    #[test]
+    fn order_free_permutations_emit_byte_identical_rust() {
+        let header = "
+            cap  storage : BlockStore
+            cap  net     : Transport
+            cap  fuel    : Fuel
+            live key     : Key16
+            raw  payload : Bytes
+            raw  peer    : PeerId
+        ";
+
+        let v1 = format!(
+            "{header}
+            fuel boot-wal of key via storage to wal
+            fuel add-append !wal of payload via storage to seq
+            fuel seal-commit !wal via storage to committed
+            send-signal @peer of payload via net
+            wipe-secret !key
+            seal-close !wal
+            "
+        );
+        let v2 = format!(
+            "{header}
+            to wal via storage of key boot-wal fuel
+            via storage to seq of payload !wal add-append fuel
+            to committed !wal via storage seal-commit fuel
+            via net of payload send-signal @peer
+            !key wipe-secret
+            !wal seal-close
+            "
+        );
+        assert_eq!(
+            compile_to_rust("archive_step", &v1).unwrap(),
+            compile_to_rust("archive_step", &v2).unwrap()
+        );
+    }
+
+    #[test]
+    fn generated_rust_actually_compiles_with_rustc_and_executes() {
+        use std::process::Command;
+
+        let src = r#"
+            cap log : Logger
+            raw a : U64
+            raw b : U64
+            raw missing : OptRaw
+
+            set-val of ((a + b) * 4) to scaled
+            diff from scaled against b to delta
+            set-val of diff(of delta, of a) to rem
+            out-log of scaled via log
+            out-log of rem via log
+
+            if rem > 20 {
+                out-log of 999 via log
+            } else {
+                out-log of 111 via log
+            }
+
+            if no missing {
+                out-log of missing via log
+            }
+        "#;
+
+        let generated = compile_to_rust_standalone("compute_demo", src).unwrap();
+        let harness = format!(
+            "{generated}\nfn main() {{\n    let mut logger = BufferLogger::default();\n    compute_demo(&mut logger, 10, 5, None).expect(\"must succeed\");\n    assert_eq!(logger.entries, vec![\"60\", \"45\", \"999\", \"None\"]);\n}}\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("kres_rustc_check_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rs_path = dir.join("gen.rs");
+        let bin_path = dir.join("gen_bin");
+        std::fs::write(&rs_path, harness).unwrap();
+
+        let compile_out = Command::new("rustc")
+            .args(["--edition", "2021", "-o"])
+            .arg(&bin_path)
+            .arg(&rs_path)
+            .output()
+            .expect("invoke rustc");
+        assert!(
+            compile_out.status.success(),
+            "generated rust failed to compile:\n{}",
+            String::from_utf8_lossy(&compile_out.stderr)
+        );
+
+        let run_out = Command::new(&bin_path).output().expect("run generated rust binary");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            run_out.status.success(),
+            "generated rust binary failed:\n{}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+    }
+
+    // ---- 3. ELF64 Structure (3 PT_LOAD W^X + PT_GNU_STACK) ----
+
+    #[test]
+    fn elf64_emits_3_separate_pt_load_segments_and_non_exec_gnu_stack() {
+        let src = r#"
+            cap stdout : Stdout
+            out-write of "ok\n" via stdout
+        "#;
+        let elf = compile_to_elf64(src).unwrap();
+
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+        let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
+        let e_phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+        assert_eq!(e_phnum, 4);
+
+        let read_ph = |idx: usize| -> (u32, u32, u64, u64, u64, u64) {
+            let off = e_phoff + idx * e_phentsize;
+            let p_type = u32::from_le_bytes(elf[off..off + 4].try_into().unwrap());
+            let p_flags = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+            let p_offset = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+            let p_vaddr = u64::from_le_bytes(elf[off + 16..off + 24].try_into().unwrap());
+            let p_filesz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap());
+            let p_memsz = u64::from_le_bytes(elf[off + 40..off + 48].try_into().unwrap());
+            (p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz)
+        };
+
+        // 0: .text (PT_LOAD, PF_R | PF_X = 5)
+        let (t0, f0, _, v0, fs0, ms0) = read_ph(0);
+        assert_eq!(t0, 1);
+        assert_eq!(f0, 5);
+        assert!(fs0 > 0 && ms0 == fs0);
+
+        // 1: .rodata (PT_LOAD, PF_R = 4, separate page after .text)
+        let (t1, f1, o1, v1, fs1, ms1) = read_ph(1);
+        assert_eq!(t1, 1);
+        assert_eq!(f1, 4);
+        assert_eq!(o1 % 0x1000, 0);
+        assert_eq!(v1 % 0x1000, 0);
+        assert!(v1 >= v0 + ms0);
+        assert!(fs1 > 0 && ms1 == fs1);
+
+        // 2: .bss (PT_LOAD, PF_R | PF_W = 6, filesz = 0, 4 MiB arena + 36 KiB var/meta)
+        let (t2, f2, _, v2, fs2, ms2) = read_ph(2);
+        assert_eq!(t2, 1);
+        assert_eq!(f2, 6);
+        assert!(v2 >= v1 + ms1);
+        assert_eq!(fs2, 0);
+        assert_eq!(ms2, 0x0040_9000);
+
+        // 3: PT_GNU_STACK (0x6474e551, PF_R | PF_W = 6 — non-executable stack!)
+        let (t3, f3, _, _, _, _) = read_ph(3);
+        assert_eq!(t3, 0x6474_E551);
+        assert_eq!(f3, 6);
+    }
+
+    // ---- 4. Order-Free Equivalence & DAG Cycle Detector ----
+
+    #[test]
+    fn order_free_def_fn_and_call_sites_emit_byte_identical_elf64() {
+        let a = "
+            cap stdout : Stdout
+
+            def-fn step-hex of mask !reg to prev via out : Stdout {
+                set-val of reg to prev
+                xor-state !reg of mask
+                kingwen-step !reg
+                out-num of reg via out
+            }
+
+            set-val of 0b010010 to s
+            step-hex of 1 !s to old via stdout
+        ";
+        let b = "
+            cap stdout : Stdout
+
+            def-fn step-hex via out : Stdout to prev !reg of mask {
+                to prev of reg set-val
+                of mask !reg xor-state
+                !reg kingwen-step
+                via out of reg out-num
+            }
+
+            to s of 0b010010 set-val
+            via stdout to old !s of 1 step-hex
+        ";
+        assert_eq!(compile_to_elf64(a).unwrap(), compile_to_elf64(b).unwrap());
+    }
+
+    #[test]
+    fn cycle_detector_bans_direct_and_mutual_recursion() {
+        let direct = "
+            def-fn spin-self {
+                spin-self
+            }
+            spin-self
+        ";
+        assert_eq!(
+            compile_with_stats(direct).unwrap_err(),
+            CompileError::RecursionCycle {
+                line: 3,
+                cycle: vec!["spin-self".into(), "spin-self".into()],
+            }
+        );
+
+        let mutual = "
+            def-fn tri-a { tri-b }
+            def-fn tri-b { tri-c }
+            def-fn tri-c { tri-a }
+            tri-a
+        ";
+        assert_eq!(
+            compile_with_stats(mutual).unwrap_err(),
+            CompileError::RecursionCycle {
+                line: 4,
+                cycle: vec!["tri-a".into(), "tri-b".into(), "tri-c".into(), "tri-a".into()],
+            }
+        );
+    }
+
+    // ---- 5. Native x86-64 Silicon Execution Stress Tests ----
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn executes_arena_write_bounds_checked_read_sum_hash_and_branching_on_silicon() {
+        let src = r#"
+            cap stdout : Stdout
+            cap arena  : Arena
+            cap fuel   : Fuel
+
+            // Mixes a byte into a bounded rolling polynomial hash (mod 1_000_000_007)
+            // exercising mul, add, xor, rem, and multi-arg role-tagged calls.
+            def-fn hash-mix from h against byte to next {
+                set-val of (((h * 31) + (byte ^ 17)) % 1000000007) to next
+            }
+
+            set-fuel !fuel of 100
+            alloc-slab in arena of 32 to buf
+
+            // Write 8 bytes: 1, 2, 3, ..., 8 using nested arithmetic
+            set-val of 0 to i
+            looping fuel of 8 {
+                store-u8 in arena from (buf + i) of (i + 1)
+                add-val !i of 1
+            }
+
+            // Store and load a u64 sentinel at offset 16
+            store-u64 in arena from (buf + 16) of ((100 + 23) * 1000)
+            load-u64 in arena of (buf + 16) to sentinel
+
+            // Read back the 8 bytes, sum them, and compute rolling hash
+            set-val of 0 to i
+            set-val of 0 to sum
+            set-val of 7 to h
+            looping fuel of 8 {
+                load-u8 in arena of (buf + i) to byte
+                add-val !sum of byte
+                hash-mix from h against byte to h
+                add-val !i of 1
+            }
+
+            // Exercise div, rem, comparison, and if/else
+            set-val of (sum / 4) to quot
+            set-val of (sum % 5) to rem
+            out-num of sum via stdout
+            out-num of quot via stdout
+            out-num of rem via stdout
+            out-num of sentinel via stdout
+            out-num of h via stdout
+
+            if sum == 36 {
+                out-write of "SUM_OK\n" via stdout
+            } else {
+                out-write of "SUM_BAD\n" via stdout
+            }
+
+            set-none to maybe_val
+            if no maybe_val {
+                out-write of "OPT_NONE\n" via stdout
+            } else {
+                out-write of "OPT_SOME\n" via stdout
+            }
+
+            set-some of 42 to maybe_val
+            if no maybe_val {
+                out-write of "OPT_NONE\n" via stdout
+            } else {
+                out-write of "OPT_SOME\n" via stdout
+            }
+        "#;
+
+        let mut expected_h: u64 = 7;
+        for byte in 1u64..=8 {
+            expected_h = (expected_h * 31 + (byte ^ 17)) % 1_000_000_007;
+        }
+
+        let art = compile_with_stats(src).unwrap();
+        let (code, stdout, stderr) = run_elf("arena_hash", &art.elf);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            format!("36\n9\n1\n123000\n{expected_h}\nSUM_OK\nOPT_NONE\nOPT_SOME\n")
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn checked_mul_overflow_and_div_by_zero_trap_with_exit_101() {
+        let div0 = "
+            cap stdout : Stdout
+            set-val of (42 / 0) to bad
+            out-num of bad via stdout
+        ";
+        let (code, _, stderr) = run_elf("div0_101", &compile_to_elf64(div0).unwrap());
+        assert_eq!(code, 101, "expected 101 on div0, got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-5"));
+
+        let mul_ovf = "
+            cap stdout : Stdout
+            set-val of (1000000000000 * 1000000000000) to bad
+            out-num of bad via stdout
+        ";
+        let (code, _, stderr) = run_elf("mul_ovf_101", &compile_to_elf64(mul_ovf).unwrap());
+        assert_eq!(code, 101, "expected 101 on mul overflow, got {code} ({stderr})");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn arena_oob_traps_with_exit_104_and_fuel_exhaustion_traps_with_102() {
+        // 1. OOB read past allocated slab (I-2 -> exit 104)
+        let oob_src = "
+            cap arena : Arena
+            alloc-slab in arena of 8 to buf
+            load-u8 in arena of (buf + 8) to bad
+        ";
+        let oob_elf = compile_to_elf64(oob_src).unwrap();
+        let (code, _, stderr) = run_elf("oob_104", &oob_elf);
+        assert_eq!(code, 104, "expected OOB trap 104, got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-2"));
+
+        // 2. OOB u64 load straddling slab end (I-2 -> exit 104)
+        let oob_u64_src = "
+            cap arena : Arena
+            alloc-slab in arena of 8 to buf
+            load-u64 in arena of (buf + 4) to bad
+        ";
+        let oob_u64_elf = compile_to_elf64(oob_u64_src).unwrap();
+        let (code, _, stderr) = run_elf("oob_u64_104", &oob_u64_elf);
+        assert_eq!(code, 104, "expected OOB u64 trap 104, got {code} ({stderr})");
+
+        // 3. Use-after-wipe (reading freed slab after wipe-arena -> exit 104)
+        let uaw_src = "
+            cap arena : Arena
+            alloc-slab in arena of 16 to buf
+            wipe-arena !arena
+            load-u8 in arena of buf to ghost
+        ";
+        let uaw_elf = compile_to_elf64(uaw_src).unwrap();
+        let (code, _, _) = run_elf("uaw_104", &uaw_elf);
+        assert_eq!(code, 104, "expected use-after-wipe trap 104, got {code}");
+
+        // 4. Shared fuel exhaustion across nested calls (I-8 -> exit 102)
+        let fuel_src = "
+            cap fuel : Fuel
+            def-fn burn-three f : Fuel {
+                looping f of 3 {
+                    set-val of 1 to x
+                }
+            }
+            set-fuel !fuel of 5
+            burn-three fuel
+            burn-three fuel
+        ";
+        let fuel_elf = compile_to_elf64(fuel_src).unwrap();
+        let (code, _, stderr) = run_elf("fuel_102", &fuel_elf);
+        assert_eq!(code, 102, "expected fuel trap 102, got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-8"));
+    }
+
+    // ---- 6. Self-Hosting / Bare-Metal Gaps: 4 MiB Arena, Args, File I/O, u32/Copy ----
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn arena_4mib_boundary_and_overflow_trap_103() {
+        // Exact 4 MiB allocation succeeds
+        let ok_src = "
+            cap arena : Arena
+            cap stdout : Stdout
+            alloc-slab in arena of 0x00400000 to big
+            store-u32 in arena from (big + 0x003FFFFC) of 0xDEADBEEF
+            load-u32 in arena of (big + 0x003FFFFC) to got
+            out-num of got via stdout
+        ";
+        let (code, stdout, stderr) = run_elf("arena_4mib_ok", &compile_to_elf64(ok_src).unwrap());
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, format!("{}\n", 0xDEAD_BEEFu64));
+
+        // 4 MiB + 1 byte overflows -> trap 103
+        let ovf_src = "
+            cap arena : Arena
+            alloc-slab in arena of 0x00400001 to too_big
+        ";
+        let (code, _, stderr) = run_elf("arena_4mib_ovf", &compile_to_elf64(ovf_src).unwrap());
+        assert_eq!(code, 103, "expected arena trap 103, got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-6"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn cli_args_copy_len_count_and_oob_trap_104() {
+        let src = r#"
+            cap args   : Args
+            cap arena  : Arena
+            cap stdout : Stdout
+
+            arg-count via args to n
+            out-num of n via stdout
+            arg-len of 1 via args to l1
+            out-num of l1 via stdout
+            arg-copy of 1 in arena via args to p1
+            load-u8 in arena of p1 to first_ch
+            load-u8 in arena of (p1 + l1) to nul_ch
+            out-num of first_ch via stdout
+            out-num of nul_ch via stdout
+        "#;
+        let elf = compile_to_elf64(src).unwrap();
+        let (code, stdout, stderr) = run_elf_args("args_ok", &elf, &["hello", "world"]);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, format!("3\n5\n{}\n0\n", b'h'));
+
+        // OOB argv index -> trap 104
+        let (code, _, stderr) = run_elf_args("args_oob", &elf, &[]);
+        assert_eq!(code, 104, "expected OOB trap 104, got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-2"));
+    }
+
+    #[test]
+    fn linear_fd_invariants_reject_leak_use_after_close_and_seal_close() {
+        let leak = r#"
+            cap fs : Fs
+            open-read of "/dev/null" via fs to fd
+        "#;
+        assert!(matches!(
+            compile_to_elf64(leak),
+            Err(CompileError::OrphanedLiveResource { name, .. }) if name == "fd"
+        ));
+
+        let use_after_close = r#"
+            cap fs    : Fs
+            cap arena : Arena
+            alloc-slab in arena of 8 to buf
+            open-read of "/dev/null" via fs to fd
+            close-fd !fd via fs
+            read-fd !fd in arena of buf against 8 via fs to n
+        "#;
+        assert!(matches!(
+            compile_to_elf64(use_after_close),
+            Err(CompileError::UseAfterConsume { name, .. }) if name == "fd"
+        ));
+
+        let cond_close = r#"
+            cap fs : Fs
+            set-val of 1 to flag
+            open-read of "/dev/null" via fs to fd
+            if flag == 1 {
+                close-fd !fd via fs
+            }
+        "#;
+        assert!(matches!(
+            compile_to_elf64(cond_close),
+            Err(CompileError::ConditionalLiveConsume { name, .. }) if name == "fd"
+        ));
+
+        let wrong_close = r#"
+            cap fs : Fs
+            open-read of "/dev/null" via fs to fd
+            seal-close !fd
+        "#;
+        assert!(matches!(
+            compile_to_elf64(wrong_close),
+            Err(CompileError::TypeMismatch { .. })
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn file_io_u32_mem_copy_and_str_copy_roundtrip_and_io_trap_105() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "kres_lang_io_rt_{}.bin",
+            std::process::id()
+        ));
+        let path_str = tmp_path.to_str().unwrap();
+
+        let src = format!(
+            r#"
+            cap fs     : Fs
+            cap arena  : Arena
+            cap stdout : Stdout
+
+            str-copy in arena of "KRES!" to sptr
+            alloc-slab in arena of 16 to dst
+            mem-copy in arena !dst from sptr against 5
+            // Test overlapping copy within dst (shift right by 2)
+            set-val of (dst + 2) to dst_shift
+            mem-copy in arena !dst_shift from dst against 5
+            store-u32 in arena from (dst + 8) of 0x12345678
+
+            open-create of "{path_str}" via fs to wfd
+            write-fd !wfd in arena of dst against 12 via fs to nw
+            chmod-fd !wfd of 0o644 via fs
+            close-fd !wfd via fs
+
+            alloc-slab in arena of 16 to rbuf
+            open-read of "{path_str}" via fs to rfd
+            read-fd !rfd in arena of rbuf against 16 via fs to nr
+            close-fd !rfd via fs
+
+            load-u8 in arena of (rbuf + 2) to b2
+            load-u8 in arena of (rbuf + 6) to b6
+            load-u32 in arena of (rbuf + 8) to w32
+            out-num of nw via stdout
+            out-num of nr via stdout
+            out-num of b2 via stdout
+            out-num of b6 via stdout
+            out-num of w32 via stdout
+        "#
+        );
+
+        let (code, stdout, stderr) = run_elf("file_io_rt", &compile_to_elf64(&src).unwrap());
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            format!("12\n12\n{}\n{}\n{}\n", b'K', b'!', 0x1234_5678u64)
+        );
+
+        // Missing file -> trap 105
+        let bad_io = r#"
+            cap fs : Fs
+            open-read of "/nonexistent_kres_path_999999" via fs to fd
+            close-fd !fd via fs
+        "#;
+        let (code, _, stderr) = run_elf("io_trap_105", &compile_to_elf64(bad_io).unwrap());
+        assert_eq!(code, 105, "expected I/O trap 105, got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-4"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn write_fd_and_read_fd_oob_trap_104() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "kres_lang_oob_io_{}.bin",
+            std::process::id()
+        ));
+        let path_str = tmp_path.to_str().unwrap();
+
+        let src = format!(
+            r#"
+            cap fs    : Fs
+            cap arena : Arena
+            alloc-slab in arena of 8 to buf
+            open-create of "{path_str}" via fs to wfd
+            write-fd !wfd in arena of buf against 9 via fs to nw
+            close-fd !wfd via fs
+        "#
+        );
+        let (code, _, stderr) = run_elf("write_fd_oob", &compile_to_elf64(&src).unwrap());
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(code, 104, "expected OOB trap 104, got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-2"));
+    }
+
+    // ---- 7. Typed Structs in Arena ----
+
+    #[test]
+    fn typed_struct_layout_alignment_and_compile_time_field_checks() {
+        let src = r#"
+            struct Packet {
+                tag   : U8,
+                seq   : U32,
+                flags : U8,
+                addr  : U64,
+            }
+            cap arena : Arena
+            alloc-struct of Packet in arena to pkt
+            set-field !pkt.tag of 7 in arena
+            get-field of pkt.addr in arena to a
+        "#;
+        let ir = compile_to_ir(src).unwrap();
+        assert_eq!(ir.structs.len(), 1);
+        let p = &ir.structs[0];
+        assert_eq!(p.name, "Packet");
+        assert_eq!(p.align, 8);
+        assert_eq!(p.fields[0].offset, 0);  // U8 tag
+        assert_eq!(p.fields[1].offset, 4);  // U32 seq (aligned to 4)
+        assert_eq!(p.fields[2].offset, 8);  // U8 flags
+        assert_eq!(p.fields[3].offset, 16); // U64 addr (aligned to 8)
+        assert_eq!(p.size, 24);
+
+        let bad_field = r#"
+            struct Packet { tag : U8 }
+            cap arena : Arena
+            alloc-struct of Packet in arena to pkt
+            get-field of pkt.missing in arena to v
+        "#;
+        assert!(matches!(
+            compile_to_elf64(bad_field),
+            Err(CompileError::UnknownField { struct_name, field, .. })
+                if struct_name == "Packet" && field == "missing"
+        ));
+
+        let bad_struct = r#"
+            cap arena : Arena
+            alloc-struct of Nope in arena to p
+        "#;
+        assert!(matches!(
+            compile_to_elf64(bad_struct),
+            Err(CompileError::UnknownStruct { name, .. }) if name == "Nope"
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn typed_struct_roundtrip_zero_init_and_oob_trap_104() {
+        let src = r#"
+            struct Header {
+                magic : U32,
+                flags : U8,
+                ver   : U8,
+                len   : U32,
+                entry : U64,
+            }
+            cap arena  : Arena
+            cap stdout : Stdout
+
+            alloc-struct of Header in arena to h
+            // Verify zero-initialization
+            get-field of h.entry in arena to z
+            out-num of z via stdout
+
+            // Populate and read back all field widths
+            set-field !h.magic of 0x464C457F in arena
+            set-field !h.flags of 2 in arena
+            set-field !h.ver   of 1 in arena
+            set-field !h.len   of 512 in arena
+            set-field !h.entry of 0x00400120 in arena
+
+            get-field of h.magic in arena to m
+            get-field of h.flags in arena to f
+            get-field of h.ver   in arena to v
+            get-field of h.len   in arena to l
+            get-field of h.entry in arena to e
+            out-num of m via stdout
+            out-num of f via stdout
+            out-num of v via stdout
+            out-num of l via stdout
+            out-num of e via stdout
+
+            // Wipe arena and allocate again -> must still be zero-initialized
+            wipe-arena !arena
+            alloc-struct of Header in arena to h2
+            get-field of h2.magic in arena to m2
+            out-num of m2 via stdout
+        "#;
+        let (code, stdout, stderr) = run_elf("struct_rt", &compile_to_elf64(src).unwrap());
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            format!("0\n{}\n2\n1\n512\n{}\n0\n", 0x464C_457Fu64, 0x0040_0120u64)
+        );
+
+        // OOB field access after wipe-arena -> trap 104
+        let oob = r#"
+            struct Header { magic : U32, entry : U64 }
+            cap arena : Arena
+            alloc-struct of Header in arena to h
+            wipe-arena !arena
+            get-field of h.entry in arena to bad
+        "#;
+        let (code, _, stderr) = run_elf("struct_oob_104", &compile_to_elf64(oob).unwrap());
+        assert_eq!(code, 104, "expected OOB trap 104, got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-2"));
+    }
+
+    // ---- 8. Recoverable I/O Errors via `if no` ----
+
+    #[test]
+    fn try_open_and_unwrap_fd_enforce_linear_fd_and_negation_rules() {
+        let leak = r#"
+            cap fs : Fs
+            try-open-read of "/dev/null" via fs to opt_fd
+            unwrap-fd !opt_fd to fd
+        "#;
+        assert!(matches!(
+            compile_to_elf64(leak),
+            Err(CompileError::OrphanedLiveResource { name, .. }) if name == "fd"
+        ));
+
+        let unwrap_in_if_no = r#"
+            cap fs : Fs
+            try-open-read of "/dev/null" via fs to opt_fd
+            if no opt_fd {
+                unwrap-fd !opt_fd to fd
+                close-fd !fd via fs
+            }
+        "#;
+        assert!(matches!(
+            compile_to_elf64(unwrap_in_if_no),
+            Err(CompileError::WriteToNegatedAbsence { name, .. }) if name == "opt_fd"
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn recoverable_try_open_handles_missing_file_via_if_no_and_succeeds_with_close_fd() {
+        let missing_src = r#"
+            cap fs     : Fs
+            cap stdout : Stdout
+            cap proc   : Process
+
+            try-open-read of "/nonexistent_kres_recoverable_12345" via fs to opt_fd
+            if no opt_fd {
+                out-write of "RECOVERED_MISSING\n" via stdout
+                seal-exit of 42 via proc
+            }
+            unwrap-fd !opt_fd to fd
+            close-fd !fd via fs
+            out-write of "UNEXPECTED\n" via stdout
+        "#;
+        let (code, stdout, stderr) = run_elf("try_open_miss", &compile_to_elf64(missing_src).unwrap());
+        assert_eq!(code, 42, "expected clean exit 42 (not trap 105), got {code} ({stderr})");
+        assert_eq!(stdout, "RECOVERED_MISSING\n");
+        assert!(!stderr.contains("FAIL-STOP"));
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "kres_lang_try_open_ok_{}.txt",
+            std::process::id()
+        ));
+        let path_str = tmp_path.to_str().unwrap();
+
+        let ok_src = format!(
+            r#"
+            cap fs     : Fs
+            cap arena  : Arena
+            cap stdout : Stdout
+            cap proc   : Process
+
+            str-copy in arena of "HELLO_OPT" to msg
+            try-open-create of "{path_str}" via fs to opt_w
+            if no opt_w {{
+                out-write of "CREATE_FAIL\n" via stdout
+                seal-exit of 1 via proc
+            }}
+            unwrap-fd !opt_w to wfd
+            write-fd !wfd in arena of msg against 9 via fs to nw
+            close-fd !wfd via fs
+
+            alloc-slab in arena of 16 to rbuf
+            try-open-read of "{path_str}" via fs to opt_r
+            if no opt_r {{
+                out-write of "READ_FAIL\n" via stdout
+                seal-exit of 1 via proc
+            }}
+            unwrap-fd !opt_r to rfd
+            read-fd !rfd in arena of rbuf against 16 via fs to nr
+            close-fd !rfd via fs
+
+            load-u8 in arena of rbuf to first
+            load-u8 in arena of (rbuf + 8) to last
+            out-num of nw via stdout
+            out-num of nr via stdout
+            out-num of first via stdout
+            out-num of last via stdout
+        "#
+        );
+        let (code, stdout, stderr) = run_elf("try_open_ok", &compile_to_elf64(&ok_src).unwrap());
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, format!("9\n9\n{}\n{}\n", b'H', b'T'));
+    }
+
+    // ---- 9. Capability-Gated IPC / Sockets ----
+
+    #[test]
+    fn socket_capability_and_linear_sock_invariants_enforced() {
+        let leaked_sock = r#"
+            cap net : Net
+            sock-pair via net to a, b
+            close-sock !a via net
+        "#;
+        assert!(matches!(
+            compile_to_elf64(leaked_sock),
+            Err(CompileError::OrphanedLiveResource { name, .. }) if name == "b"
+        ));
+
+        let no_net_cap = r#"
+            sock-tcp via net to s
+            close-sock !s via net
+        "#;
+        assert!(matches!(
+            compile_to_elf64(no_net_cap),
+            Err(CompileError::UndefinedIdent { name, .. }) if name == "net"
+        ));
+
+        let wrong_close = r#"
+            cap net : Net
+            sock-tcp via net to s
+            seal-close !s
+        "#;
+        assert!(matches!(
+            compile_to_elf64(wrong_close),
+            Err(CompileError::TypeMismatch { .. })
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn socket_pair_ipc_send_recv_roundtrip_and_oob_trap_104_on_silicon() {
+        let src = r#"
+            cap net    : Net
+            cap arena  : Arena
+            cap stdout : Stdout
+
+            str-copy in arena of "PING!" to tx
+            alloc-slab in arena of 16 to rx
+
+            sock-pair via net to sock_a, sock_b
+            sock-send !sock_a in arena of tx against 5 via net to sent
+            sock-recv !sock_b in arena of rx against 16 via net to got
+            close-sock !sock_a via net
+            close-sock !sock_b via net
+
+            load-u8 in arena of (rx + 0) to c0
+            load-u8 in arena of (rx + 4) to c4
+            out-num of sent via stdout
+            out-num of got via stdout
+            out-num of c0 via stdout
+            out-num of c4 via stdout
+        "#;
+        let (code, stdout, stderr) = run_elf("sock_ipc", &compile_to_elf64(src).unwrap());
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, format!("5\n5\n{}\n{}\n", b'P', b'!'));
+
+        // sock-recv OOB -> trap 104
+        let oob = r#"
+            cap net   : Net
+            cap arena : Arena
+            alloc-slab in arena of 4 to rx
+            sock-pair via net to a, b
+            sock-recv !b in arena of rx against 8 via net to got
+            close-sock !a via net
+            close-sock !b via net
+        "#;
+        let (code, _, stderr) = run_elf("sock_oob_104", &compile_to_elf64(oob).unwrap());
+        assert_eq!(code, 104, "expected OOB trap 104, got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-2"));
+    }
+
+    // ---- 10. Stage-1 Self-Hosting Bootstrap (`examples/mini_kresc.kres`) ----
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn stage1_mini_kresc_compiles_and_executes_kres_program_on_silicon() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let compiler_src = include_str!("../../../examples/mini_kresc.kres");
+        let stage1_elf = compile_to_elf64(compiler_src)
+            .expect("examples/mini_kresc.kres must compile cleanly");
+
+        let dir = std::env::temp_dir().join(format!("kres_stage1_boot_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stage1_bin = dir.join("stage1_kresc");
+        let input_kres = dir.join("hello.kres");
+        let out_bin = dir.join("stage1_out");
+
+        std::fs::write(&stage1_bin, &stage1_elf).unwrap();
+        std::fs::set_permissions(&stage1_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Verify recoverable `if no` path on missing input file
+        let miss = Command::new(&stage1_bin)
+            .arg(dir.join("does_not_exist.kres"))
+            .arg(&out_bin)
+            .output()
+            .expect("run stage1_kresc on missing file");
+        assert_eq!(miss.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&miss.stdout).contains("input file not found"),
+            "stdout: {}",
+            String::from_utf8_lossy(&miss.stdout)
+        );
+
+        // 2. Compile a real `.kres` program using Stage-1 Kres-in-Kres compiler
+        let target_src = r#"
+// Sample program compiled by Kres-in-Kres Stage-1 compiler!
+cap stdout : Stdout
+cap proc   : Process
+
+out-write of "Hello from Stage-1 Kres!\n" via stdout
+set-val of 100 to acc
+set-val of 25 to delta
+add-val !acc of delta
+sub-val !acc of 83
+out-num of acc via stdout
+add-val !acc of 500
+out-num of acc via stdout
+seal-exit of 7 via proc
+"#;
+        std::fs::write(&input_kres, target_src).unwrap();
+
+        let build = Command::new(&stage1_bin)
+            .arg(&input_kres)
+            .arg(&out_bin)
+            .output()
+            .expect("run stage1_kresc");
+        assert!(
+            build.status.success(),
+            "stage1_kresc failed ({:?}): stdout={} stderr={}",
+            build.status.code(),
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        // 3. Execute the ELF64 binary forged by Stage-1 Kres-in-Kres compiler!
+        let run = Command::new(&out_bin)
+            .output()
+            .expect("execute stage1_out");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(run.status.code(), Some(7), "expected exit 7, stderr: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "Hello from Stage-1 Kres!\n42\n542\n"
+        );
+    }
+
+    // ---- 11. True Fixed-Point Self-Hosting Bootstrap (`selfhost/kresc.kres`) ----
+
+    #[test]
+    fn break_outside_looping_is_rejected() {
+        let bad = "
+            set-val of 1 to x
+            break
+        ";
+        assert_eq!(
+            compile_to_elf64(bad).unwrap_err(),
+            CompileError::BreakOutsideLoop { line: 3 }
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn fixed_point_self_hosting_bootstrap_stage2_equals_stage3() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let selfhost_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../selfhost/kresc.kres");
+        let selfhost_src = std::fs::read_to_string(&selfhost_path)
+            .expect("read selfhost/kresc.kres");
+
+        let dir = std::env::temp_dir().join(format!("kres_fixed_point_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stage1_bin = dir.join("stage1_kresc");
+        let stage2_bin = dir.join("stage2_kresc");
+        let stage3_bin = dir.join("stage3_kresc");
+        let demo_src_path = dir.join("demo.kres");
+        let demo_bin = dir.join("demo_bin");
+
+        // Stage 1: Rust `kresc` -> stage1_kresc
+        let stage1_elf = compile_to_elf64(&selfhost_src)
+            .expect("Rust kresc must compile selfhost/kresc.kres");
+        std::fs::write(&stage1_bin, &stage1_elf).unwrap();
+        std::fs::set_permissions(&stage1_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Stage 2: stage1_kresc -> stage2_kresc
+        let s2 = Command::new(&stage1_bin)
+            .arg(&selfhost_path)
+            .arg(&stage2_bin)
+            .output()
+            .expect("run stage1_kresc");
+        assert!(
+            s2.status.success(),
+            "stage1 -> stage2 failed ({:?}): stdout={} stderr={}",
+            s2.status.code(),
+            String::from_utf8_lossy(&s2.stdout),
+            String::from_utf8_lossy(&s2.stderr)
+        );
+
+        // Stage 3: stage2_kresc -> stage3_kresc
+        let s3 = Command::new(&stage2_bin)
+            .arg(&selfhost_path)
+            .arg(&stage3_bin)
+            .output()
+            .expect("run stage2_kresc");
+        assert!(
+            s3.status.success(),
+            "stage2 -> stage3 failed ({:?}): stdout={} stderr={}",
+            s3.status.code(),
+            String::from_utf8_lossy(&s3.stdout),
+            String::from_utf8_lossy(&s3.stderr)
+        );
+
+        // Fixed-Point Proof: stage2_kresc == stage3_kresc byte-for-byte!
+        let stage2_bytes = std::fs::read(&stage2_bin).expect("read stage2_kresc");
+        let stage3_bytes = std::fs::read(&stage3_bin).expect("read stage3_kresc");
+        assert!(!stage2_bytes.is_empty());
+        assert_eq!(stage2_bytes, stage3_bytes, "Stage 2 and Stage 3 must be byte-for-byte identical");
+
+        // Verify W^X ELF64 layout (3 PT_LOAD: R E, R, RW BSS + PT_GNU_STACK RW)
+        assert_eq!(&stage3_bytes[0..4], b"\x7fELF");
+        let e_phoff = u64::from_le_bytes(stage3_bytes[32..40].try_into().unwrap()) as usize;
+        let e_phentsize = u16::from_le_bytes(stage3_bytes[54..56].try_into().unwrap()) as usize;
+        let e_phnum = u16::from_le_bytes(stage3_bytes[56..58].try_into().unwrap()) as usize;
+        assert_eq!(e_phnum, 4);
+
+        let read_ph = |idx: usize| -> (u32, u32, u64, u64, u64, u64) {
+            let off = e_phoff + idx * e_phentsize;
+            (
+                u32::from_le_bytes(stage3_bytes[off..off + 4].try_into().unwrap()),
+                u32::from_le_bytes(stage3_bytes[off + 4..off + 8].try_into().unwrap()),
+                u64::from_le_bytes(stage3_bytes[off + 8..off + 16].try_into().unwrap()),
+                u64::from_le_bytes(stage3_bytes[off + 16..off + 24].try_into().unwrap()),
+                u64::from_le_bytes(stage3_bytes[off + 32..off + 40].try_into().unwrap()),
+                u64::from_le_bytes(stage3_bytes[off + 40..off + 48].try_into().unwrap()),
+            )
+        };
+        let (t0, f0, _, v0, fs0, ms0) = read_ph(0);
+        assert_eq!((t0, f0), (1, 5)); // PT_LOAD .text PF_R | PF_X
+        assert!(fs0 > 0 && ms0 == fs0);
+        let (t1, f1, o1, v1, fs1, ms1) = read_ph(1);
+        assert_eq!((t1, f1), (1, 4)); // PT_LOAD .rodata PF_R
+        assert_eq!(o1 % 0x1000, 0);
+        assert_eq!(v1 % 0x1000, 0);
+        assert!(v1 >= v0 + ms0);
+        assert!(fs1 > 0 && ms1 == fs1);
+        let (t2, f2, _, v2, fs2, ms2) = read_ph(2);
+        assert_eq!((t2, f2), (1, 6)); // PT_LOAD .bss PF_R | PF_W
+        assert!(v2 >= v1 + ms1);
+        assert_eq!((fs2, ms2), (0, 0x0040_9000));
+        let (t3, f3, _, _, _, _) = read_ph(3);
+        assert_eq!((t3, f3), (0x6474_E551, 6)); // PT_GNU_STACK PF_R | PF_W
+
+        // Verify stage3_kresc handles missing input via recoverable `if no`
+        let miss = Command::new(&stage3_bin)
+            .arg(dir.join("missing.kres"))
+            .arg(&demo_bin)
+            .output()
+            .expect("run stage3_kresc on missing file");
+        assert_eq!(miss.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&miss.stdout).contains("input file not found"));
+
+        // End-to-end execution: stage3_kresc compiles & executes a real .kres program
+        let demo_src = r#"
+cap stdout : Stdout
+cap arena  : Arena
+cap proc   : Process
+cap fuel   : Fuel
+
+def-fn hash-step from h against x to next {
+    set-val of (((h * 31) + (x ^ 17)) % 1000000007) to next
+}
+
+set-fuel !fuel of 10000
+alloc-slab in arena of 32 to buf
+set-val of 0 to i
+looping fuel of 16 {
+    if i == 8 { break }
+    store-u8 in arena from (buf + i) of (i + 1)
+    add-val !i of 1
+}
+
+set-val of 0 to j
+set-val of 0 to sum
+set-val of 7 to h
+looping fuel of 8 {
+    load-u8 in arena of (buf + j) to b
+    add-val !sum of b
+    hash-step from h against b to h
+    add-val !j of 1
+}
+
+out-write of "Self-hosted Kres stage3 OK!\n" via stdout
+out-num of sum via stdout
+out-num of h via stdout
+if sum == 36 {
+    out-write of "CHECK=PASS\n" via stdout
+} else {
+    out-write of "CHECK=FAIL\n" via stdout
+}
+seal-exit of 42 via proc
+"#;
+        std::fs::write(&demo_src_path, demo_src).unwrap();
+
+        let build = Command::new(&stage3_bin)
+            .arg(&demo_src_path)
+            .arg(&demo_bin)
+            .output()
+            .expect("stage3_kresc compile demo");
+        assert!(
+            build.status.success(),
+            "stage3_kresc failed to compile demo: {:?}",
+            build.status.code()
+        );
+
+        let run = Command::new(&demo_bin).output().expect("execute demo_bin");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut expected_h: u64 = 7;
+        for byte in 1u64..=8 {
+            expected_h = (expected_h * 31 + (byte ^ 17)) % 1_000_000_007;
+        }
+        assert_eq!(run.status.code(), Some(42));
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            format!("Self-hosted Kres stage3 OK!\n36\n{expected_h}\nCHECK=PASS\n")
+        );
+    }
+}

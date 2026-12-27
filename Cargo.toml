@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kres-arena",
+    "crates/kres-env",
+    "crates/kres-iching",
+    "crates/kres-wal",
+    "crates/kres-sim",
+    "crates/kres-lang",
+]

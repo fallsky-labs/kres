@@ -1,0 +1,398 @@
+#![forbid(unsafe_code)]
+
+use crate::ast::{BinOp, Decl, FnParams, ResourceClass, StructDef, ValueType};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArenaState {
+    Idle,
+    StandbyFlushing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallGraphStats {
+    pub fn_count: usize,
+    pub max_call_depth: usize,
+    pub max_stack_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrExpr {
+    Int(u64),
+    Str(Vec<u8>),
+    Var {
+        name: String,
+        ty: ValueType,
+    },
+    BinOp {
+        op: BinOp,
+        lhs: Box<IrExpr>,
+        rhs: Box<IrExpr>,
+        ty: ValueType,
+    },
+    UserCallExpr {
+        verb: String,
+        in_arg: Option<Box<IrExpr>>,
+        in2_arg: Option<Box<IrExpr>>,
+        mut_arg: Option<String>,
+        via_cap: Option<String>,
+        arena_cap: Option<String>,
+        fuel_cap: Option<String>,
+    },
+    BuiltinDiff {
+        lhs: Box<IrExpr>,
+        rhs: Box<IrExpr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrStmt {
+    // ---- Rust / Kres Runtime Verbs ----
+    BootWal {
+        fuel: String,
+        key: IrExpr,
+        storage: String,
+        out: String,
+    },
+    AddAppend {
+        fuel: String,
+        wal: String,
+        payload: IrExpr,
+        storage: String,
+        out: Option<String>,
+    },
+    SealCommit {
+        fuel: String,
+        wal: String,
+        storage: String,
+        out: Option<String>,
+    },
+    SealClose {
+        target: String,
+    },
+    WipeSecret {
+        target: String,
+    },
+    AllocBytes {
+        arena: String,
+        len: IrExpr,
+        out: String,
+    },
+    SwapArena {
+        arena: String,
+    },
+    WipeStandby {
+        arena: String,
+    },
+    AllocSlot {
+        pool: String,
+        item: String,
+        out: String,
+    },
+    FreeSlot {
+        pool: String,
+        handle: String,
+        out: String,
+    },
+    StepCtrl {
+        ctrl: String,
+        telemetry: IrExpr,
+        out: Option<String>,
+    },
+    SendSignal {
+        peer: String,
+        frame: IrExpr,
+        net: String,
+    },
+    OutLog {
+        val: IrExpr,
+        logger: String,
+    },
+    Replaying {
+        fuel: String,
+        wal: String,
+        storage: String,
+        rec: String,
+        body: Vec<IrStmt>,
+    },
+
+    // ---- Shared Arithmetic / Control / Memory / x64 Verbs ----
+    SetFuel {
+        fuel: String,
+        amount: IrExpr,
+    },
+    FuelLeft {
+        fuel: String,
+        out: String,
+    },
+    SetVal {
+        val: IrExpr,
+        out: String,
+        is_new: bool,
+    },
+    SetSome {
+        val: IrExpr,
+        out: String,
+        is_new: bool,
+    },
+    SetNone {
+        out: String,
+        is_new: bool,
+    },
+    AssignBinOp {
+        op: BinOp,
+        target: String,
+        rhs: IrExpr,
+    },
+    Diff {
+        lhs: IrExpr,
+        rhs: IrExpr,
+        out: String,
+        is_new: bool,
+    },
+    XorState {
+        target: String,
+        mask: IrExpr,
+    },
+    CuoFlip {
+        target: String,
+    },
+    ZongSwap {
+        target: String,
+    },
+    KingWenStep {
+        target: String,
+    },
+    AllocSlab {
+        arena: String,
+        size: IrExpr,
+        out: Option<String>,
+    },
+    AllocStruct {
+        arena: String,
+        struct_name: String,
+        size: usize,
+        out: String,
+    },
+    GetField {
+        arena: String,
+        ptr: String,
+        field: String,
+        offset: usize,
+        width: MemWidth,
+        out: String,
+    },
+    SetField {
+        arena: String,
+        ptr: String,
+        field: String,
+        offset: usize,
+        width: MemWidth,
+        val: IrExpr,
+    },
+    ArenaUsed {
+        arena: String,
+        out: String,
+    },
+    WipeArena {
+        arena: String,
+    },
+    LoadMem {
+        width: MemWidth,
+        arena: String,
+        addr: IrExpr,
+        out: String,
+    },
+    StoreMem {
+        width: MemWidth,
+        arena: String,
+        addr: IrExpr,
+        val: IrExpr,
+    },
+    MemCopy {
+        arena: String,
+        dst: String,
+        src: IrExpr,
+        len: IrExpr,
+    },
+    StrCopy {
+        arena: String,
+        bytes: Vec<u8>,
+        out: String,
+    },
+    ArgCount {
+        args: String,
+        out: String,
+    },
+    ArgLen {
+        args: String,
+        idx: IrExpr,
+        out: String,
+    },
+    ArgCopy {
+        args: String,
+        arena: String,
+        idx: IrExpr,
+        out: String,
+    },
+    OpenRead {
+        fs: String,
+        path: IrExpr,
+        out: String,
+    },
+    OpenCreate {
+        fs: String,
+        path: IrExpr,
+        out: String,
+    },
+    TryOpenRead {
+        fs: String,
+        path: IrExpr,
+        out: String,
+    },
+    TryOpenCreate {
+        fs: String,
+        path: IrExpr,
+        out: String,
+    },
+    UnwrapFd {
+        opt_fd: String,
+        out: String,
+    },
+    ReadFd {
+        fs: String,
+        fd: String,
+        arena: String,
+        ptr: IrExpr,
+        max_len: IrExpr,
+        out: String,
+    },
+    WriteFd {
+        fs: String,
+        fd: String,
+        arena: String,
+        ptr: IrExpr,
+        len: IrExpr,
+        out: Option<String>,
+    },
+    ChmodFd {
+        fs: String,
+        fd: String,
+        mode: IrExpr,
+    },
+    CloseFd {
+        fs: String,
+        fd: String,
+    },
+    SockPair {
+        net: String,
+        out_a: String,
+        out_b: String,
+    },
+    SockTcp {
+        net: String,
+        out: String,
+    },
+    SockSend {
+        net: String,
+        sock: String,
+        arena: String,
+        ptr: IrExpr,
+        len: IrExpr,
+        out: Option<String>,
+    },
+    SockRecv {
+        net: String,
+        sock: String,
+        arena: String,
+        ptr: IrExpr,
+        max_len: IrExpr,
+        out: String,
+    },
+    CloseSock {
+        net: String,
+        sock: String,
+    },
+    WipeLive {
+        target: String,
+    },
+    OutWrite {
+        bytes: Vec<u8>,
+        stdout: String,
+    },
+    OutNum {
+        val: IrExpr,
+        stdout: String,
+    },
+    SealExit {
+        code: IrExpr,
+        process: String,
+    },
+    Looping {
+        fuel: String,
+        count: IrExpr,
+        body: Vec<IrStmt>,
+    },
+    UserCall {
+        verb: String,
+        in_arg: Option<IrExpr>,
+        in2_arg: Option<IrExpr>,
+        mut_arg: Option<String>,
+        out_arg: Option<String>,
+        via_cap: Option<String>,
+        arena_cap: Option<String>,
+        fuel_cap: Option<String>,
+    },
+    If {
+        cond: IrExpr,
+        then_body: Vec<IrStmt>,
+        else_body: Vec<IrStmt>,
+    },
+    IfNo {
+        target: String,
+        then_body: Vec<IrStmt>,
+        else_body: Vec<IrStmt>,
+    },
+    Abort,
+    Break,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemWidth {
+    U8,
+    U32,
+    U64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrFn {
+    pub name: String,
+    pub params: FnParams,
+    pub local_decls: Vec<Decl>,
+    pub body: Vec<IrStmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrProgram {
+    pub structs: Vec<StructDef>,
+    pub decls: Vec<Decl>,
+    pub fns: Vec<IrFn>,
+    pub stmts: Vec<IrStmt>,
+    pub stats: CallGraphStats,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FnSig {
+    pub has_in: bool,
+    pub has_in2: bool,
+    pub has_mut: bool,
+    pub has_out: bool,
+    pub via_cap: Option<ValueType>,
+    pub arena_cap: Option<ValueType>,
+    pub needs_fuel: bool,
+}
+
+impl Decl {
+    pub fn is_live(&self) -> bool {
+        self.class == ResourceClass::Live
+    }
+}

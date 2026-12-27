@@ -1,0 +1,65 @@
+// bench/scan.kres — Byte/line/rolling-hash scanner benchmark (Kres)
+//
+// Usage: scan <input_file>
+// Reads up to 3 MiB into the fixed 4 MiB arena, computes:
+//   1. bytes: total byte count
+//   2. lines: count of 0x0A ('\n') bytes
+//   3. hash:  rolling polynomial hash h = (h * 31 + byte) % 1_000_000_007
+// Prints bytes, lines, hash (one per line) to stdout and exits 0.
+// On missing file, prints an error and exits 1.
+
+cap args   : Args
+cap fs     : Fs
+cap arena  : Arena
+cap stdout : Stdout
+cap proc   : Process
+cap fuel   : Fuel
+
+set-fuel !fuel of 10000000
+
+arg-count via args to argc
+if argc < 2 {
+    out-write of "usage: scan <input_file>\n" via stdout
+    seal-exit of 2 via proc
+}
+
+arg-copy of 1 in arena via args to in_path
+
+alloc-slab in arena of 3145728 to buf
+
+try-open-read of in_path via fs to opt_in
+if no opt_in {
+    out-write of "error: file not found\n" via stdout
+    seal-exit of 1 via proc
+}
+unwrap-fd !opt_in to in_fd
+
+set-val of 0 to total
+looping fuel of 1000000 {
+    if total >= 3145728 {
+        break
+    }
+    read-fd !in_fd in arena of (buf + total) against (3145728 - total) via fs to nbytes
+    if nbytes == 0 {
+        break
+    }
+    add-val !total of nbytes
+}
+close-fd !in_fd via fs
+
+set-val of 0 to lines
+set-val of 0 to h
+set-val of 0 to i
+looping fuel of total {
+    load-u8 in arena of (buf + i) to ch
+    if ch == 10 {
+        add-val !lines of 1
+    }
+    set-val of (((h * 31) + ch) % 1000000007) to h
+    add-val !i of 1
+}
+
+out-num of total via stdout
+out-num of lines via stdout
+out-num of h via stdout
+seal-exit of 0 via proc

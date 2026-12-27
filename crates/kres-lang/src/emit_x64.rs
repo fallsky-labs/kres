@@ -1,0 +1,1631 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use crate::ast::{BinOp, CompileError, ResourceClass, ValueType};
+use crate::ir::{CallGraphStats, IrExpr, IrFn, IrProgram, IrStmt, MemWidth};
+
+// ============================================================================
+// 1. Static W^X ELF64 Virtual Memory Layout (Linux x86_64)
+//    - PT_LOAD #0: .text   (PF_R | PF_X)
+//    - PT_LOAD #1: .rodata (PF_R, page-aligned, separate segment)
+//    - PT_LOAD #2: .bss    (PF_R | PF_W, filesz = 0, 4 MiB + 36 KiB static RAM)
+//    - PT_GNU_STACK:       (PF_R | PF_W, non-executable stack)
+// ============================================================================
+
+const BASE_RX: u64 = 0x0040_0000;
+const EHDR_SIZE: u64 = 64;
+const PHDR_SIZE: u64 = 56;
+const PHDR_COUNT: u64 = 4;
+const ENTRY_OFFSET: u64 = EHDR_SIZE + PHDR_COUNT * PHDR_SIZE; // 0x120 (288 bytes)
+const ENTRY_VADDR: u64 = BASE_RX + ENTRY_OFFSET;
+
+const BASE_RW: u64 = 0x0060_0000;
+const MAX_SLOTS: usize = 4096;
+const VAR_BASE: u64 = BASE_RW; // 4,096 x u64 static variable slots (32 KiB)
+const INIT_RSP_SLOT: usize = MAX_SLOTS; // reserved at BASE_RW + 0x8000 (initial Linux rsp -> argc/argv)
+const ARENA_SIZE: u64 = 0x0040_0000; // 4 MiB fixed bump arena
+const ARENA_BASE: u64 = BASE_RW + 0x0000_9000; // page-aligned after var table + metadata page
+const ARENA_END: u64 = ARENA_BASE + ARENA_SIZE;
+const RW_TOTAL_SIZE: u64 = ARENA_END - BASE_RW; // 0x0040_9000
+
+// Linux x86-64 syscall numbers and openat flags
+const SYS_READ: u64 = 0;
+const SYS_WRITE: u64 = 1;
+const SYS_CLOSE: u64 = 3;
+const SYS_SOCKET: u64 = 41;
+const SYS_SOCKETPAIR: u64 = 53;
+const SYS_FCHMOD: u64 = 91;
+const SYS_EXIT_GROUP: u64 = 231;
+const SYS_OPENAT: u64 = 257;
+const AF_UNIX: u64 = 1;
+const AF_INET: u64 = 2;
+const SOCK_STREAM: u64 = 1;
+const AT_FDCWD: u64 = (-100i64) as u64;
+const O_RDONLY: u64 = 0;
+const O_WRONLY_CREAT_TRUNC: u64 = 0x241; // O_WRONLY | O_CREAT | O_TRUNC
+const DEFAULT_FILE_MODE: u64 = 0o644;
+
+const PAGE_ALIGN: u64 = 0x1000;
+
+const PT_LOAD: u32 = 1;
+const PT_GNU_STACK: u32 = 0x6474_E551;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+// Physical x86-64 register indices
+const RAX: u8 = 0;
+const RCX: u8 = 1;
+const RDX: u8 = 2;
+const RBX: u8 = 3;
+const RSP: u8 = 4;
+const RSI: u8 = 6;
+const RDI: u8 = 7;
+const R8: u8 = 8;
+const R9: u8 = 9;
+const R10: u8 = 10;
+const R12: u8 = 12; // Step Fuel
+const R13: u8 = 13; // Arena Bump Pointer
+const R14: u8 = 14; // Arena Ceiling
+
+// Two-byte conditional jump opcodes (`0F <cc> rel32`)
+const CC_JC: u8 = 0x82;  // Carry / unsigned below
+const CC_JAE: u8 = 0x83; // Unsigned above or equal / no carry
+const CC_JE: u8 = 0x84;  // Equal / zero
+const CC_JNE: u8 = 0x85; // Not equal / non-zero
+const CC_JBE: u8 = 0x86; // Unsigned below or equal
+const CC_JA: u8 = 0x87;  // Unsigned above
+const CC_JS: u8 = 0x88;  // Sign / negative (errno < 0)
+const CC_JNS: u8 = 0x89; // Not sign / non-negative (errno >= 0)
+
+#[inline]
+const fn align_up(val: u64, align: u64) -> u64 {
+    (val + align - 1) & !(align - 1)
+}
+
+#[derive(Debug, Clone)]
+pub struct CompileArtifact {
+    pub elf: Vec<u8>,
+    pub stats: CallGraphStats,
+}
+
+// ============================================================================
+// 2. Raw x86-64 Machine-Code Assembler & 4-Header ELF64 Emitter
+// ============================================================================
+
+struct X64Emitter {
+    code: Vec<u8>,
+    rodata: Vec<u8>,
+    labels: BTreeMap<String, usize>,
+    rel_fixups: Vec<(usize, String)>,
+    rodata_fixups: Vec<(usize, usize)>,
+}
+
+impl X64Emitter {
+    fn new() -> Self {
+        Self {
+            code: Vec::new(),
+            rodata: Vec::new(),
+            labels: BTreeMap::new(),
+            rel_fixups: Vec::new(),
+            rodata_fixups: Vec::new(),
+        }
+    }
+
+    fn pc(&self) -> usize {
+        self.code.len()
+    }
+
+    fn label(&mut self, name: impl Into<String>) {
+        self.labels.insert(name.into(), self.code.len());
+    }
+
+    fn emit(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
+    fn add_rodata(&mut self, bytes: &[u8]) -> (usize, usize) {
+        let off = self.rodata.len();
+        self.rodata.extend_from_slice(bytes);
+        (off, bytes.len())
+    }
+
+    fn mov_r64_imm64(&mut self, reg: u8, imm: u64) {
+        let rex = 0x48 | if reg >= 8 { 1 } else { 0 };
+        self.emit(&[rex, 0xB8 + (reg & 7)]);
+        self.emit(&imm.to_le_bytes());
+    }
+
+    fn mov_r64_rodata(&mut self, reg: u8, ro_off: usize) {
+        let rex = 0x48 | if reg >= 8 { 1 } else { 0 };
+        self.emit(&[rex, 0xB8 + (reg & 7)]);
+        self.rodata_fixups.push((self.code.len(), ro_off));
+        self.emit(&[0u8; 8]);
+    }
+
+    fn mov_r64_r64(&mut self, dst: u8, src: u8) {
+        let rex = 0x48 | if src >= 8 { 4 } else { 0 } | if dst >= 8 { 1 } else { 0 };
+        let modrm = 0xC0 | ((src & 7) << 3) | (dst & 7);
+        self.emit(&[rex, 0x89, modrm]);
+    }
+
+    fn load_slot(&mut self, dst: u8, slot: usize) {
+        let rex = 0x48 | if dst >= 8 { 4 } else { 0 };
+        let modrm = 0x80 | ((dst & 7) << 3) | RBX;
+        self.emit(&[rex, 0x8B, modrm]);
+        self.emit(&((slot * 8) as i32).to_le_bytes());
+    }
+
+    fn store_slot(&mut self, slot: usize, src: u8) {
+        let rex = 0x48 | if src >= 8 { 4 } else { 0 };
+        let modrm = 0x80 | ((src & 7) << 3) | RBX;
+        self.emit(&[rex, 0x89, modrm]);
+        self.emit(&((slot * 8) as i32).to_le_bytes());
+    }
+
+    fn push_r64(&mut self, reg: u8) {
+        if reg >= 8 {
+            self.emit(&[0x41, 0x50 + (reg & 7)]);
+        } else {
+            self.emit(&[0x50 + reg]);
+        }
+    }
+
+    fn pop_r64(&mut self, reg: u8) {
+        if reg >= 8 {
+            self.emit(&[0x41, 0x58 + (reg & 7)]);
+        } else {
+            self.emit(&[0x58 + reg]);
+        }
+    }
+
+    fn add_r64_r64(&mut self, dst: u8, src: u8) {
+        let rex = 0x48 | if src >= 8 { 4 } else { 0 } | if dst >= 8 { 1 } else { 0 };
+        let modrm = 0xC0 | ((src & 7) << 3) | (dst & 7);
+        self.emit(&[rex, 0x01, modrm]);
+    }
+
+    fn add_r64_imm8(&mut self, dst: u8, imm8: u8) {
+        let rex = 0x48 | if dst >= 8 { 1 } else { 0 };
+        let modrm = 0xC0 | (dst & 7);
+        self.emit(&[rex, 0x83, modrm, imm8]);
+    }
+
+    fn sub_r64_r64(&mut self, dst: u8, src: u8) {
+        let rex = 0x48 | if src >= 8 { 4 } else { 0 } | if dst >= 8 { 1 } else { 0 };
+        let modrm = 0xC0 | ((src & 7) << 3) | (dst & 7);
+        self.emit(&[rex, 0x29, modrm]);
+    }
+
+    fn sub_r64_imm8(&mut self, dst: u8, imm8: u8) {
+        let rex = 0x48 | if dst >= 8 { 1 } else { 0 };
+        let modrm = 0xE8 | (dst & 7);
+        self.emit(&[rex, 0x83, modrm, imm8]);
+    }
+
+    fn and_r64_r64(&mut self, dst: u8, src: u8) {
+        let rex = 0x48 | if src >= 8 { 4 } else { 0 } | if dst >= 8 { 1 } else { 0 };
+        let modrm = 0xC0 | ((src & 7) << 3) | (dst & 7);
+        self.emit(&[rex, 0x21, modrm]);
+    }
+
+    fn or_r64_r64(&mut self, dst: u8, src: u8) {
+        let rex = 0x48 | if src >= 8 { 4 } else { 0 } | if dst >= 8 { 1 } else { 0 };
+        let modrm = 0xC0 | ((src & 7) << 3) | (dst & 7);
+        self.emit(&[rex, 0x09, modrm]);
+    }
+
+    fn xor_r64_r64(&mut self, dst: u8, src: u8) {
+        let rex = 0x48 | if src >= 8 { 4 } else { 0 } | if dst >= 8 { 1 } else { 0 };
+        let modrm = 0xC0 | ((src & 7) << 3) | (dst & 7);
+        self.emit(&[rex, 0x31, modrm]);
+    }
+
+    fn xor_r64_imm8(&mut self, dst: u8, imm8: u8) {
+        let rex = 0x48 | if dst >= 8 { 1 } else { 0 };
+        let modrm = 0xF0 | (dst & 7);
+        self.emit(&[rex, 0x83, modrm, imm8]);
+    }
+
+    fn and_r64_imm8(&mut self, dst: u8, imm8: u8) {
+        let rex = 0x48 | if dst >= 8 { 1 } else { 0 };
+        let modrm = 0xE0 | (dst & 7);
+        self.emit(&[rex, 0x83, modrm, imm8]);
+    }
+
+    fn mul_rcx_checked(&mut self) {
+        // Unsigned multiply: rdx:rax = rax * rcx; CF=1 if overflow past 64 bits.
+        self.emit(&[0x48, 0xF7, 0xE1]);
+        self.jcc(CC_JC, "__trap_math");
+    }
+
+    fn div_rcx_checked(&mut self) {
+        self.test_r64_r64(RCX, RCX);
+        self.jcc(CC_JE, "__trap_math");
+        self.xor_r64_r64(RDX, RDX);
+        self.emit(&[0x48, 0xF7, 0xF1]); // div rcx -> quotient in rax, remainder in rdx
+    }
+
+    fn cmp_r64_r64(&mut self, a: u8, b: u8) {
+        let rex = 0x48 | if b >= 8 { 4 } else { 0 } | if a >= 8 { 1 } else { 0 };
+        let modrm = 0xC0 | ((b & 7) << 3) | (a & 7);
+        self.emit(&[rex, 0x39, modrm]);
+    }
+
+    fn test_r64_r64(&mut self, a: u8, b: u8) {
+        let rex = 0x48 | if b >= 8 { 4 } else { 0 } | if a >= 8 { 1 } else { 0 };
+        let modrm = 0xC0 | ((b & 7) << 3) | (a & 7);
+        self.emit(&[rex, 0x85, modrm]);
+    }
+
+    fn setcc_rax(&mut self, setcc_op2: u8) {
+        // set<cc> al; movzx rax, al
+        self.emit(&[0x0F, setcc_op2, 0xC0]);
+        self.emit(&[0x48, 0x0F, 0xB6, 0xC0]);
+    }
+
+    fn emit_arena_bounds_check(&mut self, width: u8) {
+        // Expects address in RAX. Preserves RAX. Clobbers RCX, RDX.
+        // Invariant I-2: ARENA_BASE <= addr && addr + width <= r13 (allocated slab).
+        self.mov_r64_imm64(RCX, ARENA_BASE);
+        self.cmp_r64_r64(RAX, RCX);
+        self.jcc(CC_JC, "__trap_oob");
+        self.mov_r64_r64(RDX, RAX);
+        self.add_r64_imm8(RDX, width);
+        self.jcc(CC_JC, "__trap_oob");
+        self.cmp_r64_r64(RDX, R13);
+        self.jcc(CC_JA, "__trap_oob");
+    }
+
+    fn emit_arena_range_check(&mut self) {
+        // Expects ptr in RAX, len in RCX. Preserves RAX, RCX, RSI, RDI. Clobbers RDX, R9.
+        // Invariant I-2: ARENA_BASE <= ptr && ptr + len <= r13 (no u64 wrap).
+        self.mov_r64_imm64(R9, ARENA_BASE);
+        self.cmp_r64_r64(RAX, R9);
+        self.jcc(CC_JC, "__trap_oob");
+        self.mov_r64_r64(RDX, RAX);
+        self.add_r64_r64(RDX, RCX);
+        self.jcc(CC_JC, "__trap_oob");
+        self.cmp_r64_r64(RDX, R13);
+        self.jcc(CC_JA, "__trap_oob");
+    }
+
+    fn jmp(&mut self, label: impl Into<String>) {
+        self.emit(&[0xE9]);
+        self.rel_fixups.push((self.code.len(), label.into()));
+        self.emit(&[0u8; 4]);
+    }
+
+    fn jcc(&mut self, cc2: u8, label: impl Into<String>) {
+        self.emit(&[0x0F, cc2]);
+        self.rel_fixups.push((self.code.len(), label.into()));
+        self.emit(&[0u8; 4]);
+    }
+
+    fn call(&mut self, label: impl Into<String>) {
+        self.emit(&[0xE8]);
+        self.rel_fixups.push((self.code.len(), label.into()));
+        self.emit(&[0u8; 4]);
+    }
+
+    fn ret(&mut self) {
+        self.emit(&[0xC3]);
+    }
+
+    fn syscall(&mut self) {
+        self.emit(&[0x0F, 0x05]);
+    }
+
+    fn emit_runtime(&mut self) {
+        // 1. __rt_print_u64(rdi = val) — 48 bytes total stack (8 ret + 40 scratchpad)
+        self.label("__rt_print_u64");
+        self.emit(&[0x48, 0x83, 0xEC, 0x28]);       // sub rsp, 40
+        self.emit(&[0x48, 0x8D, 0x4C, 0x24, 0x20]); // lea rcx, [rsp + 32]
+        self.emit(&[0x48, 0xFF, 0xC9]);             // dec rcx
+        self.emit(&[0xC6, 0x01, 0x0A]);             // mov byte ptr [rcx], '\n'
+        self.mov_r64_r64(RAX, RDI);
+        self.mov_r64_imm64(R8, 10);
+        let digit_loop = self.pc();
+        self.xor_r64_r64(RDX, RDX);
+        self.emit(&[0x49, 0xF7, 0xF0]);             // div r8
+        self.emit(&[0x80, 0xC2, 0x30]);             // add dl, '0'
+        self.emit(&[0x48, 0xFF, 0xC9]);             // dec rcx
+        self.emit(&[0x88, 0x11]);                   // mov byte ptr [rcx], dl
+        self.test_r64_r64(RAX, RAX);
+        let rel = (digit_loop as isize - (self.pc() as isize + 2)) as i8;
+        self.emit(&[0x75, rel as u8]);              // jnz digit_loop
+        self.emit(&[0x48, 0x8D, 0x54, 0x24, 0x20]); // lea rdx, [rsp + 32]
+        self.sub_r64_r64(RDX, RCX);
+        self.mov_r64_r64(RSI, RCX);
+        self.mov_r64_imm64(RDI, 1);
+        self.mov_r64_imm64(RAX, 1);
+        self.syscall();
+        self.emit(&[0x48, 0x83, 0xC4, 0x28]);       // add rsp, 40
+        self.ret();
+
+        // 2. __rt_zong_rax(rax) -> rax = reverse_low_6_bits(rax)
+        self.label("__rt_zong_rax");
+        self.and_r64_imm8(RAX, 0x3F);
+        self.xor_r64_r64(RDX, RDX);
+        self.mov_r64_imm64(RCX, 6);
+        let zloop = self.pc();
+        self.emit(&[0x48, 0xD1, 0xE2]); // shl rdx, 1
+        self.mov_r64_r64(R8, RAX);
+        self.and_r64_imm8(R8, 1);
+        self.emit(&[0x4C, 0x09, 0xC2]); // or rdx, r8
+        self.emit(&[0x48, 0xD1, 0xE8]); // shr rax, 1
+        self.emit(&[0x48, 0xFF, 0xC9]); // dec rcx
+        let zrel = (zloop as isize - (self.pc() as isize + 2)) as i8;
+        self.emit(&[0x75, zrel as u8]);
+        self.mov_r64_r64(RAX, RDX);
+        self.ret();
+
+        // 3. Hardware Fail-Stop Traps (101 math, 102 fuel, 103 arena full, 104 OOB, 105 I/O)
+        let traps: [(&str, &[u8], u64); 5] = [
+            ("__trap_math", b"[FAIL-STOP I-5] Arithmetic overflow/underflow/div0\n", 101),
+            ("__trap_fuel", b"[FAIL-STOP I-8] Step fuel exhausted\n", 102),
+            ("__trap_arena", b"[FAIL-STOP I-6] Fixed arena full\n", 103),
+            ("__trap_oob", b"[FAIL-STOP I-2] Arena bounds violation\n", 104),
+            ("__trap_io", b"[FAIL-STOP I-4] File I/O error\n", 105),
+        ];
+        for (name, msg, code) in traps {
+            let (off, len) = self.add_rodata(msg);
+            self.label(name);
+            self.mov_r64_imm64(RDI, 2);
+            self.mov_r64_rodata(RSI, off);
+            self.mov_r64_imm64(RDX, len as u64);
+            self.mov_r64_imm64(RAX, 1);
+            self.syscall();
+            self.mov_r64_imm64(RDI, code);
+            self.mov_r64_imm64(RAX, 231);
+            self.syscall();
+        }
+    }
+
+    fn build_elf64(mut self) -> Vec<u8> {
+        let text_filesz = ENTRY_OFFSET + (self.code.len() as u64);
+        // Place `.rodata` on its own clean page boundary with strictly PF_R permissions.
+        let ro_offset = align_up(text_filesz, PAGE_ALIGN);
+        let ro_vaddr = BASE_RX + ro_offset;
+        let ro_filesz = self.rodata.len() as u64;
+
+        for (pos, label) in &self.rel_fixups {
+            let target = *self
+                .labels
+                .get(label)
+                .unwrap_or_else(|| panic!("missing internal label `{label}`"));
+            let rel = (target as isize - (*pos as isize + 4)) as i32;
+            self.code[*pos..*pos + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+
+        for (pos, ro_off) in &self.rodata_fixups {
+            let addr = ro_vaddr + (*ro_off as u64);
+            self.code[*pos..*pos + 8].copy_from_slice(&addr.to_le_bytes());
+        }
+
+        let total_size = (ro_offset + ro_filesz) as usize;
+        let mut elf = Vec::with_capacity(total_size);
+
+        // ELF64 Header (64 bytes)
+        elf.extend_from_slice(b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        elf.extend_from_slice(&2u16.to_le_bytes());        // ET_EXEC
+        elf.extend_from_slice(&62u16.to_le_bytes());       // EM_X86_64
+        elf.extend_from_slice(&1u32.to_le_bytes());        // EV_CURRENT
+        elf.extend_from_slice(&ENTRY_VADDR.to_le_bytes()); // e_entry
+        elf.extend_from_slice(&EHDR_SIZE.to_le_bytes());   // e_phoff
+        elf.extend_from_slice(&0u64.to_le_bytes());        // e_shoff
+        elf.extend_from_slice(&0u32.to_le_bytes());        // e_flags
+        elf.extend_from_slice(&(EHDR_SIZE as u16).to_le_bytes());
+        elf.extend_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+        elf.extend_from_slice(&(PHDR_COUNT as u16).to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+
+        // Program Header 0: PT_LOAD .text (PF_R | PF_X)
+        elf.extend_from_slice(&PT_LOAD.to_le_bytes());
+        elf.extend_from_slice(&(PF_R | PF_X).to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&BASE_RX.to_le_bytes());
+        elf.extend_from_slice(&BASE_RX.to_le_bytes());
+        elf.extend_from_slice(&text_filesz.to_le_bytes());
+        elf.extend_from_slice(&text_filesz.to_le_bytes());
+        elf.extend_from_slice(&PAGE_ALIGN.to_le_bytes());
+
+        // Program Header 1: PT_LOAD .rodata (PF_R only)
+        elf.extend_from_slice(&PT_LOAD.to_le_bytes());
+        elf.extend_from_slice(&PF_R.to_le_bytes());
+        elf.extend_from_slice(&ro_offset.to_le_bytes());
+        elf.extend_from_slice(&ro_vaddr.to_le_bytes());
+        elf.extend_from_slice(&ro_vaddr.to_le_bytes());
+        elf.extend_from_slice(&ro_filesz.to_le_bytes());
+        elf.extend_from_slice(&ro_filesz.to_le_bytes());
+        elf.extend_from_slice(&PAGE_ALIGN.to_le_bytes());
+
+        // Program Header 2: PT_LOAD .bss (PF_R | PF_W, filesz = 0)
+        elf.extend_from_slice(&PT_LOAD.to_le_bytes());
+        elf.extend_from_slice(&(PF_R | PF_W).to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&BASE_RW.to_le_bytes());
+        elf.extend_from_slice(&BASE_RW.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&RW_TOTAL_SIZE.to_le_bytes());
+        elf.extend_from_slice(&PAGE_ALIGN.to_le_bytes());
+
+        // Program Header 3: PT_GNU_STACK (PF_R | PF_W — non-executable stack)
+        elf.extend_from_slice(&PT_GNU_STACK.to_le_bytes());
+        elf.extend_from_slice(&(PF_R | PF_W).to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&16u64.to_le_bytes());
+
+        elf.extend_from_slice(&self.code);
+        elf.resize(ro_offset as usize, 0);
+        elf.extend_from_slice(&self.rodata);
+        elf
+    }
+}
+
+// ============================================================================
+// 3. IR -> x86-64 Code Generator
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct VarSlot {
+    val_slot: usize,
+    /// Dedicated presence flag slot (1 = Some, 0 = None) for `OptRaw`.
+    present_slot: Option<usize>,
+}
+
+#[derive(Default)]
+struct Scope {
+    vars: BTreeMap<String, VarSlot>,
+}
+
+struct X64Codegen {
+    next_slot: usize,
+    label_seq: usize,
+    loop_ends: Vec<String>,
+    asm: X64Emitter,
+}
+
+impl X64Codegen {
+    fn new() -> Self {
+        Self {
+            next_slot: 0,
+            label_seq: 0,
+            loop_ends: Vec::new(),
+            asm: X64Emitter::new(),
+        }
+    }
+
+    fn alloc_slot(&mut self) -> Result<usize, CompileError> {
+        if self.next_slot >= MAX_SLOTS {
+            return Err(CompileError::SlotTableFull { line: 0 });
+        }
+        let s = self.next_slot;
+        self.next_slot += 1;
+        Ok(s)
+    }
+
+    fn fresh_label(&mut self, prefix: &str) -> String {
+        let id = self.label_seq;
+        self.label_seq += 1;
+        format!("__{prefix}_{id}")
+    }
+
+    fn get_or_alloc_var(&mut self, scope: &mut Scope, name: &str, ty: ValueType) -> Result<VarSlot, CompileError> {
+        if let Some(&vs) = scope.vars.get(name) {
+            Ok(vs)
+        } else {
+            let val_slot = self.alloc_slot()?;
+            let present_slot = if ty == ValueType::OptRaw {
+                Some(self.alloc_slot()?)
+            } else {
+                None
+            };
+            let vs = VarSlot {
+                val_slot,
+                present_slot,
+            };
+            scope.vars.insert(name.to_string(), vs);
+            Ok(vs)
+        }
+    }
+
+    /// Evaluates `expr` leaving the result in `RAX`. Preserves `RBX`, `R12`, `R13`, `R14`.
+    fn emit_cstr_check_in_arena(&mut self) {
+        // Expects ptr in RAX. Preserves RAX. Clobbers RCX, RDX.
+        // Verifies ARENA_BASE <= ptr < r13 and a NUL terminator exists before r13.
+        let loop_lbl = self.fresh_label("cstr_scan");
+        let ok_lbl = self.fresh_label("cstr_ok");
+        self.asm.mov_r64_imm64(RDX, ARENA_BASE);
+        self.asm.cmp_r64_r64(RAX, RDX);
+        self.asm.jcc(CC_JC, "__trap_oob");
+        self.asm.cmp_r64_r64(RAX, R13);
+        self.asm.jcc(CC_JAE, "__trap_oob");
+        self.asm.mov_r64_r64(RCX, RAX);
+        self.asm.label(&loop_lbl);
+        self.asm.cmp_r64_r64(RCX, R13);
+        self.asm.jcc(CC_JAE, "__trap_oob");
+        self.asm.emit(&[0x80, 0x39, 0x00]); // cmp byte ptr [rcx], 0
+        self.asm.jcc(CC_JE, &ok_lbl);
+        self.asm.emit(&[0x48, 0xFF, 0xC1]); // inc rcx
+        self.asm.jmp(loop_lbl);
+        self.asm.label(ok_lbl);
+    }
+
+    fn emit_expr(&mut self, scope: &Scope, expr: &IrExpr) -> Result<(), CompileError> {
+        match expr {
+            IrExpr::Int(n) => {
+                self.asm.mov_r64_imm64(RAX, *n);
+                Ok(())
+            }
+            IrExpr::Str(_) => Err(CompileError::UnsupportedInBackend {
+                line: 0,
+                backend: "emit-x64",
+                feature: "string literal in numeric expression".into(),
+            }),
+            IrExpr::Var { name, .. } => {
+                let vs = scope.vars.get(name).ok_or_else(|| CompileError::UndefinedIdent {
+                    line: 0,
+                    name: name.clone(),
+                })?;
+                self.asm.load_slot(RAX, vs.val_slot);
+                Ok(())
+            }
+            IrExpr::BinOp { op, lhs, rhs, .. } => {
+                self.emit_expr(scope, lhs)?;
+                self.asm.push_r64(RAX);
+                self.emit_expr(scope, rhs)?;
+                self.asm.mov_r64_r64(RCX, RAX);
+                self.asm.pop_r64(RAX);
+                self.emit_binop(*op);
+                Ok(())
+            }
+            IrExpr::BuiltinDiff { lhs, rhs } => {
+                self.emit_expr(scope, lhs)?;
+                self.asm.push_r64(RAX);
+                self.emit_expr(scope, rhs)?;
+                self.asm.mov_r64_r64(RCX, RAX);
+                self.asm.pop_r64(RAX);
+                self.emit_binop(BinOp::Sub);
+                Ok(())
+            }
+            IrExpr::UserCallExpr {
+                verb,
+                in_arg,
+                in2_arg,
+                mut_arg,
+                ..
+            } => {
+                if let Some(a) = in_arg {
+                    self.emit_expr(scope, a)?;
+                    self.asm.push_r64(RAX);
+                }
+                if let Some(b) = in2_arg {
+                    self.emit_expr(scope, b)?;
+                    self.asm.mov_r64_r64(R8, RAX);
+                }
+                if in_arg.is_some() {
+                    self.asm.pop_r64(RDI);
+                }
+                let mut_slot = if let Some(m) = mut_arg {
+                    let vs = scope.vars.get(m).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: m.clone(),
+                    })?;
+                    self.asm.load_slot(RSI, vs.val_slot);
+                    Some(vs.val_slot)
+                } else {
+                    None
+                };
+                self.asm.call(format!("__fn_{verb}"));
+                if let Some(s) = mut_slot {
+                    self.asm.store_slot(s, RDX);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_binop(&mut self, op: BinOp) {
+        // Inputs: lhs in RAX, rhs in RCX. Result in RAX.
+        match op {
+            BinOp::Add => {
+                self.asm.add_r64_r64(RAX, RCX);
+                self.asm.jcc(CC_JC, "__trap_math");
+            }
+            BinOp::Sub => {
+                self.asm.sub_r64_r64(RAX, RCX);
+                self.asm.jcc(CC_JC, "__trap_math");
+            }
+            BinOp::Mul => {
+                self.asm.mul_rcx_checked();
+            }
+            BinOp::Div => {
+                self.asm.div_rcx_checked();
+            }
+            BinOp::Rem => {
+                self.asm.div_rcx_checked();
+                self.asm.mov_r64_r64(RAX, RDX);
+            }
+            BinOp::BitAnd => self.asm.and_r64_r64(RAX, RCX),
+            BinOp::BitOr => self.asm.or_r64_r64(RAX, RCX),
+            BinOp::BitXor => self.asm.xor_r64_r64(RAX, RCX),
+            BinOp::Eq => {
+                self.asm.cmp_r64_r64(RAX, RCX);
+                self.asm.setcc_rax(0x94);
+            }
+            BinOp::Ne => {
+                self.asm.cmp_r64_r64(RAX, RCX);
+                self.asm.setcc_rax(0x95);
+            }
+            BinOp::Lt => {
+                self.asm.cmp_r64_r64(RAX, RCX);
+                self.asm.setcc_rax(0x92);
+            }
+            BinOp::Le => {
+                self.asm.cmp_r64_r64(RAX, RCX);
+                self.asm.setcc_rax(0x96);
+            }
+            BinOp::Gt => {
+                self.asm.cmp_r64_r64(RAX, RCX);
+                self.asm.setcc_rax(0x97);
+            }
+            BinOp::Ge => {
+                self.asm.cmp_r64_r64(RAX, RCX);
+                self.asm.setcc_rax(0x93);
+            }
+            BinOp::And => {
+                let done_false = self.fresh_label("and_false");
+                let done_end = self.fresh_label("and_end");
+                self.asm.test_r64_r64(RAX, RAX);
+                self.asm.jcc(CC_JE, &done_false);
+                self.asm.test_r64_r64(RCX, RCX);
+                self.asm.jcc(CC_JE, &done_false);
+                self.asm.mov_r64_imm64(RAX, 1);
+                self.asm.jmp(&done_end);
+                self.asm.label(done_false);
+                self.asm.xor_r64_r64(RAX, RAX);
+                self.asm.label(done_end);
+            }
+            BinOp::Or => {
+                let done_true = self.fresh_label("or_true");
+                let done_end = self.fresh_label("or_end");
+                self.asm.test_r64_r64(RAX, RAX);
+                self.asm.jcc(CC_JNE, &done_true);
+                self.asm.test_r64_r64(RCX, RCX);
+                self.asm.jcc(CC_JNE, &done_true);
+                self.asm.xor_r64_r64(RAX, RAX);
+                self.asm.jmp(&done_end);
+                self.asm.label(done_true);
+                self.asm.mov_r64_imm64(RAX, 1);
+                self.asm.label(done_end);
+            }
+        }
+    }
+
+    fn emit_stmts(&mut self, scope: &mut Scope, stmts: &[IrStmt]) -> Result<(), CompileError> {
+        for s in stmts {
+            match s {
+                IrStmt::SetFuel { amount, .. } => {
+                    self.emit_expr(scope, amount)?;
+                    self.asm.mov_r64_r64(R12, RAX);
+                }
+                IrStmt::FuelLeft { out, .. } => {
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs.val_slot, R12);
+                }
+                IrStmt::SetVal { val, out, .. } => {
+                    self.emit_expr(scope, val)?;
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::SetSome { val, out, .. } => {
+                    self.emit_expr(scope, val)?;
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::OptRaw)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.mov_r64_imm64(RAX, 1);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                }
+                IrStmt::SetNone { out, .. } => {
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::OptRaw)?;
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                }
+                IrStmt::AssignBinOp { op, target, rhs } => {
+                    let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: target.clone(),
+                    })?;
+                    self.emit_expr(scope, rhs)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.load_slot(RAX, vs.val_slot);
+                    self.emit_binop(*op);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::Diff { lhs, rhs, out, .. } => {
+                    self.emit_expr(scope, lhs)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, rhs)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.pop_r64(RAX);
+                    self.emit_binop(BinOp::Sub);
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::XorState { target, mask } => {
+                    let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: target.clone(),
+                    })?;
+                    self.emit_expr(scope, mask)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.load_slot(RAX, vs.val_slot);
+                    self.asm.xor_r64_r64(RAX, RCX);
+                    self.asm.and_r64_imm8(RAX, 0x3F);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::CuoFlip { target } => {
+                    let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: target.clone(),
+                    })?;
+                    self.asm.load_slot(RAX, vs.val_slot);
+                    self.asm.xor_r64_imm8(RAX, 0x3F);
+                    self.asm.and_r64_imm8(RAX, 0x3F);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::ZongSwap { target } => {
+                    let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: target.clone(),
+                    })?;
+                    self.asm.load_slot(RAX, vs.val_slot);
+                    self.asm.call("__rt_zong_rax");
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::KingWenStep { target } => {
+                    let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: target.clone(),
+                    })?;
+                    let done = self.fresh_label("kw_done");
+                    self.asm.load_slot(RAX, vs.val_slot);
+                    self.asm.and_r64_imm8(RAX, 0x3F);
+                    self.asm.mov_r64_r64(R9, RAX);
+                    self.asm.call("__rt_zong_rax");
+                    self.asm.cmp_r64_r64(RAX, R9);
+                    self.asm.jcc(CC_JNE, &done);
+                    self.asm.xor_r64_imm8(RAX, 0x3F);
+                    self.asm.label(done);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::AllocSlab { size, out, .. } => {
+                    self.emit_expr(scope, size)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.mov_r64_r64(RAX, R13);
+                    self.asm.add_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_JC, "__trap_arena");
+                    self.asm.cmp_r64_r64(RAX, R14);
+                    self.asm.jcc(CC_JA, "__trap_arena");
+                    if let Some(dst) = out {
+                        let vs = self.get_or_alloc_var(scope, dst, ValueType::U64)?;
+                        self.asm.store_slot(vs.val_slot, R13);
+                    }
+                    self.asm.mov_r64_r64(R13, RAX);
+                }
+                IrStmt::AllocStruct { size, out, .. } => {
+                    self.asm.mov_r64_imm64(RCX, *size as u64);
+                    self.asm.mov_r64_r64(RAX, R13);
+                    self.asm.add_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_JC, "__trap_arena");
+                    self.asm.cmp_r64_r64(RAX, R14);
+                    self.asm.jcc(CC_JA, "__trap_arena");
+                    self.asm.mov_r64_r64(RDI, R13);
+                    self.asm.mov_r64_r64(R8, RDI);
+                    self.asm.mov_r64_r64(R13, RAX);
+                    // Zero-initialize allocated struct bytes (`rep stosb`)
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.emit(&[0xFC]);       // cld
+                    self.asm.emit(&[0xF3, 0xAA]); // rep stosb
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::Ptr)?;
+                    self.asm.store_slot(vs.val_slot, R8);
+                }
+                IrStmt::GetField {
+                    ptr,
+                    offset,
+                    width,
+                    out,
+                    ..
+                } => {
+                    let vs_ptr = *scope.vars.get(ptr).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: ptr.clone(),
+                    })?;
+                    self.asm.load_slot(RAX, vs_ptr.val_slot);
+                    if *offset > 0 {
+                        self.asm.mov_r64_imm64(RCX, *offset as u64);
+                        self.asm.add_r64_r64(RAX, RCX);
+                        self.asm.jcc(CC_JC, "__trap_oob");
+                    }
+                    match width {
+                        MemWidth::U8 => {
+                            self.asm.emit_arena_bounds_check(1);
+                            self.asm.emit(&[0x48, 0x0F, 0xB6, 0x00]); // movzx rax, byte ptr [rax]
+                        }
+                        MemWidth::U32 => {
+                            self.asm.emit_arena_bounds_check(4);
+                            self.asm.emit(&[0x8B, 0x00]); // mov eax, dword ptr [rax]
+                        }
+                        MemWidth::U64 => {
+                            self.asm.emit_arena_bounds_check(8);
+                            self.asm.emit(&[0x48, 0x8B, 0x00]); // mov rax, qword ptr [rax]
+                        }
+                    }
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::SetField {
+                    ptr,
+                    offset,
+                    width,
+                    val,
+                    ..
+                } => {
+                    let vs_ptr = *scope.vars.get(ptr).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: ptr.clone(),
+                    })?;
+                    self.emit_expr(scope, val)?;
+                    self.asm.mov_r64_r64(R8, RAX);
+                    self.asm.load_slot(RAX, vs_ptr.val_slot);
+                    if *offset > 0 {
+                        self.asm.mov_r64_imm64(RCX, *offset as u64);
+                        self.asm.add_r64_r64(RAX, RCX);
+                        self.asm.jcc(CC_JC, "__trap_oob");
+                    }
+                    match width {
+                        MemWidth::U8 => {
+                            self.asm.emit_arena_bounds_check(1);
+                            self.asm.emit(&[0x44, 0x88, 0x00]); // mov byte ptr [rax], r8b
+                        }
+                        MemWidth::U32 => {
+                            self.asm.emit_arena_bounds_check(4);
+                            self.asm.emit(&[0x44, 0x89, 0x00]); // mov dword ptr [rax], r8d
+                        }
+                        MemWidth::U64 => {
+                            self.asm.emit_arena_bounds_check(8);
+                            self.asm.emit(&[0x4C, 0x89, 0x00]); // mov qword ptr [rax], r8
+                        }
+                    }
+                }
+                IrStmt::ArenaUsed { out, .. } => {
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.mov_r64_r64(RAX, R13);
+                    self.asm.mov_r64_imm64(RCX, ARENA_BASE);
+                    self.asm.sub_r64_r64(RAX, RCX);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::WipeArena { .. } => {
+                    self.asm.mov_r64_imm64(R13, ARENA_BASE);
+                }
+                IrStmt::LoadMem {
+                    width, addr, out, ..
+                } => {
+                    self.emit_expr(scope, addr)?;
+                    match width {
+                        MemWidth::U8 => {
+                            self.asm.emit_arena_bounds_check(1);
+                            self.asm.emit(&[0x48, 0x0F, 0xB6, 0x00]); // movzx rax, byte ptr [rax]
+                        }
+                        MemWidth::U32 => {
+                            self.asm.emit_arena_bounds_check(4);
+                            self.asm.emit(&[0x8B, 0x00]); // mov eax, dword ptr [rax] (zero-extends to rax)
+                        }
+                        MemWidth::U64 => {
+                            self.asm.emit_arena_bounds_check(8);
+                            self.asm.emit(&[0x48, 0x8B, 0x00]); // mov rax, qword ptr [rax]
+                        }
+                    }
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::StoreMem {
+                    width, addr, val, ..
+                } => {
+                    self.emit_expr(scope, addr)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, val)?;
+                    self.asm.mov_r64_r64(R8, RAX);
+                    self.asm.pop_r64(RAX);
+                    match width {
+                        MemWidth::U8 => {
+                            self.asm.emit_arena_bounds_check(1);
+                            self.asm.emit(&[0x44, 0x88, 0x00]); // mov byte ptr [rax], r8b
+                        }
+                        MemWidth::U32 => {
+                            self.asm.emit_arena_bounds_check(4);
+                            self.asm.emit(&[0x44, 0x89, 0x00]); // mov dword ptr [rax], r8d
+                        }
+                        MemWidth::U64 => {
+                            self.asm.emit_arena_bounds_check(8);
+                            self.asm.emit(&[0x4C, 0x89, 0x00]); // mov qword ptr [rax], r8
+                        }
+                    }
+                }
+                IrStmt::MemCopy { dst, src, len, .. } => {
+                    let vs_dst = *scope.vars.get(dst).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: dst.clone(),
+                    })?;
+                    let forward_lbl = self.fresh_label("memcopy_fwd");
+                    let done_lbl = self.fresh_label("memcopy_done");
+                    self.asm.load_slot(RAX, vs_dst.val_slot);
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, src)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, len)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.pop_r64(RSI);
+                    self.asm.pop_r64(RDI);
+
+                    // Bounds check [src, src + len) and [dst, dst + len)
+                    self.asm.mov_r64_r64(RAX, RSI);
+                    self.asm.emit_arena_range_check();
+                    self.asm.mov_r64_r64(RAX, RDI);
+                    self.asm.emit_arena_range_check();
+
+                    self.asm.test_r64_r64(RCX, RCX);
+                    self.asm.jcc(CC_JE, &done_lbl);
+
+                    // Overlap-safe copy: if dst > src && dst < src + len, copy backward
+                    self.asm.cmp_r64_r64(RDI, RSI);
+                    self.asm.jcc(CC_JBE, &forward_lbl);
+                    self.asm.mov_r64_r64(RAX, RSI);
+                    self.asm.add_r64_r64(RAX, RCX);
+                    self.asm.cmp_r64_r64(RDI, RAX);
+                    self.asm.jcc(CC_JAE, &forward_lbl);
+
+                    self.asm.add_r64_r64(RSI, RCX);
+                    self.asm.emit(&[0x48, 0xFF, 0xCE]); // dec rsi
+                    self.asm.add_r64_r64(RDI, RCX);
+                    self.asm.emit(&[0x48, 0xFF, 0xCF]); // dec rdi
+                    self.asm.emit(&[0xFD]);             // std
+                    self.asm.emit(&[0xF3, 0xA4]);       // rep movsb
+                    self.asm.emit(&[0xFC]);             // cld
+                    self.asm.jmp(&done_lbl);
+
+                    self.asm.label(forward_lbl);
+                    self.asm.emit(&[0xFC]);             // cld
+                    self.asm.emit(&[0xF3, 0xA4]);       // rep movsb
+                    self.asm.label(done_lbl);
+                }
+                IrStmt::StrCopy { bytes, out, .. } => {
+                    let mut zbytes = bytes.clone();
+                    zbytes.push(0);
+                    let (off, len) = self.asm.add_rodata(&zbytes);
+                    self.asm.mov_r64_imm64(RCX, len as u64);
+                    self.asm.mov_r64_r64(RAX, R13);
+                    self.asm.add_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_JC, "__trap_arena");
+                    self.asm.cmp_r64_r64(RAX, R14);
+                    self.asm.jcc(CC_JA, "__trap_arena");
+                    self.asm.mov_r64_r64(RDI, R13);
+                    self.asm.mov_r64_r64(R8, RDI);
+                    self.asm.mov_r64_r64(R13, RAX);
+                    self.asm.mov_r64_rodata(RSI, off);
+                    self.asm.emit(&[0xFC]);       // cld
+                    self.asm.emit(&[0xF3, 0xA4]); // rep movsb
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs.val_slot, R8);
+                }
+                IrStmt::ArgCount { out, .. } => {
+                    self.asm.load_slot(RAX, INIT_RSP_SLOT);
+                    self.asm.emit(&[0x48, 0x8B, 0x00]); // mov rax, qword ptr [rax]
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::ArgLen { idx, out, .. } => {
+                    let scan_lbl = self.fresh_label("arglen_scan");
+                    let done_lbl = self.fresh_label("arglen_done");
+                    self.emit_expr(scope, idx)?;
+                    self.asm.load_slot(RSI, INIT_RSP_SLOT);
+                    self.asm.emit(&[0x48, 0x8B, 0x0E]); // mov rcx, qword ptr [rsi] (argc)
+                    self.asm.cmp_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_JAE, "__trap_oob");
+                    self.asm.emit(&[0x48, 0x8B, 0x74, 0xC6, 0x08]); // mov rsi, [rsi + 8 + rax*8]
+                    self.asm.test_r64_r64(RSI, RSI);
+                    self.asm.jcc(CC_JE, "__trap_oob");
+                    self.asm.xor_r64_r64(RCX, RCX);
+                    self.asm.label(&scan_lbl);
+                    self.asm.emit(&[0x0F, 0xB6, 0x04, 0x0E]); // movzx eax, byte ptr [rsi + rcx]
+                    self.asm.emit(&[0x84, 0xC0]);             // test al, al
+                    self.asm.jcc(CC_JE, &done_lbl);
+                    self.asm.emit(&[0x48, 0xFF, 0xC1]);       // inc rcx
+                    self.asm.jmp(scan_lbl);
+                    self.asm.label(done_lbl);
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs.val_slot, RCX);
+                }
+                IrStmt::ArgCopy { idx, out, .. } => {
+                    let scan_lbl = self.fresh_label("argcopy_scan");
+                    let done_lbl = self.fresh_label("argcopy_done");
+                    self.emit_expr(scope, idx)?;
+                    self.asm.load_slot(RSI, INIT_RSP_SLOT);
+                    self.asm.emit(&[0x48, 0x8B, 0x0E]); // mov rcx, qword ptr [rsi] (argc)
+                    self.asm.cmp_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_JAE, "__trap_oob");
+                    self.asm.emit(&[0x48, 0x8B, 0x74, 0xC6, 0x08]); // mov rsi, [rsi + 8 + rax*8]
+                    self.asm.test_r64_r64(RSI, RSI);
+                    self.asm.jcc(CC_JE, "__trap_oob");
+                    self.asm.xor_r64_r64(RCX, RCX);
+                    self.asm.label(&scan_lbl);
+                    self.asm.emit(&[0x0F, 0xB6, 0x04, 0x0E]); // movzx eax, byte ptr [rsi + rcx]
+                    self.asm.emit(&[0x84, 0xC0]);             // test al, al
+                    self.asm.jcc(CC_JE, &done_lbl);
+                    self.asm.emit(&[0x48, 0xFF, 0xC1]);       // inc rcx
+                    self.asm.jmp(scan_lbl);
+                    self.asm.label(done_lbl);
+                    // Bounds check r13 + len + 1 <= r14 (trap 104 on OOB)
+                    self.asm.mov_r64_r64(RAX, R13);
+                    self.asm.add_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_JC, "__trap_oob");
+                    self.asm.add_r64_imm8(RAX, 1);
+                    self.asm.jcc(CC_JC, "__trap_oob");
+                    self.asm.cmp_r64_r64(RAX, R14);
+                    self.asm.jcc(CC_JA, "__trap_oob");
+                    self.asm.mov_r64_r64(RDI, R13);
+                    self.asm.mov_r64_r64(R8, RDI);
+                    self.asm.mov_r64_r64(R13, RAX);
+                    self.asm.emit(&[0x48, 0xFF, 0xC1]); // inc rcx (include trailing '\0')
+                    self.asm.emit(&[0xFC]);             // cld
+                    self.asm.emit(&[0xF3, 0xA4]);       // rep movsb
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs.val_slot, R8);
+                }
+                IrStmt::OpenRead { path, out, .. } => {
+                    if let IrExpr::Str(bytes) = path {
+                        let mut zbytes = bytes.clone();
+                        zbytes.push(0);
+                        let (off, _) = self.asm.add_rodata(&zbytes);
+                        self.asm.mov_r64_rodata(RSI, off);
+                    } else {
+                        self.emit_expr(scope, path)?;
+                        self.emit_cstr_check_in_arena();
+                        self.asm.mov_r64_r64(RSI, RAX);
+                    }
+                    self.asm.mov_r64_imm64(RDI, AT_FDCWD);
+                    self.asm.mov_r64_imm64(RDX, O_RDONLY);
+                    self.asm.xor_r64_r64(R10, R10);
+                    self.asm.mov_r64_imm64(RAX, SYS_OPENAT);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::Fd)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::OpenCreate { path, out, .. } => {
+                    if let IrExpr::Str(bytes) = path {
+                        let mut zbytes = bytes.clone();
+                        zbytes.push(0);
+                        let (off, _) = self.asm.add_rodata(&zbytes);
+                        self.asm.mov_r64_rodata(RSI, off);
+                    } else {
+                        self.emit_expr(scope, path)?;
+                        self.emit_cstr_check_in_arena();
+                        self.asm.mov_r64_r64(RSI, RAX);
+                    }
+                    self.asm.mov_r64_imm64(RDI, AT_FDCWD);
+                    self.asm.mov_r64_imm64(RDX, O_WRONLY_CREAT_TRUNC);
+                    self.asm.mov_r64_imm64(R10, DEFAULT_FILE_MODE);
+                    self.asm.mov_r64_imm64(RAX, SYS_OPENAT);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::Fd)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::TryOpenRead { path, out, .. } => {
+                    if let IrExpr::Str(bytes) = path {
+                        let mut zbytes = bytes.clone();
+                        zbytes.push(0);
+                        let (off, _) = self.asm.add_rodata(&zbytes);
+                        self.asm.mov_r64_rodata(RSI, off);
+                    } else {
+                        self.emit_expr(scope, path)?;
+                        self.emit_cstr_check_in_arena();
+                        self.asm.mov_r64_r64(RSI, RAX);
+                    }
+                    self.asm.mov_r64_imm64(RDI, AT_FDCWD);
+                    self.asm.mov_r64_imm64(RDX, O_RDONLY);
+                    self.asm.xor_r64_r64(R10, R10);
+                    self.asm.mov_r64_imm64(RAX, SYS_OPENAT);
+                    self.asm.syscall();
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::OptRaw)?;
+                    let ok_lbl = self.fresh_label("try_open_ok");
+                    let done_lbl = self.fresh_label("try_open_done");
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JNS, &ok_lbl); // jns ok_lbl (rax >= 0)
+                    // Failure: tag = 0, val = 0
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                    self.asm.jmp(&done_lbl);
+                    self.asm.label(ok_lbl);
+                    // Success: tag = 1, val = fd
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.mov_r64_imm64(RAX, 1);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                    self.asm.label(done_lbl);
+                }
+                IrStmt::TryOpenCreate { path, out, .. } => {
+                    if let IrExpr::Str(bytes) = path {
+                        let mut zbytes = bytes.clone();
+                        zbytes.push(0);
+                        let (off, _) = self.asm.add_rodata(&zbytes);
+                        self.asm.mov_r64_rodata(RSI, off);
+                    } else {
+                        self.emit_expr(scope, path)?;
+                        self.emit_cstr_check_in_arena();
+                        self.asm.mov_r64_r64(RSI, RAX);
+                    }
+                    self.asm.mov_r64_imm64(RDI, AT_FDCWD);
+                    self.asm.mov_r64_imm64(RDX, O_WRONLY_CREAT_TRUNC);
+                    self.asm.mov_r64_imm64(R10, DEFAULT_FILE_MODE);
+                    self.asm.mov_r64_imm64(RAX, SYS_OPENAT);
+                    self.asm.syscall();
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::OptRaw)?;
+                    let ok_lbl = self.fresh_label("try_creat_ok");
+                    let done_lbl = self.fresh_label("try_creat_done");
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JNS, &ok_lbl); // jns ok_lbl (rax >= 0)
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                    self.asm.jmp(&done_lbl);
+                    self.asm.label(ok_lbl);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.mov_r64_imm64(RAX, 1);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                    self.asm.label(done_lbl);
+                }
+                IrStmt::UnwrapFd { opt_fd, out } => {
+                    let vs_opt = *scope.vars.get(opt_fd).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: opt_fd.clone(),
+                    })?;
+                    let present_slot = vs_opt.present_slot.expect("OptRaw present slot");
+                    self.asm.load_slot(RAX, present_slot);
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JE, "__trap_io");
+                    self.asm.load_slot(RAX, vs_opt.val_slot);
+                    // Zero out consumed OptRaw slot
+                    self.asm.xor_r64_r64(RCX, RCX);
+                    self.asm.store_slot(vs_opt.val_slot, RCX);
+                    self.asm.store_slot(present_slot, RCX);
+                    let vs_fd = self.get_or_alloc_var(scope, out, ValueType::Fd)?;
+                    self.asm.store_slot(vs_fd.val_slot, RAX);
+                }
+                IrStmt::ReadFd {
+                    fd,
+                    ptr,
+                    max_len,
+                    out,
+                    ..
+                } => {
+                    let vs_fd = *scope.vars.get(fd).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: fd.clone(),
+                    })?;
+                    self.emit_expr(scope, ptr)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, max_len)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.pop_r64(RAX);
+                    self.asm.emit_arena_range_check();
+                    self.asm.mov_r64_r64(RSI, RAX);
+                    self.asm.mov_r64_r64(RDX, RCX);
+                    self.asm.load_slot(RDI, vs_fd.val_slot);
+                    self.asm.mov_r64_imm64(RAX, SYS_READ);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::WriteFd {
+                    fd, ptr, len, out, ..
+                } => {
+                    let vs_fd = *scope.vars.get(fd).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: fd.clone(),
+                    })?;
+                    self.emit_expr(scope, ptr)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, len)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.pop_r64(RAX);
+                    self.asm.emit_arena_range_check();
+                    self.asm.mov_r64_r64(RSI, RAX);
+                    self.asm.mov_r64_r64(RDX, RCX);
+                    self.asm.load_slot(RDI, vs_fd.val_slot);
+                    self.asm.mov_r64_imm64(RAX, SYS_WRITE);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                    if let Some(dst) = out {
+                        let vs = self.get_or_alloc_var(scope, dst, ValueType::U64)?;
+                        self.asm.store_slot(vs.val_slot, RAX);
+                    }
+                }
+                IrStmt::ChmodFd { fd, mode, .. } => {
+                    let vs_fd = *scope.vars.get(fd).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: fd.clone(),
+                    })?;
+                    self.emit_expr(scope, mode)?;
+                    self.asm.mov_r64_r64(RSI, RAX);
+                    self.asm.load_slot(RDI, vs_fd.val_slot);
+                    self.asm.mov_r64_imm64(RAX, SYS_FCHMOD);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                }
+                IrStmt::CloseFd { fd, .. } => {
+                    let vs_fd = *scope.vars.get(fd).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: fd.clone(),
+                    })?;
+                    self.asm.load_slot(RDI, vs_fd.val_slot);
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.store_slot(vs_fd.val_slot, RAX);
+                    self.asm.mov_r64_imm64(RAX, SYS_CLOSE);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                }
+                IrStmt::SockPair { out_a, out_b, .. } => {
+                    // Allocate 16 bytes on stack for `int sv[2]` (8 bytes used, 16-aligned).
+                    self.asm.emit(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+                    self.asm.mov_r64_imm64(RDI, AF_UNIX);
+                    self.asm.mov_r64_imm64(RSI, SOCK_STREAM);
+                    self.asm.xor_r64_r64(RDX, RDX);
+                    self.asm.emit(&[0x49, 0x89, 0xE2]);       // mov r10, rsp
+                    self.asm.mov_r64_imm64(RAX, SYS_SOCKETPAIR);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                    let vs_a = self.get_or_alloc_var(scope, out_a, ValueType::Sock)?;
+                    let vs_b = self.get_or_alloc_var(scope, out_b, ValueType::Sock)?;
+                    self.asm.emit(&[0x8B, 0x04, 0x24]);       // mov eax, dword ptr [rsp]
+                    self.asm.store_slot(vs_a.val_slot, RAX);
+                    self.asm.emit(&[0x8B, 0x44, 0x24, 0x04]); // mov eax, dword ptr [rsp + 4]
+                    self.asm.store_slot(vs_b.val_slot, RAX);
+                    self.asm.emit(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+                }
+                IrStmt::SockTcp { out, .. } => {
+                    self.asm.mov_r64_imm64(RDI, AF_INET);
+                    self.asm.mov_r64_imm64(RSI, SOCK_STREAM);
+                    self.asm.xor_r64_r64(RDX, RDX);
+                    self.asm.mov_r64_imm64(RAX, SYS_SOCKET);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::Sock)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::SockSend {
+                    sock,
+                    ptr,
+                    len,
+                    out,
+                    ..
+                } => {
+                    let vs_sock = *scope.vars.get(sock).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: sock.clone(),
+                    })?;
+                    self.emit_expr(scope, ptr)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, len)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.pop_r64(RAX);
+                    self.asm.emit_arena_range_check();
+                    self.asm.mov_r64_r64(RSI, RAX);
+                    self.asm.mov_r64_r64(RDX, RCX);
+                    self.asm.load_slot(RDI, vs_sock.val_slot);
+                    self.asm.mov_r64_imm64(RAX, SYS_WRITE);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                    if let Some(dst) = out {
+                        let vs = self.get_or_alloc_var(scope, dst, ValueType::U64)?;
+                        self.asm.store_slot(vs.val_slot, RAX);
+                    }
+                }
+                IrStmt::SockRecv {
+                    sock,
+                    ptr,
+                    max_len,
+                    out,
+                    ..
+                } => {
+                    let vs_sock = *scope.vars.get(sock).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: sock.clone(),
+                    })?;
+                    self.emit_expr(scope, ptr)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, max_len)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.pop_r64(RAX);
+                    self.asm.emit_arena_range_check();
+                    self.asm.mov_r64_r64(RSI, RAX);
+                    self.asm.mov_r64_r64(RDX, RCX);
+                    self.asm.load_slot(RDI, vs_sock.val_slot);
+                    self.asm.mov_r64_imm64(RAX, SYS_READ);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::CloseSock { sock, .. } => {
+                    let vs_sock = *scope.vars.get(sock).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: sock.clone(),
+                    })?;
+                    self.asm.load_slot(RDI, vs_sock.val_slot);
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.store_slot(vs_sock.val_slot, RAX);
+                    self.asm.mov_r64_imm64(RAX, SYS_CLOSE);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, "__trap_io");
+                }
+                IrStmt::WipeLive { target } => {
+                    let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: target.clone(),
+                    })?;
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::OutWrite { bytes, .. } => {
+                    let (off, len) = self.asm.add_rodata(bytes);
+                    self.asm.mov_r64_imm64(RDI, 1);
+                    self.asm.mov_r64_rodata(RSI, off);
+                    self.asm.mov_r64_imm64(RDX, len as u64);
+                    self.asm.mov_r64_imm64(RAX, 1);
+                    self.asm.syscall();
+                }
+                IrStmt::OutNum { val, .. } => {
+                    self.emit_expr(scope, val)?;
+                    self.asm.mov_r64_r64(RDI, RAX);
+                    self.asm.call("__rt_print_u64");
+                }
+                IrStmt::SealExit { code, .. } => {
+                    self.emit_expr(scope, code)?;
+                    self.asm.mov_r64_r64(RDI, RAX);
+                    self.asm.mov_r64_imm64(RAX, 231);
+                    self.asm.syscall();
+                }
+                IrStmt::Abort => {
+                    self.asm.mov_r64_imm64(RDI, 1);
+                    self.asm.mov_r64_imm64(RAX, 231);
+                    self.asm.syscall();
+                }
+                IrStmt::Break => {
+                    let end = self
+                        .loop_ends
+                        .last()
+                        .expect("break validated inside looping")
+                        .clone();
+                    self.asm.jmp(end);
+                }
+                IrStmt::Looping { count, body, .. } => {
+                    let ctr_slot = self.alloc_slot()?;
+                    let head = self.fresh_label("loop_head");
+                    let end = self.fresh_label("loop_end");
+
+                    self.emit_expr(scope, count)?;
+                    self.asm.store_slot(ctr_slot, RAX);
+
+                    self.asm.label(&head);
+                    self.asm.load_slot(RAX, ctr_slot);
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JE, &end);
+
+                    // Hardware Step-Fuel decrement (shared across nested calls)
+                    self.asm.sub_r64_imm8(R12, 1);
+                    self.asm.jcc(CC_JC, "__trap_fuel");
+
+                    self.asm.sub_r64_imm8(RAX, 1);
+                    self.asm.store_slot(ctr_slot, RAX);
+
+                    self.loop_ends.push(end.clone());
+                    self.emit_stmts(scope, body)?;
+                    self.loop_ends.pop();
+                    self.asm.jmp(&head);
+                    self.asm.label(&end);
+                }
+                IrStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let else_lbl = self.fresh_label("if_else");
+                    let end_lbl = self.fresh_label("if_end");
+                    self.emit_expr(scope, cond)?;
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JE, &else_lbl);
+                    self.emit_stmts(scope, then_body)?;
+                    self.asm.jmp(&end_lbl);
+                    self.asm.label(else_lbl);
+                    self.emit_stmts(scope, else_body)?;
+                    self.asm.label(end_lbl);
+                }
+                IrStmt::IfNo {
+                    target,
+                    then_body,
+                    else_body,
+                } => {
+                    let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: target.clone(),
+                    })?;
+                    let present_slot = vs.present_slot.expect("OptRaw present slot");
+                    let else_lbl = self.fresh_label("ifno_else");
+                    let end_lbl = self.fresh_label("ifno_end");
+                    self.asm.load_slot(RAX, present_slot);
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JNE, &else_lbl); // present != 0 -> skip `if no` branch
+                    self.emit_stmts(scope, then_body)?;
+                    self.asm.jmp(&end_lbl);
+                    self.asm.label(else_lbl);
+                    self.emit_stmts(scope, else_body)?;
+                    self.asm.label(end_lbl);
+                }
+                IrStmt::UserCall {
+                    verb,
+                    in_arg,
+                    in2_arg,
+                    mut_arg,
+                    out_arg,
+                    ..
+                } => {
+                    if let Some(a) = in_arg {
+                        self.emit_expr(scope, a)?;
+                        self.asm.push_r64(RAX);
+                    }
+                    if let Some(b) = in2_arg {
+                        self.emit_expr(scope, b)?;
+                        self.asm.mov_r64_r64(R8, RAX);
+                    }
+                    if in_arg.is_some() {
+                        self.asm.pop_r64(RDI);
+                    }
+                    let mut_slot = if let Some(m) = mut_arg {
+                        let vs = *scope.vars.get(m).ok_or_else(|| CompileError::UndefinedIdent {
+                            line: 0,
+                            name: m.clone(),
+                        })?;
+                        self.asm.load_slot(RSI, vs.val_slot);
+                        Some(vs.val_slot)
+                    } else {
+                        None
+                    };
+                    self.asm.call(format!("__fn_{verb}"));
+                    if let Some(ms) = mut_slot {
+                        self.asm.store_slot(ms, RDX);
+                    }
+                    if let Some(d) = out_arg {
+                        let vs = self.get_or_alloc_var(scope, d, ValueType::U64)?;
+                        self.asm.store_slot(vs.val_slot, RAX);
+                    }
+                }
+                other => {
+                    return Err(CompileError::UnsupportedInBackend {
+                        line: 0,
+                        backend: "emit-x64",
+                        feature: format!("{other:?}"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_fn(&mut self, f: &IrFn) -> Result<(), CompileError> {
+        let mut scope = Scope::default();
+        self.asm.label(format!("__fn_{}", f.name));
+
+        if let Some((name, _)) = &f.params.in_param {
+            let vs = self.get_or_alloc_var(&mut scope, name, ValueType::U64)?;
+            self.asm.store_slot(vs.val_slot, RDI);
+        }
+        if let Some((name, _)) = &f.params.in2_param {
+            let vs = self.get_or_alloc_var(&mut scope, name, ValueType::U64)?;
+            self.asm.store_slot(vs.val_slot, R8);
+        }
+        let mut_slot = if let Some((name, _)) = &f.params.mut_param {
+            let vs = self.get_or_alloc_var(&mut scope, name, ValueType::U64)?;
+            self.asm.store_slot(vs.val_slot, RSI);
+            Some(vs.val_slot)
+        } else {
+            None
+        };
+        let out_slot = if let Some((name, _)) = &f.params.out_param {
+            let vs = self.get_or_alloc_var(&mut scope, name, ValueType::U64)?;
+            self.asm.xor_r64_r64(RAX, RAX);
+            self.asm.store_slot(vs.val_slot, RAX);
+            Some(vs.val_slot)
+        } else {
+            None
+        };
+
+        for d in &f.local_decls {
+            let vs = self.get_or_alloc_var(&mut scope, &d.name, d.ty)?;
+            self.asm.xor_r64_r64(RAX, RAX);
+            self.asm.store_slot(vs.val_slot, RAX);
+            if let Some(ps) = vs.present_slot {
+                self.asm.store_slot(ps, RAX);
+            }
+        }
+
+        self.emit_stmts(&mut scope, &f.body)?;
+
+        if let Some(s) = out_slot {
+            self.asm.load_slot(RAX, s);
+        }
+        if let Some(s) = mut_slot {
+            self.asm.load_slot(RDX, s);
+        }
+        self.asm.ret();
+        Ok(())
+    }
+}
+
+pub fn emit_elf64(prog: &IrProgram) -> Result<CompileArtifact, CompileError> {
+    let mut cg = X64Codegen::new();
+    let mut entry_scope = Scope::default();
+
+    for d in &prog.decls {
+        if d.class != ResourceClass::Cap {
+            let _ = cg.get_or_alloc_var(&mut entry_scope, &d.name, d.ty)?;
+        }
+    }
+
+    // Boot prologue: dedicated invariant registers.
+    // Save Linux's initial rsp (pointing to argc/argv) BEFORE touching rsp!
+    cg.asm.mov_r64_imm64(RBX, VAR_BASE);
+    cg.asm.store_slot(INIT_RSP_SLOT, RSP);
+    cg.asm.mov_r64_imm64(R12, 1_000);
+    cg.asm.mov_r64_imm64(R13, ARENA_BASE);
+    cg.asm.mov_r64_imm64(R14, ARENA_END);
+
+    cg.emit_stmts(&mut entry_scope, &prog.stmts)?;
+
+    // Clean exit(0)
+    cg.asm.mov_r64_imm64(RDI, 0);
+    cg.asm.mov_r64_imm64(RAX, SYS_EXIT_GROUP);
+    cg.asm.syscall();
+
+    for f in &prog.fns {
+        cg.emit_fn(f)?;
+    }
+
+    cg.asm.emit_runtime();
+
+    Ok(CompileArtifact {
+        elf: cg.asm.build_elf64(),
+        stats: prog.stats,
+    })
+}

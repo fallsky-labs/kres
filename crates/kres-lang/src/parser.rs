@@ -1,0 +1,1215 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+
+use crate::ast::{
+    BinOp, Case, CaseSlots, CompileError, Decl, Expr, FieldType, FnDef, FnParams, Program,
+    ResourceClass, RoleArg, Stmt, StructDef, StructField, ValueType,
+};
+use crate::lexer::{tokenize, Token, TokenKind};
+
+/// Fixed symbol table of all built-in verbs.
+/// Morphological `-` and `-ing` verb guessing is completely gone.
+pub const BUILTIN_VERBS: &[&str] = &[
+    // Rust / Kres runtime verbs
+    "boot-wal",
+    "add-append",
+    "seal-commit",
+    "seal-close",
+    "wipe-secret",
+    "alloc-bytes",
+    "swap-arena",
+    "wipe-standby",
+    "alloc-slot",
+    "free-slot",
+    "step-ctrl",
+    "send-signal",
+    "out-log",
+    "replaying",
+    // Shared arithmetic, option, state, memory, I/O, and control verbs
+    "set-fuel",
+    "fuel-left",
+    "set-val",
+    "set-some",
+    "set-none",
+    "add-val",
+    "sub-val",
+    "mul-val",
+    "div-val",
+    "diff",
+    "xor-state",
+    "cuo-flip",
+    "zong-swap",
+    "kingwen-step",
+    "alloc-slab",
+    "alloc-struct",
+    "get-field",
+    "set-field",
+    "arena-used",
+    "wipe-arena",
+    "load-u8",
+    "store-u8",
+    "load-u32",
+    "store-u32",
+    "load-u64",
+    "store-u64",
+    "mem-copy",
+    "str-copy",
+    "arg-count",
+    "arg-len",
+    "arg-copy",
+    "open-read",
+    "open-create",
+    "try-open-read",
+    "try-open-create",
+    "unwrap-fd",
+    "read-fd",
+    "write-fd",
+    "chmod-fd",
+    "close-fd",
+    "sock-pair",
+    "sock-tcp",
+    "sock-send",
+    "sock-recv",
+    "close-sock",
+    "wipe-live",
+    "out-write",
+    "out-num",
+    "seal-exit",
+    "looping",
+];
+
+fn build_verb_table(tokens: &[Token]) -> BTreeSet<String> {
+    let mut table: BTreeSet<String> = BUILTIN_VERBS.iter().map(|s| (*s).to_string()).collect();
+    // Pre-scan all `def-fn <name>` declarations so user verbs are known unambiguously
+    // anywhere in the file (including forward calls) without morphological guessing.
+    let mut i = 0usize;
+    while i + 1 < tokens.len() {
+        if let TokenKind::Ident(w) = &tokens[i].kind {
+            if w == "def-fn" {
+                if let TokenKind::Ident(name) = &tokens[i + 1].kind {
+                    table.insert(name.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+    table
+}
+
+pub fn parse_program(src: &str) -> Result<Program, CompileError> {
+    let tokens = tokenize(src)?;
+    let verbs = build_verb_table(&tokens);
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        verbs,
+    };
+    parser.parse_program()
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+    verbs: BTreeSet<String>,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<&Token> {
+        self.tokens.get(self.pos + offset)
+    }
+
+    fn bump(&mut self) -> Option<Token> {
+        if self.pos < self.tokens.len() {
+            let t = self.tokens[self.pos].clone();
+            self.pos += 1;
+            Some(t)
+        } else {
+            None
+        }
+    }
+
+    fn skip_newlines(&mut self) {
+        while matches!(self.peek(), Some(Token { kind: TokenKind::Newline, .. })) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect_ident(&mut self, fallback: usize) -> Result<(String, usize), CompileError> {
+        match self.bump() {
+            Some(Token { kind: TokenKind::Ident(s), line }) => Ok((s, line)),
+            Some(tok) => Err(CompileError::Parse {
+                line: tok.line,
+                msg: format!("expected identifier, got {:?}", tok.kind),
+            }),
+            None => Err(CompileError::Parse {
+                line: fallback,
+                msg: "unexpected EOF; expected identifier".into(),
+            }),
+        }
+    }
+
+    fn expect_colon(&mut self, fallback: usize) -> Result<(), CompileError> {
+        match self.bump() {
+            Some(Token { kind: TokenKind::Colon, .. }) => Ok(()),
+            Some(tok) => Err(CompileError::Parse {
+                line: tok.line,
+                msg: format!("expected `:`, got {:?}", tok.kind),
+            }),
+            None => Err(CompileError::Parse {
+                line: fallback,
+                msg: "unexpected EOF; expected `:`".into(),
+            }),
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<Program, CompileError> {
+        let mut structs = Vec::new();
+        let mut decls = Vec::new();
+        let mut fns = Vec::new();
+        let mut stmts = Vec::new();
+
+        loop {
+            self.skip_newlines();
+            let Some(tok) = self.peek() else { break };
+
+            if let TokenKind::Ident(w) = &tok.kind {
+                if w == "struct" {
+                    structs.push(self.parse_struct_def()?);
+                    continue;
+                }
+                if w == "def-fn" {
+                    fns.push(self.parse_fn_def()?);
+                    continue;
+                }
+                if let Some(class) = match w.as_str() {
+                    "cap" => Some(ResourceClass::Cap),
+                    "live" => Some(ResourceClass::Live),
+                    "raw" => Some(ResourceClass::Raw),
+                    "pack" => Some(ResourceClass::Pack),
+                    _ => None,
+                } {
+                    decls.push(self.parse_decl(class)?);
+                    continue;
+                }
+            }
+
+            stmts.push(self.parse_stmt()?);
+        }
+
+        Ok(Program {
+            structs,
+            decls,
+            fns,
+            stmts,
+        })
+    }
+
+    fn parse_struct_def(&mut self) -> Result<StructDef, CompileError> {
+        let kw = self.bump().expect("struct keyword");
+        let (name, _) = self.expect_ident(kw.line)?;
+        self.skip_newlines();
+        let open = self.bump().ok_or_else(|| CompileError::Parse {
+            line: kw.line,
+            msg: format!("expected `{{` after `struct {name}`"),
+        })?;
+        if open.kind != TokenKind::LBrace {
+            return Err(CompileError::Parse {
+                line: open.line,
+                msg: format!("expected `{{`, got {:?}", open.kind),
+            });
+        }
+
+        let mut fields = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut offset = 0usize;
+        let mut max_align = 1usize;
+
+        loop {
+            self.skip_newlines();
+            match self.peek() {
+                Some(Token { kind: TokenKind::RBrace, .. }) => {
+                    self.bump();
+                    break;
+                }
+                None => {
+                    return Err(CompileError::Parse {
+                        line: open.line,
+                        msg: format!("unclosed `{{` in `struct {name}`"),
+                    });
+                }
+                _ => {
+                    let (field_name, field_line) = self.expect_ident(open.line)?;
+                    if !seen.insert(field_name.clone()) {
+                        return Err(CompileError::DuplicateField {
+                            line: field_line,
+                            struct_name: name,
+                            field: field_name,
+                        });
+                    }
+                    self.expect_colon(field_line)?;
+                    let (ty_name, ty_line) = self.expect_ident(field_line)?;
+                    let ty = FieldType::from_name(&ty_name).ok_or(CompileError::UnknownType {
+                        line: ty_line,
+                        ty: ty_name,
+                    })?;
+                    let f_align = ty.align_bytes();
+                    let f_size = ty.size_bytes();
+                    max_align = max_align.max(f_align);
+                    offset = (offset + f_align - 1) & !(f_align - 1);
+                    fields.push(StructField {
+                        line: field_line,
+                        name: field_name,
+                        ty,
+                        offset,
+                    });
+                    offset += f_size;
+                    if matches!(self.peek(), Some(Token { kind: TokenKind::Comma, .. })) {
+                        self.bump();
+                    }
+                }
+            }
+        }
+
+        let size = (offset + max_align - 1) & !(max_align - 1);
+        Ok(StructDef {
+            line: kw.line,
+            name,
+            fields,
+            size,
+            align: max_align,
+        })
+    }
+
+    fn parse_decl(&mut self, class: ResourceClass) -> Result<Decl, CompileError> {
+        let kw = self.bump().expect("decl keyword");
+        let (name, _) = self.expect_ident(kw.line)?;
+        self.expect_colon(kw.line)?;
+        let (ty_name, ty_line) = self.expect_ident(kw.line)?;
+        let ty = ValueType::from_name(&ty_name).ok_or(CompileError::UnknownType {
+            line: ty_line,
+            ty: ty_name,
+        })?;
+        Ok(Decl {
+            line: kw.line,
+            class,
+            name,
+            ty,
+        })
+    }
+
+    fn parse_fn_def(&mut self) -> Result<FnDef, CompileError> {
+        let kw = self.bump().expect("def-fn");
+        let (name, name_line) = self.expect_ident(kw.line)?;
+
+        if BUILTIN_VERBS.contains(&name.as_str()) || name == "def-fn" {
+            return Err(CompileError::ReservedVerb {
+                line: name_line,
+                name,
+            });
+        }
+
+        let mut params = FnParams::default();
+        let in_parens = matches!(self.peek(), Some(Token { kind: TokenKind::LParen, .. }));
+        if in_parens {
+            self.bump();
+        }
+
+        loop {
+            self.skip_newlines();
+            let Some(tok) = self.peek().cloned() else {
+                return Err(CompileError::Parse {
+                    line: kw.line,
+                    msg: format!("unexpected EOF in header of `def-fn {name}`"),
+                });
+            };
+
+            if matches!(tok.kind, TokenKind::Comma) && in_parens {
+                self.bump();
+                continue;
+            }
+            if matches!(tok.kind, TokenKind::RParen) && in_parens {
+                self.bump();
+                self.skip_newlines();
+                let open = self.bump().ok_or_else(|| CompileError::Parse {
+                    line: tok.line,
+                    msg: format!("expected `{{` after `def-fn {name}` header"),
+                })?;
+                if open.kind != TokenKind::LBrace {
+                    return Err(CompileError::Parse {
+                        line: open.line,
+                        msg: format!("expected `{{`, got {:?}", open.kind),
+                    });
+                }
+                let (local_decls, body) = self.parse_fn_block(open.line)?;
+                return Ok(FnDef {
+                    line: kw.line,
+                    name,
+                    params,
+                    local_decls,
+                    body,
+                });
+            }
+
+            match tok.kind {
+                TokenKind::LBrace if !in_parens => {
+                    self.bump();
+                    let (local_decls, body) = self.parse_fn_block(tok.line)?;
+                    return Ok(FnDef {
+                        line: kw.line,
+                        name,
+                        params,
+                        local_decls,
+                        body,
+                    });
+                }
+                TokenKind::Bang => {
+                    self.bump();
+                    let (p, l) = self.expect_ident(tok.line)?;
+                    if params.mut_param.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::Accusative,
+                        });
+                    }
+                    params.mut_param = Some((p, l));
+                }
+                TokenKind::Ident(ref w) if w == "of" => {
+                    self.bump();
+                    let (p, l) = self.expect_ident(tok.line)?;
+                    if params.in_param.is_none() {
+                        params.in_param = Some((p, l));
+                    } else if params.in2_param.is_none() && in_parens {
+                        params.in2_param = Some((p, l));
+                    } else {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::Genitive,
+                        });
+                    }
+                }
+                TokenKind::Ident(ref w) if w == "from" => {
+                    self.bump();
+                    let (p, l) = self.expect_ident(tok.line)?;
+                    if params.in_param.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::AblativeFrom,
+                        });
+                    }
+                    params.in_param = Some((p, l));
+                }
+                TokenKind::Ident(ref w) if w == "against" => {
+                    self.bump();
+                    let (p, l) = self.expect_ident(tok.line)?;
+                    if params.in2_param.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::AblativeAgainst,
+                        });
+                    }
+                    params.in2_param = Some((p, l));
+                }
+                TokenKind::Ident(ref w) if w == "to" => {
+                    self.bump();
+                    let (p, l) = self.expect_ident(tok.line)?;
+                    if params.out_param.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::Dative,
+                        });
+                    }
+                    params.out_param = Some((p, l));
+                }
+                TokenKind::Ident(ref w) if w == "via" => {
+                    self.bump();
+                    let (p, l) = self.expect_ident(tok.line)?;
+                    self.expect_colon(l)?;
+                    let (ty_name, ty_line) = self.expect_ident(l)?;
+                    let ty = ValueType::from_name(&ty_name).ok_or(CompileError::UnknownType {
+                        line: ty_line,
+                        ty: ty_name,
+                    })?;
+                    if params.via_cap.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::Instrumental,
+                        });
+                    }
+                    params.via_cap = Some((p, ty, l));
+                }
+                TokenKind::Ident(ref w) if w == "in" => {
+                    self.bump();
+                    let (p, l) = self.expect_ident(tok.line)?;
+                    self.expect_colon(l)?;
+                    let (ty_name, ty_line) = self.expect_ident(l)?;
+                    let ty = ValueType::from_name(&ty_name).ok_or(CompileError::UnknownType {
+                        line: ty_line,
+                        ty: ty_name,
+                    })?;
+                    if params.arena_cap.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::Locative,
+                        });
+                    }
+                    params.arena_cap = Some((p, ty, l));
+                }
+                TokenKind::Ident(p) => {
+                    self.bump();
+                    self.expect_colon(tok.line)?;
+                    let (ty_name, ty_line) = self.expect_ident(tok.line)?;
+                    let ty = ValueType::from_name(&ty_name).ok_or(CompileError::UnknownType {
+                        line: ty_line,
+                        ty: ty_name,
+                    })?;
+                    if ty != ValueType::Fuel {
+                        return Err(CompileError::TypeMismatch {
+                            line: ty_line,
+                            case: Case::Nominative,
+                            expected: "Fuel",
+                            found: format!("{ty:?}"),
+                        });
+                    }
+                    if params.fuel_cap.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: tok.line,
+                            case: Case::Nominative,
+                        });
+                    }
+                    params.fuel_cap = Some((p, tok.line));
+                }
+                _ => {
+                    return Err(CompileError::Parse {
+                        line: tok.line,
+                        msg: format!("unexpected token {:?} in `def-fn {name}` header", tok.kind),
+                    });
+                }
+            }
+        }
+    }
+
+    fn parse_fn_block(
+        &mut self,
+        open_line: usize,
+    ) -> Result<(Vec<Decl>, Vec<Stmt>), CompileError> {
+        let mut local_decls = Vec::new();
+        let mut body = Vec::new();
+        loop {
+            self.skip_newlines();
+            match self.peek() {
+                Some(Token { kind: TokenKind::RBrace, .. }) => {
+                    self.bump();
+                    return Ok((local_decls, body));
+                }
+                None => {
+                    return Err(CompileError::Parse {
+                        line: open_line,
+                        msg: "unclosed `{` in `def-fn` body".into(),
+                    });
+                }
+                Some(Token { kind: TokenKind::Ident(w), .. }) => {
+                    if w == "cap" {
+                        let d = self.parse_decl(ResourceClass::Cap)?;
+                        return Err(CompileError::CapDeclInFn {
+                            line: d.line,
+                            name: d.name,
+                        });
+                    }
+                    if w == "live" {
+                        local_decls.push(self.parse_decl(ResourceClass::Live)?);
+                        continue;
+                    }
+                    if w == "raw" {
+                        local_decls.push(self.parse_decl(ResourceClass::Raw)?);
+                        continue;
+                    }
+                    if w == "pack" {
+                        local_decls.push(self.parse_decl(ResourceClass::Pack)?);
+                        continue;
+                    }
+                    body.push(self.parse_stmt()?);
+                }
+                _ => body.push(self.parse_stmt()?),
+            }
+        }
+    }
+
+    fn parse_block(&mut self, open_line: usize) -> Result<Vec<Stmt>, CompileError> {
+        let mut body = Vec::new();
+        loop {
+            self.skip_newlines();
+            match self.peek() {
+                Some(Token { kind: TokenKind::RBrace, .. }) => {
+                    self.bump();
+                    return Ok(body);
+                }
+                None => {
+                    return Err(CompileError::Parse {
+                        line: open_line,
+                        msg: "unclosed `{` block".into(),
+                    });
+                }
+                _ => body.push(self.parse_stmt()?),
+            }
+        }
+    }
+
+    fn parse_optional_else(&mut self) -> Result<Vec<Stmt>, CompileError> {
+        if matches!(
+            self.peek(),
+            Some(Token { kind: TokenKind::Ident(w), .. }) if w == "else"
+        ) {
+            let ew = self.bump().expect("else");
+            match self.bump() {
+                Some(Token { kind: TokenKind::LBrace, line }) => self.parse_block(line),
+                Some(tok) => Err(CompileError::Parse {
+                    line: tok.line,
+                    msg: format!("expected `{{` after `else`, got {:?}", tok.kind),
+                }),
+                None => Err(CompileError::Parse {
+                    line: ew.line,
+                    msg: "unexpected EOF after `else`".into(),
+                }),
+            }
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, CompileError> {
+        let stmt_line = self.peek().map(|t| t.line).unwrap_or(0);
+
+        if let Some(Token { kind: TokenKind::Ident(w), line }) = self.peek().cloned() {
+            if w == "abort" {
+                self.bump();
+                return Ok(Stmt::Abort { line });
+            }
+            if w == "break" {
+                self.bump();
+                return Ok(Stmt::Break { line });
+            }
+            if w == "if" {
+                self.bump();
+                // Check `if no <target>` vs `if <expr>`.
+                if matches!(
+                    self.peek(),
+                    Some(Token { kind: TokenKind::Ident(k), .. }) if k == "no"
+                ) {
+                    let no_tok = self.bump().expect("no");
+                    if matches!(
+                        self.peek(),
+                        Some(Token { kind: TokenKind::Ident(k), .. }) if k == "no"
+                    ) {
+                        return Err(CompileError::DoubleNegation { line: no_tok.line });
+                    }
+                    let (target, _) = self.expect_ident(no_tok.line)?;
+                    let open = self.bump().ok_or_else(|| CompileError::Parse {
+                        line: no_tok.line,
+                        msg: "expected `{` after `if no`".into(),
+                    })?;
+                    if open.kind != TokenKind::LBrace {
+                        return Err(CompileError::Parse {
+                            line: open.line,
+                            msg: format!("expected `{{`, got {:?}", open.kind),
+                        });
+                    }
+                    let then_body = self.parse_block(open.line)?;
+                    let else_body = self.parse_optional_else()?;
+                    return Ok(Stmt::IfNo {
+                        line,
+                        target,
+                        then_body,
+                        else_body,
+                    });
+                }
+
+                let cond = self.parse_expr()?;
+                let open = self.bump().ok_or_else(|| CompileError::Parse {
+                    line,
+                    msg: "expected `{` after `if` condition".into(),
+                })?;
+                if open.kind != TokenKind::LBrace {
+                    return Err(CompileError::Parse {
+                        line: open.line,
+                        msg: format!("expected `{{`, got {:?}", open.kind),
+                    });
+                }
+                let then_body = self.parse_block(open.line)?;
+                let else_body = self.parse_optional_else()?;
+                return Ok(Stmt::If {
+                    line,
+                    cond,
+                    then_body,
+                    else_body,
+                });
+            }
+        }
+
+        let mut verb: Option<String> = None;
+        let mut cases = CaseSlots::default();
+        let mut body = None;
+
+        while let Some(tok) = self.peek().cloned() {
+            match tok.kind {
+                TokenKind::Newline => {
+                    self.bump();
+                    break;
+                }
+                TokenKind::RBrace => break,
+                TokenKind::LBrace => {
+                    self.bump();
+                    body = Some(self.parse_block(tok.line)?);
+                    break;
+                }
+                TokenKind::Bang => {
+                    self.bump();
+                    let (id, l) = self.expect_ident(tok.line)?;
+                    if cases.accusative.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::Accusative,
+                        });
+                    }
+                    cases.accusative = Some(id);
+                    if matches!(self.peek(), Some(Token { kind: TokenKind::Dot, .. })) {
+                        self.bump();
+                        let (fld, _) = self.expect_ident(l)?;
+                        cases.accusative_field = Some(fld);
+                    }
+                }
+                TokenKind::At => {
+                    self.bump();
+                    let (id, l) = self.expect_ident(tok.line)?;
+                    if cases.vocative.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::Vocative,
+                        });
+                    }
+                    cases.vocative = Some(id);
+                }
+                TokenKind::Ident(ref w) if w == "of" => {
+                    self.bump();
+                    let expr = self.parse_expr()?;
+                    if cases.genitive.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: tok.line,
+                            case: Case::Genitive,
+                        });
+                    }
+                    cases.genitive = Some(expr);
+                }
+                TokenKind::Ident(ref w) if w == "from" => {
+                    self.bump();
+                    let expr = self.parse_expr()?;
+                    if cases.from.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: tok.line,
+                            case: Case::AblativeFrom,
+                        });
+                    }
+                    cases.from = Some(expr);
+                }
+                TokenKind::Ident(ref w) if w == "against" => {
+                    self.bump();
+                    let expr = self.parse_expr()?;
+                    if cases.against.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: tok.line,
+                            case: Case::AblativeAgainst,
+                        });
+                    }
+                    cases.against = Some(expr);
+                }
+                TokenKind::Ident(ref w) if w == "to" => {
+                    self.bump();
+                    let (id, l) = self.expect_ident(tok.line)?;
+                    if cases.dative.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::Dative,
+                        });
+                    }
+                    cases.dative = Some(id);
+                    if matches!(self.peek(), Some(Token { kind: TokenKind::Comma, .. })) {
+                        self.bump();
+                        let (id2, _) = self.expect_ident(l)?;
+                        cases.dative2 = Some(id2);
+                    }
+                }
+                TokenKind::Ident(ref w) if w == "via" => {
+                    self.bump();
+                    let (id, l) = self.expect_ident(tok.line)?;
+                    if cases.instrumental.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::Instrumental,
+                        });
+                    }
+                    cases.instrumental = Some(id);
+                }
+                TokenKind::Ident(ref w) if w == "in" => {
+                    self.bump();
+                    let (id, l) = self.expect_ident(tok.line)?;
+                    if cases.locative.is_some() {
+                        return Err(CompileError::DuplicateCase {
+                            line: l,
+                            case: Case::Locative,
+                        });
+                    }
+                    cases.locative = Some(id);
+                }
+                TokenKind::Ident(ref w) => {
+                    let is_call = matches!(
+                        self.peek_at(1),
+                        Some(Token { kind: TokenKind::LParen, .. })
+                    );
+                    if is_call || self.verbs.contains(w) {
+                        self.bump();
+                        if let Some(prev) = &verb {
+                            return Err(CompileError::MultipleVerbs {
+                                line: tok.line,
+                                first: prev.clone(),
+                                second: w.clone(),
+                            });
+                        }
+                        verb = Some(w.clone());
+                        if is_call {
+                            self.parse_paren_args_into(&mut cases, tok.line)?;
+                        }
+                    } else {
+                        self.bump();
+                        if cases.nominative.is_some() {
+                            return Err(CompileError::DuplicateCase {
+                                line: tok.line,
+                                case: Case::Nominative,
+                            });
+                        }
+                        cases.nominative = Some(w.clone());
+                    }
+                }
+                _ => {
+                    return Err(CompileError::Parse {
+                        line: tok.line,
+                        msg: format!("unexpected token {:?}", tok.kind),
+                    });
+                }
+            }
+        }
+
+        let v = verb.ok_or(CompileError::MissingVerb { line: stmt_line })?;
+        Ok(Stmt::VerbCall {
+            line: stmt_line,
+            verb: v,
+            cases: Box::new(cases),
+            body,
+        })
+    }
+
+    fn parse_paren_args_into(
+        &mut self,
+        cases: &mut CaseSlots,
+        call_line: usize,
+    ) -> Result<(), CompileError> {
+        let lp = self.bump().expect("(");
+        debug_assert_eq!(lp.kind, TokenKind::LParen);
+        let mut of_count = 0usize;
+
+        loop {
+            self.skip_newlines();
+            match self.peek().cloned() {
+                Some(Token { kind: TokenKind::RParen, .. }) => {
+                    self.bump();
+                    return Ok(());
+                }
+                None => {
+                    return Err(CompileError::Parse {
+                        line: call_line,
+                        msg: "unclosed `(` in call".into(),
+                    });
+                }
+                Some(tok) => {
+                    match tok.kind {
+                        TokenKind::Bang => {
+                            self.bump();
+                            let (id, l) = self.expect_ident(tok.line)?;
+                            if cases.accusative.is_some() {
+                                return Err(CompileError::DuplicateCase {
+                                    line: l,
+                                    case: Case::Accusative,
+                                });
+                            }
+                            cases.accusative = Some(id);
+                            if matches!(self.peek(), Some(Token { kind: TokenKind::Dot, .. })) {
+                                self.bump();
+                                let (fld, _) = self.expect_ident(l)?;
+                                cases.accusative_field = Some(fld);
+                            }
+                        }
+                        TokenKind::At => {
+                            self.bump();
+                            let (id, l) = self.expect_ident(tok.line)?;
+                            if cases.vocative.is_some() {
+                                return Err(CompileError::DuplicateCase {
+                                    line: l,
+                                    case: Case::Vocative,
+                                });
+                            }
+                            cases.vocative = Some(id);
+                        }
+                        TokenKind::Ident(ref w) if w == "of" => {
+                            self.bump();
+                            let expr = self.parse_expr()?;
+                            if of_count == 0 && cases.genitive.is_none() && cases.from.is_none() {
+                                cases.genitive = Some(expr);
+                            } else if of_count == 1 && cases.against.is_none() {
+                                // Multi-arg `diff(of a, of b)`: move first `of` into `from` and
+                                // place second `of` into `against`.
+                                if let Some(first) = cases.genitive.take() {
+                                    cases.from = Some(first);
+                                }
+                                cases.against = Some(expr);
+                            } else {
+                                return Err(CompileError::DuplicateCase {
+                                    line: tok.line,
+                                    case: Case::Genitive,
+                                });
+                            }
+                            of_count += 1;
+                        }
+                        TokenKind::Ident(ref w) if w == "from" => {
+                            self.bump();
+                            let expr = self.parse_expr()?;
+                            if cases.from.is_some() {
+                                return Err(CompileError::DuplicateCase {
+                                    line: tok.line,
+                                    case: Case::AblativeFrom,
+                                });
+                            }
+                            cases.from = Some(expr);
+                        }
+                        TokenKind::Ident(ref w) if w == "against" => {
+                            self.bump();
+                            let expr = self.parse_expr()?;
+                            if cases.against.is_some() {
+                                return Err(CompileError::DuplicateCase {
+                                    line: tok.line,
+                                    case: Case::AblativeAgainst,
+                                });
+                            }
+                            cases.against = Some(expr);
+                        }
+                        TokenKind::Ident(ref w) if w == "to" => {
+                            self.bump();
+                            let (id, l) = self.expect_ident(tok.line)?;
+                            if cases.dative.is_some() {
+                                return Err(CompileError::DuplicateCase {
+                                    line: l,
+                                    case: Case::Dative,
+                                });
+                            }
+                            cases.dative = Some(id);
+                        }
+                        TokenKind::Ident(ref w) if w == "via" => {
+                            self.bump();
+                            let (id, l) = self.expect_ident(tok.line)?;
+                            if cases.instrumental.is_some() {
+                                return Err(CompileError::DuplicateCase {
+                                    line: l,
+                                    case: Case::Instrumental,
+                                });
+                            }
+                            cases.instrumental = Some(id);
+                        }
+                        TokenKind::Ident(ref w) if w == "in" => {
+                            self.bump();
+                            let (id, l) = self.expect_ident(tok.line)?;
+                            if cases.locative.is_some() {
+                                return Err(CompileError::DuplicateCase {
+                                    line: l,
+                                    case: Case::Locative,
+                                });
+                            }
+                            cases.locative = Some(id);
+                        }
+                        TokenKind::Ident(w) => {
+                            self.bump();
+                            if cases.nominative.is_some() {
+                                return Err(CompileError::DuplicateCase {
+                                    line: tok.line,
+                                    case: Case::Nominative,
+                                });
+                            }
+                            cases.nominative = Some(w);
+                        }
+                        _ => {
+                            return Err(CompileError::Parse {
+                                line: tok.line,
+                                msg: format!("unexpected token {:?} in call args", tok.kind),
+                            });
+                        }
+                    }
+
+                    if matches!(self.peek(), Some(Token { kind: TokenKind::Comma, .. })) {
+                        self.bump();
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Recursive-Descent Expression Parser (Full Precedence) ----
+
+    fn parse_expr(&mut self) -> Result<Expr, CompileError> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_and()?;
+        while matches!(
+            self.peek(),
+            Some(Token { kind: TokenKind::Ident(w), .. }) if w == "or"
+        ) {
+            self.bump();
+            let rhs = self.parse_and()?;
+            lhs = Expr::BinOp {
+                op: BinOp::Or,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_cmp()?;
+        while matches!(
+            self.peek(),
+            Some(Token { kind: TokenKind::Ident(w), .. }) if w == "and"
+        ) {
+            self.bump();
+            let rhs = self.parse_cmp()?;
+            lhs = Expr::BinOp {
+                op: BinOp::And,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_bitor()?;
+        loop {
+            let op = match self.peek().map(|t| &t.kind) {
+                Some(TokenKind::EqEq) => BinOp::Eq,
+                Some(TokenKind::NotEq) => BinOp::Ne,
+                Some(TokenKind::Lt) => BinOp::Lt,
+                Some(TokenKind::Le) => BinOp::Le,
+                Some(TokenKind::Gt) => BinOp::Gt,
+                Some(TokenKind::Ge) => BinOp::Ge,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_bitor()?;
+            lhs = Expr::BinOp {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitor(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_bitxor()?;
+        while matches!(self.peek(), Some(Token { kind: TokenKind::Pipe, .. })) {
+            self.bump();
+            let rhs = self.parse_bitxor()?;
+            lhs = Expr::BinOp {
+                op: BinOp::BitOr,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_bitand()?;
+        while matches!(self.peek(), Some(Token { kind: TokenKind::Caret, .. })) {
+            self.bump();
+            let rhs = self.parse_bitand()?;
+            lhs = Expr::BinOp {
+                op: BinOp::BitXor,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_add()?;
+        while matches!(self.peek(), Some(Token { kind: TokenKind::Amp, .. })) {
+            self.bump();
+            let rhs = self.parse_add()?;
+            lhs = Expr::BinOp {
+                op: BinOp::BitAnd,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_add(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let op = match self.peek().map(|t| &t.kind) {
+                Some(TokenKind::Plus) => BinOp::Add,
+                Some(TokenKind::Minus) => BinOp::Sub,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_mul()?;
+            lhs = Expr::BinOp {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_primary()?;
+        loop {
+            let op = match self.peek().map(|t| &t.kind) {
+                Some(TokenKind::Star) => BinOp::Mul,
+                Some(TokenKind::Slash) => BinOp::Div,
+                Some(TokenKind::Percent) => BinOp::Rem,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_primary()?;
+            lhs = Expr::BinOp {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, CompileError> {
+        let tok = self.bump().ok_or_else(|| CompileError::Parse {
+            line: 0,
+            msg: "unexpected EOF in expression".into(),
+        })?;
+        match tok.kind {
+            TokenKind::Int(n) => Ok(Expr::Int(n)),
+            TokenKind::Str(b) => Ok(Expr::Str(b)),
+            TokenKind::LParen => {
+                let inner = self.parse_expr()?;
+                match self.bump() {
+                    Some(Token { kind: TokenKind::RParen, .. }) => Ok(inner),
+                    Some(t) => Err(CompileError::Parse {
+                        line: t.line,
+                        msg: format!("expected `)`, got {:?}", t.kind),
+                    }),
+                    None => Err(CompileError::Parse {
+                        line: tok.line,
+                        msg: "unclosed `(` in expression".into(),
+                    }),
+                }
+            }
+            TokenKind::Ident(name) => {
+                if matches!(self.peek(), Some(Token { kind: TokenKind::LParen, .. })) {
+                    let args = self.parse_expr_call_args(tok.line)?;
+                    Ok(Expr::Call {
+                        verb: name,
+                        args,
+                        line: tok.line,
+                    })
+                } else if matches!(self.peek(), Some(Token { kind: TokenKind::Dot, .. })) {
+                    self.bump();
+                    let (field, _) = self.expect_ident(tok.line)?;
+                    Ok(Expr::Field { base: name, field })
+                } else {
+                    Ok(Expr::Ident(name))
+                }
+            }
+            other => Err(CompileError::Parse {
+                line: tok.line,
+                msg: format!("unexpected token {other:?} in expression"),
+            }),
+        }
+    }
+
+    fn parse_expr_call_args(&mut self, call_line: usize) -> Result<Vec<RoleArg>, CompileError> {
+        let _lp = self.bump();
+        let mut args = Vec::new();
+
+        loop {
+            self.skip_newlines();
+            match self.peek().cloned() {
+                Some(Token { kind: TokenKind::RParen, .. }) => {
+                    self.bump();
+                    return Ok(args);
+                }
+                None => {
+                    return Err(CompileError::Parse {
+                        line: call_line,
+                        msg: "unclosed `(` in call expression".into(),
+                    });
+                }
+                Some(tok) => {
+                    let (case, expr) = match tok.kind {
+                        TokenKind::Bang => {
+                            self.bump();
+                            let (id, _) = self.expect_ident(tok.line)?;
+                            (Case::Accusative, Expr::Ident(id))
+                        }
+                        TokenKind::Ident(ref w) if w == "of" => {
+                            self.bump();
+                            (Case::Genitive, self.parse_expr()?)
+                        }
+                        TokenKind::Ident(ref w) if w == "from" => {
+                            self.bump();
+                            (Case::AblativeFrom, self.parse_expr()?)
+                        }
+                        TokenKind::Ident(ref w) if w == "against" => {
+                            self.bump();
+                            (Case::AblativeAgainst, self.parse_expr()?)
+                        }
+                        TokenKind::Ident(ref w) if w == "via" => {
+                            self.bump();
+                            let (id, _) = self.expect_ident(tok.line)?;
+                            (Case::Instrumental, Expr::Ident(id))
+                        }
+                        TokenKind::Ident(ref w) if w == "in" => {
+                            self.bump();
+                            let (id, _) = self.expect_ident(tok.line)?;
+                            (Case::Locative, Expr::Ident(id))
+                        }
+                        _ => (Case::Genitive, self.parse_expr()?),
+                    };
+                    args.push(RoleArg {
+                        case,
+                        expr,
+                        line: tok.line,
+                    });
+                    if matches!(self.peek(), Some(Token { kind: TokenKind::Comma, .. })) {
+                        self.bump();
+                    }
+                }
+            }
+        }
+    }
+}

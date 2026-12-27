@@ -1,0 +1,95 @@
+// elf_forge.kres — A standalone Linux x86-64 CLI tool written in Kres
+// that reads an arbitrary message file from argv[1], forges a standalone
+// executable Linux x86-64 ELF64 binary inside the 4 MiB arena that prints
+// that exact message, writes it to argv[2], marks it 0o755, and linearly
+// closes all file descriptors.
+//
+// Usage: elf_forge <input-msg-file> <output-elf64-path>
+
+cap args   : Args
+cap fs     : Fs
+cap arena  : Arena
+cap stdout : Stdout
+cap proc   : Process
+
+arg-count via args to argc
+if argc < 3 {
+    out-write of "usage: elf_forge <input> <output>\n" via stdout
+    seal-exit of 2 via proc
+}
+
+// Copy CLI argument paths safely into the NUL-terminated arena buffer
+arg-copy of 1 in arena via args to in_path
+arg-copy of 2 in arena via args to out_path
+
+// Read up to 4096 bytes from argv[1]
+alloc-slab in arena of 4096 to in_buf
+open-read of in_path via fs to in_fd
+read-fd !in_fd in arena of in_buf against 4096 via fs to msg_len
+close-fd !in_fd via fs
+
+// Forge ELF64 header (64B) + PT_LOAD R E (56B) + x86-64 code (41B) + message
+set-val of (161 + msg_len) to total_size
+alloc-slab in arena of total_size to elf
+
+// Zero the header + code region (161 bytes) — wait, arena BSS starts zeroed!
+// 1. ELF64 Header (64 bytes)
+store-u32 in arena from (elf + 0)  of 0x464C457F   // "\x7fELF"
+store-u32 in arena from (elf + 4)  of 0x00010102   // 64-bit, LE, v1, SysV
+store-u32 in arena from (elf + 16) of 0x003E0002   // ET_EXEC, EM_X86_64
+store-u32 in arena from (elf + 20) of 1            // EV_CURRENT
+store-u64 in arena from (elf + 24) of 0x00400078   // e_entry (_start)
+store-u64 in arena from (elf + 32) of 64           // e_phoff
+store-u32 in arena from (elf + 52) of 0x00380040   // e_ehsize=64, e_phentsize=56
+store-u32 in arena from (elf + 56) of 1            // e_phnum=1
+
+// 2. Program Header #0: PT_LOAD (PF_R | PF_X, single read-only exec segment)
+store-u32 in arena from (elf + 64)  of 1           // p_type = PT_LOAD
+store-u32 in arena from (elf + 68)  of 5           // p_flags = PF_R | PF_X
+store-u64 in arena from (elf + 72)  of 0           // p_offset
+store-u64 in arena from (elf + 80)  of 0x00400000  // p_vaddr
+store-u64 in arena from (elf + 88)  of 0x00400000  // p_paddr
+store-u64 in arena from (elf + 96)  of total_size  // p_filesz
+store-u64 in arena from (elf + 104) of total_size  // p_memsz
+store-u64 in arena from (elf + 112) of 0x1000      // p_align
+
+// 3. Machine code at file offset 120 (0x78), vaddr 0x00400078 (41 bytes)
+//    mov edi, 1
+store-u8  in arena from (elf + 120) of 0xBF
+store-u32 in arena from (elf + 121) of 1
+//    mov rsi, 0x004000A1 (message address = 0x400000 + 161)
+store-u8  in arena from (elf + 125) of 0x48
+store-u8  in arena from (elf + 126) of 0xBE
+store-u64 in arena from (elf + 127) of 0x004000A1
+//    mov rdx, msg_len
+store-u8  in arena from (elf + 135) of 0x48
+store-u8  in arena from (elf + 136) of 0xBA
+store-u64 in arena from (elf + 137) of msg_len
+//    mov eax, 1 (SYS_write)
+store-u8  in arena from (elf + 145) of 0xB8
+store-u32 in arena from (elf + 146) of 1
+//    syscall
+store-u8  in arena from (elf + 150) of 0x0F
+store-u8  in arena from (elf + 151) of 0x05
+//    xor edi, edi
+store-u8  in arena from (elf + 152) of 0x31
+store-u8  in arena from (elf + 153) of 0xFF
+//    mov eax, 231 (SYS_exit_group)
+store-u8  in arena from (elf + 154) of 0xB8
+store-u32 in arena from (elf + 155) of 231
+//    syscall
+store-u8  in arena from (elf + 159) of 0x0F
+store-u8  in arena from (elf + 160) of 0x05
+
+// 4. Copy the message bytes read from argv[1] into offset 161
+set-val of (elf + 161) to msg_dst
+mem-copy in arena !msg_dst from in_buf against msg_len
+
+// 5. Write forged ELF64 binary to argv[2], chmod 0o755, and close fd linearly
+open-create of out_path via fs to out_fd
+write-fd !out_fd in arena of elf against total_size via fs to written
+chmod-fd !out_fd of 0o755 via fs
+close-fd !out_fd via fs
+
+out-write of "forged_bytes=" via stdout
+out-num of written via stdout

@@ -1,0 +1,13 @@
+[package]
+name = "kres-lang"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "kresc"
+path = "src/main.rs"
+
+[dependencies]
+kres-arena = { path = "../kres-arena" }
+kres-env = { path = "../kres-env" }
+kres-wal = { path = "../kres-wal" }
