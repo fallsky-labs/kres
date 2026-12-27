@@ -67,6 +67,12 @@ fn format_expr(expr: &IrExpr, in_replay_closure: bool) -> Result<String, Compile
                 BinOp::BitAnd => format!("({l} & {r})"),
                 BinOp::BitOr => format!("({l} | {r})"),
                 BinOp::BitXor => format!("({l} ^ {r})"),
+                BinOp::Shl => format!(
+                    "({l}).checked_shl(u32::try_from({r}).unwrap_or(64)).ok_or(RoutineError::MathOverflow)?"
+                ),
+                BinOp::Shr => format!(
+                    "({l}).checked_shr(u32::try_from({r}).unwrap_or(64)).ok_or(RoutineError::MathOverflow)?"
+                ),
                 BinOp::Eq => format!("u64::from(({l}) == ({r}))"),
                 BinOp::Ne => format!("u64::from(({l}) != ({r}))"),
                 BinOp::Lt => format!("u64::from(({l}) < ({r}))"),
@@ -505,6 +511,16 @@ fn emit_stmts(
                     "RoutineError::MathOverflow"
                 };
                 writeln!(out, "{pad}{t} = {t}.{method}({r}).ok_or({err})?;").unwrap();
+            }
+            IrStmt::RolU32 { target, shift } => {
+                let t = ident_to_rust(target);
+                let s = format_expr(shift, in_replay_closure)?;
+                writeln!(out, "{pad}{t} = ({t} as u32).rotate_left(({s}) as u32) as u64;").unwrap();
+            }
+            IrStmt::AddU32 { target, rhs } => {
+                let t = ident_to_rust(target);
+                let r = format_expr(rhs, in_replay_closure)?;
+                writeln!(out, "{pad}{t} = ({t} as u32).wrapping_add(({r}) as u32) as u64;").unwrap();
             }
             IrStmt::Diff {
                 lhs,

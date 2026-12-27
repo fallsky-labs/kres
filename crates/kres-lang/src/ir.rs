@@ -144,6 +144,14 @@ pub enum IrStmt {
         target: String,
         rhs: IrExpr,
     },
+    RolU32 {
+        target: String,
+        shift: IrExpr,
+    },
+    AddU32 {
+        target: String,
+        rhs: IrExpr,
+    },
     Diff {
         lhs: IrExpr,
         rhs: IrExpr,

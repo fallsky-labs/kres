@@ -690,6 +690,8 @@ impl Checker {
                     | BinOp::BitAnd
                     | BinOp::BitOr
                     | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr
                     | BinOp::Eq
                     | BinOp::Ne
                     | BinOp::Lt
@@ -2387,6 +2389,50 @@ impl Checker {
                 };
                 Ok(IrStmt::AssignBinOp {
                     op,
+                    target: target.to_string(),
+                    rhs,
+                })
+            }
+            "rol-u32" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Genitive])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(target, line, Case::Accusative, ValueType::U64, false, false)?;
+                let (shift, st) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if st != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{st:?}"),
+                    });
+                }
+                Ok(IrStmt::RolU32 {
+                    target: target.to_string(),
+                    shift,
+                })
+            }
+            "add-u32" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Genitive])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(target, line, Case::Accusative, ValueType::U64, false, false)?;
+                let (rhs, rt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if rt != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{rt:?}"),
+                    });
+                }
+                Ok(IrStmt::AddU32 {
                     target: target.to_string(),
                     rhs,
                 })

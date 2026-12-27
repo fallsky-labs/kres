@@ -154,6 +154,8 @@ pub enum BinOp {
     BitAnd,
     BitOr,
     BitXor,
+    Shl,
+    Shr,
     Eq,
     Ne,
     Lt,

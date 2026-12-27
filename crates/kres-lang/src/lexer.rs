@@ -28,6 +28,8 @@ pub enum TokenKind {
     Le,
     Gt,
     Ge,
+    Shl,
+    Shr,
     Newline,
     Int(u64),
     Float(u64), // IEEE-754 f64 bit pattern (`to_bits()`)
@@ -77,8 +79,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                 out.push(Token { kind: TokenKind::FatArrow, line });
                 i += 2;
             }
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'<' => {
+                out.push(Token { kind: TokenKind::Shl, line });
+                i += 2;
+            }
             b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
                 out.push(Token { kind: TokenKind::Le, line });
+                i += 2;
+            }
+            b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                out.push(Token { kind: TokenKind::Shr, line });
                 i += 2;
             }
             b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {

@@ -28,149 +28,149 @@ looping fuel of 65536 {
 
     looping fuel of 10 {
         // Col 0: (x0, x4, x8, x12)
-        set-val of ((x0 + x4) & 0xFFFFFFFF) to x0
-        set-val of (x12 ^ x0) to t
-        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x12
-        set-val of ((x8 + x12) & 0xFFFFFFFF) to x8
-        set-val of (x4 ^ x8) to t
-        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x4
-        set-val of ((x0 + x4) & 0xFFFFFFFF) to x0
-        set-val of (x12 ^ x0) to t
-        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x12
-        set-val of ((x8 + x12) & 0xFFFFFFFF) to x8
-        set-val of (x4 ^ x8) to t
-        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x4
+        add-u32 !x0 of x4
+        set-val of (x12 ^ x0) to x12
+        rol-u32 !x12 of 16
+        add-u32 !x8 of x12
+        set-val of (x4 ^ x8) to x4
+        rol-u32 !x4 of 12
+        add-u32 !x0 of x4
+        set-val of (x12 ^ x0) to x12
+        rol-u32 !x12 of 8
+        add-u32 !x8 of x12
+        set-val of (x4 ^ x8) to x4
+        rol-u32 !x4 of 7
 
         // Col 1: (x1, x5, x9, x13)
-        set-val of ((x1 + x5) & 0xFFFFFFFF) to x1
-        set-val of (x13 ^ x1) to t
-        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x13
-        set-val of ((x9 + x13) & 0xFFFFFFFF) to x9
-        set-val of (x5 ^ x9) to t
-        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x5
-        set-val of ((x1 + x5) & 0xFFFFFFFF) to x1
-        set-val of (x13 ^ x1) to t
-        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x13
-        set-val of ((x9 + x13) & 0xFFFFFFFF) to x9
-        set-val of (x5 ^ x9) to t
-        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x5
+        add-u32 !x1 of x5
+        set-val of (x13 ^ x1) to x13
+        rol-u32 !x13 of 16
+        add-u32 !x9 of x13
+        set-val of (x5 ^ x9) to x5
+        rol-u32 !x5 of 12
+        add-u32 !x1 of x5
+        set-val of (x13 ^ x1) to x13
+        rol-u32 !x13 of 8
+        add-u32 !x9 of x13
+        set-val of (x5 ^ x9) to x5
+        rol-u32 !x5 of 7
 
         // Col 2: (x2, x6, x10, x14)
-        set-val of ((x2 + x6) & 0xFFFFFFFF) to x2
-        set-val of (x14 ^ x2) to t
-        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x14
-        set-val of ((x10 + x14) & 0xFFFFFFFF) to x10
-        set-val of (x6 ^ x10) to t
-        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x6
-        set-val of ((x2 + x6) & 0xFFFFFFFF) to x2
-        set-val of (x14 ^ x2) to t
-        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x14
-        set-val of ((x10 + x14) & 0xFFFFFFFF) to x10
-        set-val of (x6 ^ x10) to t
-        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x6
+        add-u32 !x2 of x6
+        set-val of (x14 ^ x2) to x14
+        rol-u32 !x14 of 16
+        add-u32 !x10 of x14
+        set-val of (x6 ^ x10) to x6
+        rol-u32 !x6 of 12
+        add-u32 !x2 of x6
+        set-val of (x14 ^ x2) to x14
+        rol-u32 !x14 of 8
+        add-u32 !x10 of x14
+        set-val of (x6 ^ x10) to x6
+        rol-u32 !x6 of 7
 
         // Col 3: (x3, x7, x11, x15)
-        set-val of ((x3 + x7) & 0xFFFFFFFF) to x3
-        set-val of (x15 ^ x3) to t
-        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x15
-        set-val of ((x11 + x15) & 0xFFFFFFFF) to x11
-        set-val of (x7 ^ x11) to t
-        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x7
-        set-val of ((x3 + x7) & 0xFFFFFFFF) to x3
-        set-val of (x15 ^ x3) to t
-        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x15
-        set-val of ((x11 + x15) & 0xFFFFFFFF) to x11
-        set-val of (x7 ^ x11) to t
-        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x7
+        add-u32 !x3 of x7
+        set-val of (x15 ^ x3) to x15
+        rol-u32 !x15 of 16
+        add-u32 !x11 of x15
+        set-val of (x7 ^ x11) to x7
+        rol-u32 !x7 of 12
+        add-u32 !x3 of x7
+        set-val of (x15 ^ x3) to x15
+        rol-u32 !x15 of 8
+        add-u32 !x11 of x15
+        set-val of (x7 ^ x11) to x7
+        rol-u32 !x7 of 7
 
         // Diag 0: (x0, x5, x10, x15)
-        set-val of ((x0 + x5) & 0xFFFFFFFF) to x0
-        set-val of (x15 ^ x0) to t
-        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x15
-        set-val of ((x10 + x15) & 0xFFFFFFFF) to x10
-        set-val of (x5 ^ x10) to t
-        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x5
-        set-val of ((x0 + x5) & 0xFFFFFFFF) to x0
-        set-val of (x15 ^ x0) to t
-        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x15
-        set-val of ((x10 + x15) & 0xFFFFFFFF) to x10
-        set-val of (x5 ^ x10) to t
-        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x5
+        add-u32 !x0 of x5
+        set-val of (x15 ^ x0) to x15
+        rol-u32 !x15 of 16
+        add-u32 !x10 of x15
+        set-val of (x5 ^ x10) to x5
+        rol-u32 !x5 of 12
+        add-u32 !x0 of x5
+        set-val of (x15 ^ x0) to x15
+        rol-u32 !x15 of 8
+        add-u32 !x10 of x15
+        set-val of (x5 ^ x10) to x5
+        rol-u32 !x5 of 7
 
         // Diag 1: (x1, x6, x11, x12)
-        set-val of ((x1 + x6) & 0xFFFFFFFF) to x1
-        set-val of (x12 ^ x1) to t
-        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x12
-        set-val of ((x11 + x12) & 0xFFFFFFFF) to x11
-        set-val of (x6 ^ x11) to t
-        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x6
-        set-val of ((x1 + x6) & 0xFFFFFFFF) to x1
-        set-val of (x12 ^ x1) to t
-        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x12
-        set-val of ((x11 + x12) & 0xFFFFFFFF) to x11
-        set-val of (x6 ^ x11) to t
-        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x6
+        add-u32 !x1 of x6
+        set-val of (x12 ^ x1) to x12
+        rol-u32 !x12 of 16
+        add-u32 !x11 of x12
+        set-val of (x6 ^ x11) to x6
+        rol-u32 !x6 of 12
+        add-u32 !x1 of x6
+        set-val of (x12 ^ x1) to x12
+        rol-u32 !x12 of 8
+        add-u32 !x11 of x12
+        set-val of (x6 ^ x11) to x6
+        rol-u32 !x6 of 7
 
         // Diag 2: (x2, x7, x8, x13)
-        set-val of ((x2 + x7) & 0xFFFFFFFF) to x2
-        set-val of (x13 ^ x2) to t
-        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x13
-        set-val of ((x8 + x13) & 0xFFFFFFFF) to x8
-        set-val of (x7 ^ x8) to t
-        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x7
-        set-val of ((x2 + x7) & 0xFFFFFFFF) to x2
-        set-val of (x13 ^ x2) to t
-        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x13
-        set-val of ((x8 + x13) & 0xFFFFFFFF) to x8
-        set-val of (x7 ^ x8) to t
-        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x7
+        add-u32 !x2 of x7
+        set-val of (x13 ^ x2) to x13
+        rol-u32 !x13 of 16
+        add-u32 !x8 of x13
+        set-val of (x7 ^ x8) to x7
+        rol-u32 !x7 of 12
+        add-u32 !x2 of x7
+        set-val of (x13 ^ x2) to x13
+        rol-u32 !x13 of 8
+        add-u32 !x8 of x13
+        set-val of (x7 ^ x8) to x7
+        rol-u32 !x7 of 7
 
         // Diag 3: (x3, x4, x9, x14)
-        set-val of ((x3 + x4) & 0xFFFFFFFF) to x3
-        set-val of (x14 ^ x3) to t
-        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x14
-        set-val of ((x9 + x14) & 0xFFFFFFFF) to x9
-        set-val of (x4 ^ x9) to t
-        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x4
-        set-val of ((x3 + x4) & 0xFFFFFFFF) to x3
-        set-val of (x14 ^ x3) to t
-        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x14
-        set-val of ((x9 + x14) & 0xFFFFFFFF) to x9
-        set-val of (x4 ^ x9) to t
-        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x4
+        add-u32 !x3 of x4
+        set-val of (x14 ^ x3) to x14
+        rol-u32 !x14 of 16
+        add-u32 !x9 of x14
+        set-val of (x4 ^ x9) to x4
+        rol-u32 !x4 of 12
+        add-u32 !x3 of x4
+        set-val of (x14 ^ x3) to x14
+        rol-u32 !x14 of 8
+        add-u32 !x9 of x14
+        set-val of (x4 ^ x9) to x4
+        rol-u32 !x4 of 7
     }
 
-    set-val of ((x0  + 0x61707865) & 0xFFFFFFFF) to w
+    set-val of x0 to w; add-u32 !w of 0x61707865
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x1  + 0x3320646e) & 0xFFFFFFFF) to w
+    set-val of x1 to w; add-u32 !w of 0x3320646e
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x2  + 0x79622d32) & 0xFFFFFFFF) to w
+    set-val of x2 to w; add-u32 !w of 0x79622d32
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x3  + 0x6b206574) & 0xFFFFFFFF) to w
+    set-val of x3 to w; add-u32 !w of 0x6b206574
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x4  + 0x03020100) & 0xFFFFFFFF) to w
+    set-val of x4 to w; add-u32 !w of 0x03020100
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x5  + 0x07060504) & 0xFFFFFFFF) to w
+    set-val of x5 to w; add-u32 !w of 0x07060504
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x6  + 0x0b0a0908) & 0xFFFFFFFF) to w
+    set-val of x6 to w; add-u32 !w of 0x0b0a0908
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x7  + 0x0f0e0d0c) & 0xFFFFFFFF) to w
+    set-val of x7 to w; add-u32 !w of 0x0f0e0d0c
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x8  + 0x13121110) & 0xFFFFFFFF) to w
+    set-val of x8 to w; add-u32 !w of 0x13121110
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x9  + 0x17161514) & 0xFFFFFFFF) to w
+    set-val of x9 to w; add-u32 !w of 0x17161514
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x10 + 0x1b1a1918) & 0xFFFFFFFF) to w
+    set-val of x10 to w; add-u32 !w of 0x1b1a1918
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x11 + 0x1f1e1d1c) & 0xFFFFFFFF) to w
+    set-val of x11 to w; add-u32 !w of 0x1f1e1d1c
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x12 + ctr)        & 0xFFFFFFFF) to w
+    set-val of x12 to w; add-u32 !w of ctr
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x13 + 0x00000000) & 0xFFFFFFFF) to w
+    set-val of x13 to w; add-u32 !w of 0x00000000
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x14 + 0x4a000000) & 0xFFFFFFFF) to w
+    set-val of x14 to w; add-u32 !w of 0x4a000000
     set-val of ((checksum ^ w) + w) to checksum
-    set-val of ((x15 + 0x00000000) & 0xFFFFFFFF) to w
+    set-val of x15 to w; add-u32 !w of 0x00000000
     set-val of ((checksum ^ w) + w) to checksum
 
     add-val !ctr of 1

@@ -3609,4 +3609,280 @@ seal-exit of 42 via proc
             .is_empty());
         assert!(server.should_exit());
     }
+
+    #[test]
+    fn shifts_rol_u32_and_add_u32_on_x64_arm64_and_rust() {
+        let src = r#"
+cap stdout : Stdout
+cap proc   : Process
+cap fuel   : Fuel
+
+set-fuel !fuel of 100
+
+// Shift precedence: `+` binds tighter than `<<`/`>>`, which bind tighter than `&`/`^`/`|`.
+set-val of (1 << 4) to s1
+set-val of (0xFF00 >> 8) to s2
+set-val of (1 << 2 + 1) to s3       // 1 << 3 = 8
+set-val of 3 to sh
+set-val of (5 << sh) to s4          // 40
+set-val of (160 >> sh) to s5        // 20
+set-val of (1 << 0) to s6           // 1
+set-val of (0x8000000000000000 >> 63) to s7 // 1
+
+// rol-u32 (constant, 0, 32, and dynamic) + zero-extension of upper 32 bits.
+set-val of 0x1000000012345678 to r1
+rol-u32 !r1 of 16                   // 0x56781234
+set-val of 0x10000000AABBCCDD to r0
+rol-u32 !r0 of 0                    // 0xAABBCCDD (zero-extended)
+set-val of 0x10000000AABBCCDD to r32
+rol-u32 !r32 of 32                  // 0xAABBCCDD (zero-extended)
+set-val of 0x12345678 to rd
+set-val of 8 to k
+rol-u32 !rd of k                    // 0x34567812
+
+// Wrapping add-u32 without overflow trap + zero-extension.
+set-val of 0xFFFFFFFF to w1
+add-u32 !w1 of 1                    // 0
+set-val of 0x10000000FFFFFFF0 to w2
+set-val of 0x20 to d2
+add-u32 !w2 of d2                   // 0x10
+
+// Leaf-loop cached path for rol-u32 and add-u32.
+set-val of 0x11111111 to a
+set-val of 0x01020304 to b
+set-val of 0x9b8d6f43 to c
+set-val of 0x01234567 to d
+looping fuel of 1 {
+    add-u32 !a of b
+    set-val of (d ^ a) to d
+    rol-u32 !d of 16
+    add-u32 !c of d
+    set-val of (b ^ c) to b
+    rol-u32 !b of 12
+    add-u32 !a of b
+    set-val of (d ^ a) to d
+    rol-u32 !d of 8
+    add-u32 !c of d
+    set-val of (b ^ c) to b
+    rol-u32 !b of 7
+}
+
+out-num of s1 via stdout
+out-num of s2 via stdout
+out-num of s3 via stdout
+out-num of s4 via stdout
+out-num of s5 via stdout
+out-num of s6 via stdout
+out-num of s7 via stdout
+out-num of r1 via stdout
+out-num of r0 via stdout
+out-num of r32 via stdout
+out-num of rd via stdout
+out-num of w1 via stdout
+out-num of w2 via stdout
+out-num of a via stdout
+out-num of b via stdout
+out-num of c via stdout
+out-num of d via stdout
+seal-exit of 0 via proc
+"#;
+        let expected = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            16,
+            255,
+            8,
+            40,
+            20,
+            1,
+            1,
+            0x5678_1234u64,
+            0xAABB_CCDDu64,
+            0xAABB_CCDDu64,
+            0x3456_7812u64,
+            0,
+            0x10,
+            0xea2a_92f4u64,
+            0xcb1c_f8ceu64,
+            0x4581_472eu64,
+            0x5881_c4bbu64,
+        );
+
+        let elf_x64 = compile_to_elf64(src).expect("compile x64");
+        let (code, out, err) = run_elf("shifts_arx_x64", &elf_x64);
+        assert_eq!(code, 0, "x64 stderr={err}");
+        assert_eq!(out, expected);
+
+        let elf_arm64 = compile_to_arm64_elf64(src).expect("compile arm64");
+        if let Some((acode, aout, aerr)) = run_arm64_qemu("shifts_arx_arm64", &elf_arm64, &[]) {
+            assert_eq!(acode, 0, "arm64 stderr={aerr}");
+            assert_eq!(aout, expected);
+        }
+
+        let rs_src = compile_to_rust(
+            "run_arx",
+            r#"
+raw a : U64
+raw b : U64
+raw c : U64
+raw d : U64
+set-val of (1 << 4) to s1
+set-val of (0xFF00 >> 8) to s2
+set-val of s1 to a
+set-val of s2 to b
+add-u32 !a of b
+rol-u32 !a of 16
+"#,
+        )
+        .expect("emit rust");
+        assert!(rs_src.contains("checked_shl"), "rs={rs_src}");
+        assert!(rs_src.contains("checked_shr"), "rs={rs_src}");
+        assert!(rs_src.contains("rotate_left"), "rs={rs_src}");
+        assert!(rs_src.contains("wrapping_add"), "rs={rs_src}");
+    }
+
+    #[test]
+    fn shifts_trap_101_on_ge_64() {
+        let cases = [
+            "cap proc : Process\nset-val of (1 << 64) to x\nseal-exit of 0 via proc\n",
+            "cap proc : Process\nset-val of (1 >> 64) to x\nseal-exit of 0 via proc\n",
+            "cap proc : Process\nset-val of 64 to s\nset-val of (1 << s) to x\nseal-exit of 0 via proc\n",
+            "cap proc : Process\nset-val of 65 to s\nset-val of (1 >> s) to x\nseal-exit of 0 via proc\n",
+        ];
+        for (i, src) in cases.iter().enumerate() {
+            let elf_x64 = compile_to_elf64(src).expect("compile x64");
+            let (code, _, _) = run_elf(&format!("shift_trap_{i}_x64"), &elf_x64);
+            assert_eq!(code, 101, "x64 case {i} must trap 101");
+
+            let elf_arm64 = compile_to_arm64_elf64(src).expect("compile arm64");
+            if let Some((acode, _, _)) =
+                run_arm64_qemu(&format!("shift_trap_{i}_arm64"), &elf_arm64, &[])
+            {
+                assert_eq!(acode, 101, "arm64 case {i} must trap 101");
+            }
+        }
+    }
+
+    #[test]
+    fn stage3_compiles_shifts_rol_u32_add_u32_and_chacha() {
+        let selfhost_src = include_str!("../../../selfhost/kresc.kres");
+        let s1 = compile_to_elf64(selfhost_src).expect("stage1");
+        let s1_path = std::env::temp_dir().join("kres_s1_arx_test");
+        let s2_path = std::env::temp_dir().join("kres_s2_arx_test");
+        let sh_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../selfhost/kresc.kres");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&s1_path, &s1).expect("write s1");
+            std::fs::set_permissions(&s1_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod s1");
+        }
+        let st = std::process::Command::new(&s1_path)
+            .arg(&sh_path)
+            .arg(&s2_path)
+            .status()
+            .expect("run s1");
+        assert!(st.success(), "stage2 build failed");
+
+        let chacha_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/suite/chacha.kres");
+        let chacha_bin = std::env::temp_dir().join("kres_chacha_s2_test");
+        let st2 = std::process::Command::new(&s2_path)
+            .arg(&chacha_path)
+            .arg(&chacha_bin)
+            .status()
+            .expect("s2 compile chacha");
+        assert!(st2.success(), "stage2 failed compiling chacha.kres");
+        let out = std::process::Command::new(&chacha_bin)
+            .output()
+            .expect("run chacha");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2252289454800938");
+
+        let shift_src = r#"
+cap stdout : Stdout
+cap proc   : Process
+set-val of (1 << 4) to a
+set-val of (0xFF00 >> 8) to b
+set-val of 3 to sh
+set-val of (5 << sh) to c
+set-val of (160 >> sh) to d
+out-num of (a + b + c + d) via stdout
+seal-exit of 0 via proc
+"#;
+        let shift_kres = std::env::temp_dir().join("kres_shift_s2_test.kres");
+        let shift_bin = std::env::temp_dir().join("kres_shift_s2_test");
+        std::fs::write(&shift_kres, shift_src).expect("write shift_kres");
+        let st3 = std::process::Command::new(&s2_path)
+            .arg(&shift_kres)
+            .arg(&shift_bin)
+            .status()
+            .expect("s2 compile shift");
+        assert!(st3.success());
+        let sout = std::process::Command::new(&shift_bin)
+            .output()
+            .expect("run shift");
+        assert!(sout.status.success());
+        assert_eq!(String::from_utf8_lossy(&sout.stdout).trim(), "331");
+
+        let _ = std::fs::remove_file(&s1_path);
+        let _ = std::fs::remove_file(&s2_path);
+        let _ = std::fs::remove_file(&chacha_bin);
+        let _ = std::fs::remove_file(&shift_kres);
+        let _ = std::fs::remove_file(&shift_bin);
+    }
+
+    #[test]
+    fn f64_xmm_cached_leaf_loop_mandel_and_trap_101() {
+        let mandel_src = include_str!("../../../bench/suite/mandel.kres");
+        let elf = compile_to_elf64(mandel_src).expect("compile mandel");
+        let (code, out, err) = run_elf("mandel_xmm_cached", &elf);
+        assert_eq!(code, 0, "stderr={err}");
+        assert_eq!(out.trim(), "5509521");
+
+        // Verify I-5 NaN/±Inf trap 101 stays intact inside XMM-cached leaf loop.
+        let trap_src = r#"
+cap proc : Process
+cap fuel : Fuel
+set-fuel !fuel of 100
+set-f64 of 1.0 to x
+set-f64 of 0.0 to z
+looping fuel of 10 {
+    set-f64 of (x / z) to y
+    set-f64 of (x + y) to x
+}
+seal-exit of 0 via proc
+"#;
+        let t_elf = compile_to_elf64(trap_src).expect("compile trap");
+        let (tcode, _, _) = run_elf("f64_xmm_loop_div0_trap", &t_elf);
+        assert_eq!(tcode, 101, "div0 inside XMM-cached leaf loop must trap 101");
+
+        let ovf_src = r#"
+cap proc : Process
+cap fuel : Fuel
+set-fuel !fuel of 100
+set-f64 of 1000000000000000000000000000000.0 to x
+looping fuel of 20 {
+    set-f64 of (x * x) to x
+}
+seal-exit of 0 via proc
+"#;
+        let o_elf = compile_to_elf64(ovf_src).expect("compile ovf");
+        let (ocode, _, _) = run_elf("f64_xmm_loop_inf_trap", &o_elf);
+        assert_eq!(ocode, 101, "±Inf overflow inside XMM-cached leaf loop must trap 101");
+
+        // Verify `1.0 / (big * big)` traps 101 even though IEEE-754 `1.0 / +Inf == 0.0`.
+        let div_inf_src = r#"
+cap proc : Process
+cap fuel : Fuel
+set-fuel !fuel of 100
+set-f64 of 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0 to big
+looping fuel of 2 {
+    set-f64 of (1.0 / (big * big)) to r
+}
+seal-exit of 0 via proc
+"#;
+        let di_elf = compile_to_elf64(div_inf_src).expect("compile div_inf");
+        let (dicode, _, _) = run_elf("f64_xmm_loop_div_inf_trap", &di_elf);
+        assert_eq!(dicode, 101, "1.0 / (big * big) must trap 101, not silently produce 0.0");
+    }
 }

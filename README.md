@@ -37,18 +37,18 @@ sha256sum /tmp/stage2_kresc /tmp/stage3_kresc
 
 ## 4-Workload Benchmark Suite (`bench/` & `bench/suite/`)
 
-12 interleaved, shuffled runs per workload; bit-for-bit identical stdout verified across every compiler (`kresc`, `stage3_kresc`, `gcc 16.2 -O3`, `clang 23.1 -O3`, `rustc 1.100 -O`, `blood 0.0.22 --release`):
+12 interleaved, shuffled runs per workload (median runtime); bit-for-bit identical stdout verified across every compiler (`kresc`, `stage3_kresc`, `gcc 16.2 -O3`, `clang 23.1 -O3`, `rustc 1.100 -O`, `blood 0.0.22 --release`):
 
-| Workload | Kres (`kresc` / `stage3`) | `gcc -O3` | `clang -O3` | `rustc -O` | `blood --release` | Kres Cold Compile | Kres Size (static) |
+| Workload | Kres (`kresc` / `stage3`) | `gcc -O3` | `clang -O3` | `rustc -O` | `blood --release` | Kres Cold Compile (`kresc` / `stage3`) | Kres Size (static) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`scan`** (2 MiB I/O + hash) | **11.60 ms** / 11.80 ms | 12.67 ms | 13.39 ms | 14.59 ms | 11.91 ms | **0.78 ms** | **4,333 B** |
-| **`sieve`** (Primes to 2M) | 11.95 ms / 14.30 ms | **5.96 ms** | 6.13 ms | 7.00 ms | 6.87 ms | **0.71 ms** | **4,286 B** |
-| **`chacha`** (4 MiB ChaCha20) | 26.04 ms / 26.27 ms | 8.33 ms | 8.24 ms | 9.38 ms | **7.95 ms** | **1.69 ms** | **8,382 B** |
-| **`mandel`** (`F64` 512×512) | 58.34 ms *(host)* | **14.17 ms** | 14.25 ms | 14.46 ms | 14.65 ms | **1.22 ms** | **4,286 B** |
+| **`scan`** (2 MiB I/O + hash) | 9.62 ms / **8.99 ms** | 10.03 ms | 9.64 ms | 10.07 ms | 11.16 ms | 1.88 ms / **1.05 ms** | **4,333 B** / 4,340 B |
+| **`sieve`** (Primes to 2M) | 13.95 ms / 14.30 ms | 6.52 ms | **6.36 ms** | 7.48 ms | 7.47 ms | 1.79 ms / **1.02 ms** | **4,286 B** / 4,291 B |
+| **`chacha`** (4 MiB ChaCha20) | 12.33 ms / 14.29 ms | 8.51 ms | 8.92 ms | 8.67 ms | **7.68 ms** | **1.94 ms** / 2.18 ms | **4,286 B** / 8,387 B |
+| **`mandel`** (`F64` 512×512) | 19.13 ms *(host)* | 14.24 ms | 13.65 ms | 13.56 ms | **13.49 ms** | **2.94 ms** | **4,286 B** |
 
-- **Compile speed:** Kres compiles **35×–75× faster** than `gcc`/`clang -O3`, **50×–90× faster** than `rustc -O`, and **550×–1,160× faster** than `blood --release`.
+- **Compile speed:** Kres (`kresc` / `stage3`) compiles **15×–55× faster** than `gcc -O3`, **16×–63× faster** than `clang -O3`, **30×–84× faster** than `rustc -O`, and **220×–560× faster** than `blood --release`.
 - **Binary size:** **4.3–8.4 KB** static zero-libc vs. stripped C (`14.5 KB`), Blood (`120–151 KB`), and stripped Rust (`338–343 KB`).
-- **Compute trade-off:** Kres beats all four on serial I/O + hash (`scan`) while trailing GCC/LLVM `-O3` by 2.0×–4.1× on heavy register-bound loops (`sieve`, `chacha`, fail-closed `F64` `mandel`) where Kres currently runs single-pass without full register allocation, native `rol`/`shr`, or SIMD auto-vectorization.
+- **Compute trade-off:** With native `<<`/`>>`, 1-cycle `rol-u32`/`add-u32` (`chacha`: **26.04 → 12.33 ms**, **2.11× faster**, half the binary size), and `F64` XMM register caching (`xmm4..xmm11` + constant hoisting `xmm12..xmm15`, `mandel`: **58.34 → 19.13 ms**, **3.05× faster** with 100% fail-closed I-5 `NaN`/`±Inf` trap **101**), Kres beats all four on serial I/O + hash (`scan`) and sits within **1.34×–2.14×** of GCC/LLVM `-O3` on heavy register-bound loops without full graph-coloring register allocation or SIMD auto-vectorization.
 
 ## Tooling & Ecosystem
 

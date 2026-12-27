@@ -37,6 +37,8 @@ pub const BUILTIN_VERBS: &[&str] = &[
     "sub-val",
     "mul-val",
     "div-val",
+    "rol-u32",
+    "add-u32",
     "diff",
     "xor-state",
     "cuo-flip",
@@ -1596,12 +1598,31 @@ impl Parser {
     }
 
     fn parse_bitand(&mut self) -> Result<Expr, CompileError> {
-        let mut lhs = self.parse_add()?;
+        let mut lhs = self.parse_shift()?;
         while matches!(self.peek(), Some(Token { kind: TokenKind::Amp, .. })) {
+            self.bump();
+            let rhs = self.parse_shift()?;
+            lhs = Expr::BinOp {
+                op: BinOp::BitAnd,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            let op = match self.peek().map(|t| &t.kind) {
+                Some(TokenKind::Shl) => BinOp::Shl,
+                Some(TokenKind::Shr) => BinOp::Shr,
+                _ => break,
+            };
             self.bump();
             let rhs = self.parse_add()?;
             lhs = Expr::BinOp {
-                op: BinOp::BitAnd,
+                op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };

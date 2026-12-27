@@ -348,6 +348,43 @@ impl Arm64Emitter {
         self.emit_u32(0xD340_0000 | (immr << 16) | (imms << 10) | ((rn as u32) << 5) | (rd as u32));
     }
 
+    fn lslv_r(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit_u32(0x9AC0_2000 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32));
+    }
+
+    fn lsrv_r(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit_u32(0x9AC0_2400 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32));
+    }
+
+    fn add_w_r(&mut self, rd: u8, rn: u8, rm: u8) {
+        // 32-bit wrapping add; hardware zero-extends result to 64-bit xd.
+        self.emit_u32(0x0B00_0000 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32));
+    }
+
+    fn ror_w_imm(&mut self, rd: u8, rn: u8, shift: u32) {
+        let s = shift & 31;
+        if s == 0 {
+            // orr wd, wzr, wn — zero-extends to 64-bit xd
+            self.emit_u32(0x2A00_03E0 | ((rn as u32) << 16) | (rd as u32));
+        } else {
+            // extr wd, wn, wn, #s (alias: ror wd, wn, #s)
+            self.emit_u32(0x1380_0000 | ((rn as u32) << 16) | (s << 10) | ((rn as u32) << 5) | (rd as u32));
+        }
+    }
+
+    fn rorv_w_r(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit_u32(0x1AC0_2C00 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32));
+    }
+
+    fn sub_w_r(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit_u32(0x4B00_0000 | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32));
+    }
+
+    fn cmp_imm12(&mut self, rn: u8, imm: u32) {
+        // subs xzr, xn, #imm
+        self.emit_u32(0xF100_001F | ((imm & 0xFFF) << 10) | ((rn as u32) << 5));
+    }
+
     fn cset(&mut self, rd: u8, cond: u8) {
         // csinc xd, xzr, xzr, invert(cond)
         self.emit_u32(0x9A9F_07E0 | (((cond ^ 1) as u32) << 12) | (rd as u32));
@@ -1012,6 +1049,16 @@ impl Arm64Codegen {
             BinOp::BitAnd => self.asm.and_r(X0, X0, X1),
             BinOp::BitOr => self.asm.orr_r(X0, X0, X1),
             BinOp::BitXor => self.asm.eor_r(X0, X0, X1),
+            BinOp::Shl => {
+                self.asm.cmp_imm12(X1, 64);
+                self.asm.bcond(COND_CS, "__trap_math");
+                self.asm.lslv_r(X0, X0, X1);
+            }
+            BinOp::Shr => {
+                self.asm.cmp_imm12(X1, 64);
+                self.asm.bcond(COND_CS, "__trap_math");
+                self.asm.lsrv_r(X0, X0, X1);
+            }
             BinOp::Eq => {
                 self.asm.cmp_r(X0, X1);
                 self.asm.cset(X0, COND_EQ);
@@ -1116,6 +1163,38 @@ impl Arm64Codegen {
                 self.asm.mov_r(X1, X0);
                 self.asm.load_slot(X0, vs.val_slot);
                 self.emit_binop(*op);
+                self.asm.store_slot(vs.val_slot, X0);
+            }
+            IrStmt::RolU32 { target, shift } => {
+                let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                    line: 0,
+                    name: target.clone(),
+                })?;
+                match shift {
+                    IrExpr::Int(k) => {
+                        self.asm.load_slot(X0, vs.val_slot);
+                        let ror_k = (32 - (*k & 31)) & 31;
+                        self.asm.ror_w_imm(X0, X0, ror_k as u32);
+                        self.asm.store_slot(vs.val_slot, X0);
+                    }
+                    _ => {
+                        self.emit_expr(scope, shift)?;
+                        self.asm.sub_w_r(X1, 31, X0); // w1 = -shift (mod 32)
+                        self.asm.load_slot(X0, vs.val_slot);
+                        self.asm.rorv_w_r(X0, X0, X1);
+                        self.asm.store_slot(vs.val_slot, X0);
+                    }
+                }
+            }
+            IrStmt::AddU32 { target, rhs } => {
+                let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                    line: 0,
+                    name: target.clone(),
+                })?;
+                self.emit_expr(scope, rhs)?;
+                self.asm.mov_r(X1, X0);
+                self.asm.load_slot(X0, vs.val_slot);
+                self.asm.add_w_r(X0, X0, X1);
                 self.asm.store_slot(vs.val_slot, X0);
             }
             IrStmt::Diff { lhs, rhs, out, .. } => {

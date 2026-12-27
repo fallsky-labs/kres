@@ -146,6 +146,10 @@ const R15: u8 = 15;
 // Dedicated register pool for hot leaf loops (untouched by ALU/div/bounds scratch).
 const LOOP_CTR_REG: u8 = R15;
 const LOOP_CACHE_REGS: [u8; 5] = [R10, R11, RBP, RSI, RDI];
+// Dedicated XMM register pool for F64 locals in hot leaf loops (`xmm0..xmm3` are scratch).
+const LOOP_XMM_REGS: [u8; 8] = [4, 5, 6, 7, 8, 9, 10, 11];
+// Dedicated XMM pool for loop-invariant F64 constants in hot leaf loops.
+const LOOP_XMM_CONST_REGS: [u8; 4] = [12, 13, 14, 15];
 
 // Two-byte conditional jump opcodes (`0F <cc> rel32`)
 const CC_JC: u8 = 0x82;  // Carry / unsigned below
@@ -156,6 +160,7 @@ const CC_JBE: u8 = 0x86; // Unsigned below or equal
 const CC_JA: u8 = 0x87;  // Unsigned above
 const CC_JS: u8 = 0x88;  // Sign / negative (errno < 0)
 const CC_JNS: u8 = 0x89; // Not sign / non-negative (errno >= 0)
+const CC_JP: u8 = 0x8A;  // Parity / unordered (NaN)
 
 #[inline]
 const fn align_up(val: u64, align: u64) -> u64 {
@@ -428,6 +433,178 @@ impl X64Emitter {
         } else {
             self.emit(&[rex, 0xC1, 0xE8 | (dst & 7), imm8]);
         }
+    }
+
+    fn shl_r64_imm8(&mut self, dst: u8, imm8: u8) {
+        if imm8 == 0 {
+            return;
+        }
+        let rex = 0x48 | if dst >= 8 { 1 } else { 0 };
+        if imm8 == 1 {
+            self.emit(&[rex, 0xD1, 0xE0 | (dst & 7)]);
+        } else {
+            self.emit(&[rex, 0xC1, 0xE0 | (dst & 7), imm8]);
+        }
+    }
+
+    fn rol_r32_imm8(&mut self, dst: u8, imm8: u8) {
+        let s = imm8 & 31;
+        if s == 0 {
+            // `rol r32, 0` does not zero-extend; use `mov r32, r32`.
+            let rex = if dst >= 8 { 0x45 } else { 0 };
+            if rex != 0 {
+                self.emit(&[rex]);
+            }
+            self.emit(&[0x89, 0xC0 | ((dst & 7) << 3) | (dst & 7)]);
+            return;
+        }
+        if dst >= 8 {
+            self.emit(&[0x41]);
+        }
+        self.emit(&[0xC1, 0xC0 | (dst & 7), s]);
+    }
+
+    fn rol_r32_cl(&mut self, dst: u8) {
+        // Zero-extend upper 32 bits first in case `cl & 31 == 0`.
+        let rex_mov = if dst >= 8 { 0x45 } else { 0 };
+        if rex_mov != 0 {
+            self.emit(&[rex_mov]);
+        }
+        self.emit(&[0x89, 0xC0 | ((dst & 7) << 3) | (dst & 7)]);
+        if dst >= 8 {
+            self.emit(&[0x41]);
+        }
+        self.emit(&[0xD3, 0xC0 | (dst & 7)]);
+    }
+
+    fn add_r32_r32(&mut self, dst: u8, src: u8) {
+        // Wrapping 32-bit add; hardware zero-extends result into 64-bit `dst`.
+        let rex = 0x40 | if src >= 8 { 4 } else { 0 } | if dst >= 8 { 1 } else { 0 };
+        if rex != 0x40 {
+            self.emit(&[rex]);
+        }
+        self.emit(&[0x01, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+    }
+
+    fn add_r32_imm(&mut self, dst: u8, imm: u32) {
+        if imm == 0 {
+            let rex = if dst >= 8 { 0x45 } else { 0 };
+            if rex != 0 {
+                self.emit(&[rex]);
+            }
+            self.emit(&[0x89, 0xC0 | ((dst & 7) << 3) | (dst & 7)]);
+            return;
+        }
+        if dst >= 8 {
+            self.emit(&[0x41]);
+        }
+        if imm <= 127 {
+            self.emit(&[0x83, 0xC0 | (dst & 7), imm as u8]);
+        } else {
+            self.emit(&[0x81, 0xC0 | (dst & 7)]);
+            self.emit(&imm.to_le_bytes());
+        }
+    }
+
+    fn sse2_rr(&mut self, prefix: u8, op2: u8, dst: u8, src: u8) {
+        self.emit(&[prefix]);
+        let rex = 0x40 | if dst >= 8 { 4 } else { 0 } | if src >= 8 { 1 } else { 0 };
+        if rex != 0x40 {
+            self.emit(&[rex]);
+        }
+        self.emit(&[0x0F, op2, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+    }
+
+    fn movsd_xmm_xmm(&mut self, dst: u8, src: u8) {
+        if dst != src {
+            // Use `movaps` (full 128-bit reg copy, zero false dependency on old `dst[127:64]`,
+            // 0-cycle rename on modern x86-64) instead of `movsd` (partial-register merge stall).
+            let rex = 0x40 | if dst >= 8 { 4 } else { 0 } | if src >= 8 { 1 } else { 0 };
+            if rex != 0x40 {
+                self.emit(&[rex]);
+            }
+            self.emit(&[0x0F, 0x28, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+        }
+    }
+
+    fn movsd_xmm_slot(&mut self, dst: u8, slot: usize) {
+        self.emit(&[0xF2]);
+        if dst >= 8 {
+            self.emit(&[0x44]);
+        }
+        let modrm = 0x80 | ((dst & 7) << 3) | RBX;
+        self.emit(&[0x0F, 0x10, modrm]);
+        self.emit(&((slot * 8) as i32).to_le_bytes());
+    }
+
+    fn movsd_slot_xmm(&mut self, slot: usize, src: u8) {
+        self.emit(&[0xF2]);
+        if src >= 8 {
+            self.emit(&[0x44]);
+        }
+        let modrm = 0x80 | ((src & 7) << 3) | RBX;
+        self.emit(&[0x0F, 0x11, modrm]);
+        self.emit(&((slot * 8) as i32).to_le_bytes());
+    }
+
+    fn movq_xmm_r64(&mut self, dst_xmm: u8, src_gpr: u8) {
+        let rex = 0x48 | if dst_xmm >= 8 { 4 } else { 0 } | if src_gpr >= 8 { 1 } else { 0 };
+        self.emit(&[0x66, rex, 0x0F, 0x6E, 0xC0 | ((dst_xmm & 7) << 3) | (src_gpr & 7)]);
+    }
+
+    fn movq_r64_xmm(&mut self, dst_gpr: u8, src_xmm: u8) {
+        let rex = 0x48 | if src_xmm >= 8 { 4 } else { 0 } | if dst_gpr >= 8 { 1 } else { 0 };
+        self.emit(&[0x66, rex, 0x0F, 0x7E, 0xC0 | ((src_xmm & 7) << 3) | (dst_gpr & 7)]);
+    }
+
+    fn addsd_xmm_xmm(&mut self, dst: u8, src: u8) {
+        self.sse2_rr(0xF2, 0x58, dst, src);
+    }
+
+    fn subsd_xmm_xmm(&mut self, dst: u8, src: u8) {
+        self.sse2_rr(0xF2, 0x5C, dst, src);
+    }
+
+    fn mulsd_xmm_xmm(&mut self, dst: u8, src: u8) {
+        self.sse2_rr(0xF2, 0x59, dst, src);
+    }
+
+    fn divsd_xmm_xmm(&mut self, dst: u8, src: u8) {
+        self.sse2_rr(0xF2, 0x5E, dst, src);
+    }
+
+    fn sqrtsd_xmm_xmm(&mut self, dst: u8, src: u8) {
+        self.sse2_rr(0xF2, 0x51, dst, src);
+    }
+
+    fn ucomisd_xmm_xmm(&mut self, lhs: u8, rhs: u8) {
+        self.sse2_rr(0x66, 0x2E, lhs, rhs);
+    }
+
+    fn emit_f64_finite_check_xmm(&mut self, xmm: u8) {
+        // Checks IEEE-754 exponent != 0x7FF in integer domain (off FP critical path).
+        // Preserves all XMM regs; clobbers RAX.
+        self.movq_r64_xmm(RAX, xmm);
+        self.emit(&[0x48, 0xC1, 0xE8, 0x34]);             // shr rax, 52
+        self.emit(&[0x25, 0xFF, 0x07, 0x00, 0x00]);       // and eax, 0x7FF
+        self.emit(&[0x3D, 0xFF, 0x07, 0x00, 0x00]);       // cmp eax, 0x7FF
+        self.jcc(CC_JE, "__trap_math");
+    }
+
+    fn movsd_xmm_mem_rsp(&mut self, dst: u8) {
+        self.emit(&[0xF2]);
+        if dst >= 8 {
+            self.emit(&[0x44]);
+        }
+        self.emit(&[0x0F, 0x10, 0x04 | ((dst & 7) << 3), 0x24]);
+    }
+
+    fn movsd_mem_rsp_xmm(&mut self, src: u8) {
+        self.emit(&[0xF2]);
+        if src >= 8 {
+            self.emit(&[0x44]);
+        }
+        self.emit(&[0x0F, 0x11, 0x04 | ((src & 7) << 3), 0x24]);
     }
 
     fn and_rax_imm(&mut self, mask: u64) {
@@ -1291,6 +1468,10 @@ struct LeafLoopInfo {
     written_vars: BTreeSet<String>,
     write_counts: BTreeMap<String, usize>,
     assigned_vars: Vec<String>,
+    f64_var_counts: BTreeMap<String, usize>,
+    f64_written_vars: BTreeSet<String>,
+    f64_assigned_vars: Vec<String>,
+    f64_const_counts: BTreeMap<u64, usize>,
 }
 
 impl LeafLoopInfo {
@@ -1305,23 +1486,43 @@ impl LeafLoopInfo {
             self.assigned_vars.push(name.to_string());
         }
     }
+
+    fn read_f64(&mut self, name: &str) {
+        *self.f64_var_counts.entry(name.to_string()).or_insert(0) += 1;
+    }
+
+    fn write_f64(&mut self, name: &str) {
+        *self.f64_var_counts.entry(name.to_string()).or_insert(0) += 1;
+        if self.f64_written_vars.insert(name.to_string()) {
+            self.f64_assigned_vars.push(name.to_string());
+        }
+    }
+}
+
+fn expr_is_f64(expr: &IrExpr) -> bool {
+    matches!(expr, IrExpr::Float(_))
+        || matches!(expr, IrExpr::Var { ty: ValueType::F64, .. })
+        || matches!(expr, IrExpr::BinOp { ty: ValueType::F64, .. })
 }
 
 fn collect_expr_vars(expr: &IrExpr, info: &mut LeafLoopInfo) -> bool {
     match expr {
         IrExpr::Int(_) | IrExpr::Str(_) => true,
-        IrExpr::Float(_) => false,
-        IrExpr::Var { name, ty } => {
-            if *ty == ValueType::F64 {
-                return false;
+        IrExpr::Float(bits) => {
+            if *bits != 0 {
+                *info.f64_const_counts.entry(*bits).or_insert(0) += 1;
             }
-            info.read(name);
             true
         }
-        IrExpr::BinOp { lhs, rhs, ty, .. } => {
+        IrExpr::Var { name, ty } => {
             if *ty == ValueType::F64 {
-                return false;
+                info.read_f64(name);
+            } else {
+                info.read(name);
             }
+            true
+        }
+        IrExpr::BinOp { lhs, rhs, .. } => {
             collect_expr_vars(lhs, info) && collect_expr_vars(rhs, info)
         }
         IrExpr::BuiltinDiff { lhs, rhs } => {
@@ -1340,12 +1541,66 @@ fn analyze_leaf_loop(stmts: &[IrStmt], info: &mut LeafLoopInfo) -> bool {
                 }
                 info.write(out);
             }
-            IrStmt::AssignBinOp { target, rhs, .. } => {
+            IrStmt::AssignBinOp { target, rhs, .. }
+            | IrStmt::AddU32 { target, rhs } => {
                 info.read(target);
                 if !collect_expr_vars(rhs, info) {
                     return false;
                 }
                 info.write(target);
+            }
+            IrStmt::RolU32 { target, shift } => {
+                info.read(target);
+                if !collect_expr_vars(shift, info) {
+                    return false;
+                }
+                info.write(target);
+            }
+            IrStmt::SetF64 { val, out, .. } => {
+                if !collect_expr_vars(val, info) {
+                    return false;
+                }
+                info.write_f64(out);
+            }
+            IrStmt::AssignF64BinOp { target, rhs, .. } => {
+                info.read_f64(target);
+                if !collect_expr_vars(rhs, info) {
+                    return false;
+                }
+                info.write_f64(target);
+            }
+            IrStmt::SqrtF64 { src, out } => {
+                if !collect_expr_vars(src, info) {
+                    return false;
+                }
+                info.write_f64(out);
+            }
+            IrStmt::NegF64 { target } => {
+                info.read_f64(target);
+                info.write_f64(target);
+            }
+            IrStmt::U64ToF64 { src, out } => {
+                if !collect_expr_vars(src, info) {
+                    return false;
+                }
+                info.write_f64(out);
+            }
+            IrStmt::F64ToU64 { src, out } => {
+                if !collect_expr_vars(src, info) {
+                    return false;
+                }
+                info.write(out);
+            }
+            IrStmt::LoadF64 { addr, out, .. } => {
+                if !collect_expr_vars(addr, info) {
+                    return false;
+                }
+                info.write_f64(out);
+            }
+            IrStmt::StoreF64 { addr, val, .. } => {
+                if !collect_expr_vars(addr, info) || !collect_expr_vars(val, info) {
+                    return false;
+                }
             }
             IrStmt::Diff { lhs, rhs, out, .. } => {
                 if !collect_expr_vars(lhs, info) || !collect_expr_vars(rhs, info) {
@@ -1467,8 +1722,12 @@ struct X64Codegen {
     next_slot: usize,
     label_seq: usize,
     loop_ends: Vec<String>,
-    /// Active scalar slot -> physical register mapping inside a hot leaf loop.
+    /// Active scalar U64 slot -> physical GPR mapping inside a hot leaf loop.
     reg_map: BTreeMap<usize, u8>,
+    /// Active scalar F64 slot -> physical XMM register (`xmm4..xmm11`) mapping inside a hot leaf loop.
+    xmm_map: BTreeMap<usize, u8>,
+    /// Active loop-invariant F64 constant bits -> physical XMM register (`xmm12..xmm15`).
+    xmm_const_map: BTreeMap<u64, u8>,
     asm: X64Emitter,
 }
 
@@ -1479,6 +1738,8 @@ impl X64Codegen {
             label_seq: 0,
             loop_ends: Vec::new(),
             reg_map: BTreeMap::new(),
+            xmm_map: BTreeMap::new(),
+            xmm_const_map: BTreeMap::new(),
             asm: X64Emitter::new(),
         }
     }
@@ -1488,6 +1749,8 @@ impl X64Codegen {
             if dst != reg {
                 self.asm.mov_r64_r64(dst, reg);
             }
+        } else if let Some(&xmm) = self.xmm_map.get(&slot) {
+            self.asm.movq_r64_xmm(dst, xmm);
         } else {
             self.asm.load_slot(dst, slot);
         }
@@ -1498,8 +1761,93 @@ impl X64Codegen {
             if reg != src {
                 self.asm.mov_r64_r64(reg, src);
             }
+        } else if let Some(&xmm) = self.xmm_map.get(&slot) {
+            self.asm.movq_xmm_r64(xmm, src);
         } else {
             self.asm.store_slot(slot, src);
+        }
+    }
+
+    /// Evaluates an `F64` expression into an XMM register using `dst` (in `0..=3`) as scratch.
+    /// Returns the XMM register holding the result (either a cached `xmm4..xmm11` for a cached
+    /// variable, a hoisted `xmm12..xmm15` for a constant, or `dst`).
+    /// Preserves I-5 fail-closed finiteness (`__trap_math` = exit 101): `NaN`/`±Inf` are 100%
+    /// absorbing under IEEE-754 `+`, `-`, `*`, so intermediate checks are only needed for `/`
+    /// (and `emit_f64_finite_check_xmm` runs at the expression root when `check_root` is true).
+    fn emit_f64_expr_xmm(
+        &mut self,
+        scope: &Scope,
+        expr: &IrExpr,
+        dst: u8,
+        check_root: bool,
+    ) -> Result<u8, CompileError> {
+        match expr {
+            IrExpr::Float(bits) => {
+                if let Some(&cxmm) = self.xmm_const_map.get(bits) {
+                    return Ok(cxmm);
+                }
+                if *bits == 0 {
+                    // xorpd dst, dst — 0-cycle zero
+                    self.asm.sse2_rr(0x66, 0x57, dst, dst);
+                } else {
+                    self.asm.mov_r64_imm64(RAX, *bits);
+                    self.asm.movq_xmm_r64(dst, RAX);
+                }
+                Ok(dst)
+            }
+            IrExpr::Var { name, .. } => {
+                let vs = scope.vars.get(name).ok_or_else(|| CompileError::UndefinedIdent {
+                    line: 0,
+                    name: name.clone(),
+                })?;
+                if let Some(&xmm) = self.xmm_map.get(&vs.val_slot) {
+                    Ok(xmm)
+                } else {
+                    self.asm.movsd_xmm_slot(dst, vs.val_slot);
+                    Ok(dst)
+                }
+            }
+            IrExpr::BinOp {
+                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div),
+                lhs,
+                rhs,
+                ..
+            } => {
+                let is_div = matches!(op, BinOp::Div);
+                let lr = self.emit_f64_expr_xmm(scope, lhs, dst, is_div)?;
+                if lr != dst {
+                    self.asm.movsd_xmm_xmm(dst, lr);
+                }
+                let rr = if dst < 3 {
+                    self.emit_f64_expr_xmm(scope, rhs, dst + 1, is_div)?
+                } else {
+                    // Spill `dst` (`xmm3`) onto the stack so nested RHS can reuse `xmm0..xmm2`.
+                    self.asm.emit(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+                    self.asm.movsd_mem_rsp_xmm(dst);
+                    let r = self.emit_f64_expr_xmm(scope, rhs, 0, is_div)?;
+                    self.asm.movsd_xmm_xmm(1, r);
+                    self.asm.movsd_xmm_mem_rsp(dst);
+                    self.asm.emit(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+                    1
+                };
+                match op {
+                    BinOp::Add => self.asm.addsd_xmm_xmm(dst, rr),
+                    BinOp::Sub => self.asm.subsd_xmm_xmm(dst, rr),
+                    BinOp::Mul => self.asm.mulsd_xmm_xmm(dst, rr),
+                    BinOp::Div => self.asm.divsd_xmm_xmm(dst, rr),
+                    _ => unreachable!(),
+                }
+                if check_root || is_div {
+                    self.asm.emit_f64_finite_check_xmm(dst);
+                }
+                Ok(dst)
+            }
+            _ => {
+                self.emit_expr(scope, expr)?;
+                self.asm.emit_f64_finite_check_rax();
+                self.asm.movq_xmm_r64(dst, RAX);
+                Ok(dst)
+            }
         }
     }
 
@@ -1634,6 +1982,20 @@ impl X64Codegen {
                     }
                     (BinOp::BitXor, IrExpr::Int(imm)) => {
                         self.asm.xor_rax_imm(*imm);
+                    }
+                    (BinOp::Shl, IrExpr::Int(imm)) => {
+                        if *imm >= 64 {
+                            self.asm.jmp("__trap_math");
+                        } else {
+                            self.asm.shl_r64_imm8(RAX, *imm as u8);
+                        }
+                    }
+                    (BinOp::Shr, IrExpr::Int(imm)) => {
+                        if *imm >= 64 {
+                            self.asm.jmp("__trap_math");
+                        } else {
+                            self.asm.shr_r64_imm8(RAX, *imm as u8);
+                        }
                     }
                     (
                         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
@@ -1776,6 +2138,16 @@ impl X64Codegen {
             BinOp::BitAnd => self.asm.and_r64_r64(RAX, RCX),
             BinOp::BitOr => self.asm.or_r64_r64(RAX, RCX),
             BinOp::BitXor => self.asm.xor_r64_r64(RAX, RCX),
+            BinOp::Shl => {
+                self.asm.cmp_r64_imm(RCX, 64);
+                self.asm.jcc(CC_JAE, "__trap_math");
+                self.asm.emit(&[0x48, 0xD3, 0xE0]); // shl rax, cl
+            }
+            BinOp::Shr => {
+                self.asm.cmp_r64_imm(RCX, 64);
+                self.asm.jcc(CC_JAE, "__trap_math");
+                self.asm.emit(&[0x48, 0xD3, 0xE8]); // shr rax, cl
+            }
             BinOp::Eq => {
                 self.asm.cmp_r64_r64(RAX, RCX);
                 self.asm.setcc_rax(0x94);
@@ -1847,6 +2219,11 @@ impl X64Codegen {
         for name in &info.assigned_vars {
             if !scope.vars.contains_key(name) {
                 let _ = self.get_or_alloc_var(scope, name, ValueType::U64)?;
+            }
+        }
+        for name in &info.f64_assigned_vars {
+            if !scope.vars.contains_key(name) {
+                let _ = self.get_or_alloc_var(scope, name, ValueType::F64)?;
             }
         }
 
@@ -1982,6 +2359,39 @@ impl X64Codegen {
             assigned.push((*slot, reg, dirty));
         }
 
+        // Rank scalar F64 slots referenced inside the loop body for `xmm4..xmm11`.
+        let mut f64_ranked: Vec<(usize, usize, String)> = Vec::new();
+        for (name, &cnt) in &info.f64_var_counts {
+            if let Some(vs) = scope.vars.get(name) {
+                if vs.present_slot.is_none() && !new_reg_map.contains_key(&vs.val_slot) {
+                    f64_ranked.push((cnt, vs.val_slot, name.clone()));
+                }
+            }
+        }
+        f64_ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut f64_assigned: Vec<(usize, u8, bool)> = Vec::new();
+        let mut new_xmm_map: BTreeMap<usize, u8> = BTreeMap::new();
+        for ((_, slot, name), &xmm) in f64_ranked.iter().zip(LOOP_XMM_REGS.iter()) {
+            let dirty = info.f64_written_vars.contains(name);
+            new_xmm_map.insert(*slot, xmm);
+            f64_assigned.push((*slot, xmm, dirty));
+        }
+
+        // Hoist up to 4 most-used non-zero F64 constants into `xmm12..xmm15`.
+        let mut f64_consts: Vec<(usize, u64)> = info
+            .f64_const_counts
+            .iter()
+            .map(|(&bits, &cnt)| (cnt, bits))
+            .collect();
+        f64_consts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut new_xmm_const_map: BTreeMap<u64, u8> = BTreeMap::new();
+        let mut const_assigned: Vec<(u64, u8)> = Vec::new();
+        for ((_, bits), &xmm) in f64_consts.iter().zip(LOOP_XMM_CONST_REGS.iter()) {
+            new_xmm_const_map.insert(*bits, xmm);
+            const_assigned.push((*bits, xmm));
+        }
+
         let head = self.fresh_label("loop_head");
         let end = self.fresh_label("loop_end");
         let skip = self.fresh_label("loop_skip");
@@ -2003,8 +2413,17 @@ impl X64Codegen {
         for &(slot, reg, _) in &assigned {
             self.asm.load_slot(reg, slot);
         }
+        for &(slot, xmm, _) in &f64_assigned {
+            self.asm.movsd_xmm_slot(xmm, slot);
+        }
+        for &(bits, xmm) in &const_assigned {
+            self.asm.mov_r64_imm64(RAX, bits);
+            self.asm.movq_xmm_r64(xmm, RAX);
+        }
 
         let prev_reg_map = std::mem::replace(&mut self.reg_map, new_reg_map);
+        let prev_xmm_map = std::mem::replace(&mut self.xmm_map, new_xmm_map);
+        let prev_xmm_const_map = std::mem::replace(&mut self.xmm_const_map, new_xmm_const_map);
 
         // Hoist proven arena bounds checks once before loop (trap 104 on violation).
         // Checks: base + idx_0 >= ARENA_BASE && base + idx_0 + count + (W - 1) <= r13 (no wrap).
@@ -2058,10 +2477,17 @@ impl X64Codegen {
 
         self.asm.label(&end);
         self.reg_map = prev_reg_map;
+        self.xmm_map = prev_xmm_map;
+        self.xmm_const_map = prev_xmm_const_map;
         // Spill all modified cached registers back to .bss (covers both normal exit and `break`).
         for &(slot, reg, dirty) in &assigned {
             if dirty {
                 self.asm.store_slot(slot, reg);
+            }
+        }
+        for &(slot, xmm, dirty) in &f64_assigned {
+            if dirty {
+                self.asm.movsd_slot_xmm(slot, xmm);
             }
         }
         self.asm.label(&skip);
@@ -2228,6 +2654,97 @@ impl X64Codegen {
                             }
                         }
                         self.asm.store_slot(vs.val_slot, RAX);
+                    }
+                }
+                IrStmt::RolU32 { target, shift } => {
+                    let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: target.clone(),
+                    })?;
+                    if let Some(&reg) = self.reg_map.get(&vs.val_slot) {
+                        match shift {
+                            IrExpr::Int(k) => {
+                                self.asm.rol_r32_imm8(reg, *k as u8);
+                            }
+                            _ => {
+                                self.emit_expr(scope, shift)?;
+                                self.asm.mov_r64_r64(RCX, RAX);
+                                self.asm.rol_r32_cl(reg);
+                            }
+                        }
+                    } else {
+                        match shift {
+                            IrExpr::Int(k) => {
+                                self.asm.load_slot(RAX, vs.val_slot);
+                                self.asm.rol_r32_imm8(RAX, *k as u8);
+                                self.asm.store_slot(vs.val_slot, RAX);
+                            }
+                            _ => {
+                                self.emit_expr(scope, shift)?;
+                                self.asm.mov_r64_r64(RCX, RAX);
+                                self.asm.load_slot(RAX, vs.val_slot);
+                                self.asm.rol_r32_cl(RAX);
+                                self.asm.store_slot(vs.val_slot, RAX);
+                            }
+                        }
+                    }
+                }
+                IrStmt::AddU32 { target, rhs } => {
+                    let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: target.clone(),
+                    })?;
+                    if let Some(&reg) = self.reg_map.get(&vs.val_slot) {
+                        match rhs {
+                            IrExpr::Int(imm) => {
+                                self.asm.add_r32_imm(reg, *imm as u32);
+                            }
+                            IrExpr::Var { name, .. } => {
+                                let rvs = *scope.vars.get(name).ok_or_else(|| {
+                                    CompileError::UndefinedIdent {
+                                        line: 0,
+                                        name: name.clone(),
+                                    }
+                                })?;
+                                if let Some(&rreg) = self.reg_map.get(&rvs.val_slot) {
+                                    self.asm.add_r32_r32(reg, rreg);
+                                } else {
+                                    self.asm.load_slot(RCX, rvs.val_slot);
+                                    self.asm.add_r32_r32(reg, RCX);
+                                }
+                            }
+                            _ => {
+                                self.emit_expr(scope, rhs)?;
+                                self.asm.add_r32_r32(reg, RAX);
+                            }
+                        }
+                    } else {
+                        match rhs {
+                            IrExpr::Int(imm) => {
+                                self.asm.load_slot(RAX, vs.val_slot);
+                                self.asm.add_r32_imm(RAX, *imm as u32);
+                                self.asm.store_slot(vs.val_slot, RAX);
+                            }
+                            IrExpr::Var { name, .. } => {
+                                let rvs = *scope.vars.get(name).ok_or_else(|| {
+                                    CompileError::UndefinedIdent {
+                                        line: 0,
+                                        name: name.clone(),
+                                    }
+                                })?;
+                                self.asm.load_slot(RAX, vs.val_slot);
+                                self.load_var(RCX, rvs.val_slot);
+                                self.asm.add_r32_r32(RAX, RCX);
+                                self.asm.store_slot(vs.val_slot, RAX);
+                            }
+                            _ => {
+                                self.emit_expr(scope, rhs)?;
+                                self.asm.mov_r64_r64(RCX, RAX);
+                                self.asm.load_slot(RAX, vs.val_slot);
+                                self.asm.add_r32_r32(RAX, RCX);
+                                self.asm.store_slot(vs.val_slot, RAX);
+                            }
+                        }
                     }
                 }
                 IrStmt::Diff { lhs, rhs, out, .. } => {
@@ -3638,40 +4155,66 @@ impl X64Codegen {
                 }
                 IrStmt::SetF64 { val, out, .. } => {
                     let vs = self.get_or_alloc_var(scope, out, ValueType::F64)?;
-                    self.emit_expr(scope, val)?;
-                    self.asm.emit_f64_finite_check_rax();
-                    self.asm.store_slot(vs.val_slot, RAX);
+                    if let Some(&dst_xmm) = self.xmm_map.get(&vs.val_slot) {
+                        let r = self.emit_f64_expr_xmm(scope, val, 0, true)?;
+                        self.asm.movsd_xmm_xmm(dst_xmm, r);
+                    } else if expr_is_f64(val) {
+                        let r = self.emit_f64_expr_xmm(scope, val, 0, true)?;
+                        self.asm.movsd_slot_xmm(vs.val_slot, r);
+                    } else {
+                        self.emit_expr(scope, val)?;
+                        self.asm.emit_f64_finite_check_rax();
+                        self.asm.store_slot(vs.val_slot, RAX);
+                    }
                 }
                 IrStmt::AssignF64BinOp { op, target, rhs } => {
                     let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
                         line: 0,
                         name: target.clone(),
                     })?;
-                    self.emit_expr(scope, rhs)?;
-                    self.asm.mov_r64_r64(RCX, RAX);
-                    self.asm.load_slot(RAX, vs.val_slot);
-                    self.asm.emit_f64_binop_arith(*op);
-                    self.asm.store_slot(vs.val_slot, RAX);
+                    if let Some(&dst_xmm) = self.xmm_map.get(&vs.val_slot) {
+                        let rr = self.emit_f64_expr_xmm(scope, rhs, 0, matches!(op, BinOp::Div))?;
+                        match op {
+                            BinOp::Add => self.asm.addsd_xmm_xmm(dst_xmm, rr),
+                            BinOp::Sub => self.asm.subsd_xmm_xmm(dst_xmm, rr),
+                            BinOp::Mul => self.asm.mulsd_xmm_xmm(dst_xmm, rr),
+                            BinOp::Div => self.asm.divsd_xmm_xmm(dst_xmm, rr),
+                            _ => unreachable!(),
+                        }
+                        self.asm.emit_f64_finite_check_xmm(dst_xmm);
+                    } else {
+                        self.emit_expr(scope, rhs)?;
+                        self.asm.mov_r64_r64(RCX, RAX);
+                        self.asm.load_slot(RAX, vs.val_slot);
+                        self.asm.emit_f64_binop_arith(*op);
+                        self.asm.store_slot(vs.val_slot, RAX);
+                    }
                 }
                 IrStmt::SqrtF64 { src, out } => {
                     let vs = self.get_or_alloc_var(scope, out, ValueType::F64)?;
-                    self.emit_expr(scope, src)?;
-                    self.asm.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
-                    self.asm.emit(&[0xF2, 0x0F, 0x51, 0xC0]);       // sqrtsd xmm0, xmm0
-                    self.asm.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
-                    self.asm.emit_f64_finite_check_rax();
-                    self.asm.store_slot(vs.val_slot, RAX);
+                    if let Some(&dst_xmm) = self.xmm_map.get(&vs.val_slot) {
+                        let sr = self.emit_f64_expr_xmm(scope, src, 0, false)?;
+                        self.asm.sqrtsd_xmm_xmm(dst_xmm, sr);
+                        self.asm.emit_f64_finite_check_xmm(dst_xmm);
+                    } else {
+                        self.emit_expr(scope, src)?;
+                        self.asm.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                        self.asm.emit(&[0xF2, 0x0F, 0x51, 0xC0]);       // sqrtsd xmm0, xmm0
+                        self.asm.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+                        self.asm.emit_f64_finite_check_rax();
+                        self.asm.store_slot(vs.val_slot, RAX);
+                    }
                 }
                 IrStmt::NegF64 { target } => {
                     let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
                         line: 0,
                         name: target.clone(),
                     })?;
-                    self.asm.load_slot(RAX, vs.val_slot);
+                    self.load_var(RAX, vs.val_slot);
                     self.asm.mov_r64_imm64(RCX, 1u64 << 63);
                     self.asm.xor_r64_r64(RAX, RCX);
                     self.asm.emit_f64_finite_check_rax();
-                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.store_var(vs.val_slot, RAX);
                 }
                 IrStmt::U64ToF64 { src, out } => {
                     let vs = self.get_or_alloc_var(scope, out, ValueType::F64)?;
@@ -3690,8 +4233,12 @@ impl X64Codegen {
                     self.asm.emit(&[0xF2, 0x48, 0x0F, 0x2A, 0xC1]); // cvtsi2sd xmm0, rcx
                     self.asm.emit(&[0xF2, 0x0F, 0x58, 0xC0]);       // addsd xmm0, xmm0
                     self.asm.label(done_lbl);
-                    self.asm.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
-                    self.asm.store_slot(vs.val_slot, RAX);
+                    if let Some(&dst_xmm) = self.xmm_map.get(&vs.val_slot) {
+                        self.asm.movsd_xmm_xmm(dst_xmm, 0);
+                    } else {
+                        self.asm.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+                        self.asm.store_slot(vs.val_slot, RAX);
+                    }
                 }
                 IrStmt::F64ToU64 { src, out } => {
                     let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
@@ -3727,7 +4274,7 @@ impl X64Codegen {
                     self.asm.mov_r64_imm64(RCX, 1u64 << 63);
                     self.asm.or_r64_r64(RAX, RCX);
                     self.asm.label(done_lbl);
-                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.store_var(vs.val_slot, RAX);
                 }
                 IrStmt::LoadF64 { addr, out, .. } => {
                     let vs = self.get_or_alloc_var(scope, out, ValueType::F64)?;
@@ -3735,7 +4282,7 @@ impl X64Codegen {
                     self.asm.emit_arena_bounds_check(8);
                     self.asm.emit(&[0x48, 0x8B, 0x00]); // mov rax, qword ptr [rax]
                     self.asm.emit_f64_finite_check_rax();
-                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.store_var(vs.val_slot, RAX);
                 }
                 IrStmt::StoreF64 { addr, val, .. } => {
                     self.emit_expr(scope, addr)?;
@@ -3773,7 +4320,10 @@ impl X64Codegen {
                 }
                 IrStmt::Looping { count, body, .. } => {
                     let mut info = LeafLoopInfo::default();
-                    if self.reg_map.is_empty() && analyze_leaf_loop(body, &mut info) {
+                    if self.reg_map.is_empty()
+                        && self.xmm_map.is_empty()
+                        && analyze_leaf_loop(body, &mut info)
+                    {
                         self.emit_leaf_loop(scope, count, body, info)?;
                     } else {
                         let ctr_slot = self.alloc_slot()?;
@@ -3902,7 +4452,41 @@ impl X64Codegen {
                             ..
                         } = cond
                         {
-                            if let (IrExpr::Var { name, .. }, IrExpr::Int(imm)) =
+                            if expr_is_f64(lhs) && expr_is_f64(rhs) {
+                                let lr = self.emit_f64_expr_xmm(scope, lhs, 0, true)?;
+                                let rr = self.emit_f64_expr_xmm(scope, rhs, 1, true)?;
+                                match op {
+                                    BinOp::Gt => {
+                                        self.asm.ucomisd_xmm_xmm(lr, rr);
+                                        self.asm.jcc(CC_JBE, &else_lbl);
+                                    }
+                                    BinOp::Ge => {
+                                        self.asm.ucomisd_xmm_xmm(lr, rr);
+                                        self.asm.jcc(CC_JC, &else_lbl);
+                                    }
+                                    BinOp::Lt => {
+                                        self.asm.ucomisd_xmm_xmm(rr, lr);
+                                        self.asm.jcc(CC_JBE, &else_lbl);
+                                    }
+                                    BinOp::Le => {
+                                        self.asm.ucomisd_xmm_xmm(rr, lr);
+                                        self.asm.jcc(CC_JC, &else_lbl);
+                                    }
+                                    BinOp::Eq => {
+                                        self.asm.ucomisd_xmm_xmm(lr, rr);
+                                        self.asm.jcc(CC_JP, &else_lbl);
+                                        self.asm.jcc(CC_JNE, &else_lbl);
+                                    }
+                                    BinOp::Ne => {
+                                        let then_lbl = self.fresh_label("f64_ne_then");
+                                        self.asm.ucomisd_xmm_xmm(lr, rr);
+                                        self.asm.jcc(CC_JP, &then_lbl);
+                                        self.asm.jcc(CC_JE, &else_lbl);
+                                        self.asm.label(&then_lbl);
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            } else if let (IrExpr::Var { name, .. }, IrExpr::Int(imm)) =
                                 (lhs.as_ref(), rhs.as_ref())
                             {
                                 let vs = scope.vars.get(name).ok_or_else(|| {

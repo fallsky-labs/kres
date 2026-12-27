@@ -1,27 +1,27 @@
-// std/crypto.kres — Zero-libc RFC 8439 ChaCha20 32-bit helpers (overflow-safe).
+// std/crypto.kres — Zero-libc RFC 8439 ChaCha20 32-bit helpers (native hardware ARX).
 
-// Exact 32-bit left rotation by 16 bits without overflow.
+// Exact 32-bit left rotation by 16 bits (single `rol r32, 16`).
 def-fn rotl32_16 ring 0 of x to out {
-    set-val of (x & 0xFFFFFFFF) to v
-    set-val of (((v & 0xFFFF) * 65536) | (v / 65536)) to out
+    set-val of x to out
+    rol-u32 !out of 16
 }
 
-// Exact 32-bit left rotation by 12 bits without overflow.
+// Exact 32-bit left rotation by 12 bits (single `rol r32, 12`).
 def-fn rotl32_12 ring 0 of x to out {
-    set-val of (x & 0xFFFFFFFF) to v
-    set-val of (((v & 0xFFFFF) * 4096) | (v / 1048576)) to out
+    set-val of x to out
+    rol-u32 !out of 12
 }
 
-// Exact 32-bit left rotation by 8 bits without overflow.
+// Exact 32-bit left rotation by 8 bits (single `rol r32, 8`).
 def-fn rotl32_8 ring 0 of x to out {
-    set-val of (x & 0xFFFFFFFF) to v
-    set-val of (((v & 0xFFFFFF) * 256) | (v / 16777216)) to out
+    set-val of x to out
+    rol-u32 !out of 8
 }
 
-// Exact 32-bit left rotation by 7 bits without overflow.
+// Exact 32-bit left rotation by 7 bits (single `rol r32, 7`).
 def-fn rotl32_7 ring 0 of x to out {
-    set-val of (x & 0xFFFFFFFF) to v
-    set-val of (((v & 0x1FFFFFF) * 128) | (v / 33554432)) to out
+    set-val of x to out
+    rol-u32 !out of 7
 }
 
 // ChaCha20 quarter-round operating in-place on 4 consecutive u32 state words at `ptr`.
@@ -32,17 +32,21 @@ def-fn chacha-qround ring 1 of ptr in arena : Arena {
     load-u32 in arena of (ptr + 8) to c
     load-u32 in arena of (ptr + 12) to d
 
-    set-val of ((a + b) & 0xFFFFFFFF) to a
-    rotl32_16 of (d ^ a) to d
+    add-u32 !a of b
+    set-val of (d ^ a) to d
+    rol-u32 !d of 16
 
-    set-val of ((c + d) & 0xFFFFFFFF) to c
-    rotl32_12 of (b ^ c) to b
+    add-u32 !c of d
+    set-val of (b ^ c) to b
+    rol-u32 !b of 12
 
-    set-val of ((a + b) & 0xFFFFFFFF) to a
-    rotl32_8 of (d ^ a) to d
+    add-u32 !a of b
+    set-val of (d ^ a) to d
+    rol-u32 !d of 8
 
-    set-val of ((c + d) & 0xFFFFFFFF) to c
-    rotl32_7 of (b ^ c) to b
+    add-u32 !c of d
+    set-val of (b ^ c) to b
+    rol-u32 !b of 7
 
     store-u32 in arena from (ptr + 0) of a
     store-u32 in arena from (ptr + 4) of b
