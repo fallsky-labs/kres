@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+<title id="title">Kres standalone K glyph — light</title><rect width="512" height="512" rx="48" fill="#F3F7F9"/>
+<g transform="translate(78 78) scale(0.47) translate(-646 -646)">
+      <path d="
+M 778,713 L 1334,714 L 1399,647 L 779,646 Z
+M 778,988 L 1073,989 L 1137,922 L 779,921 Z
+M 778,1196 L 779,1263 L 1268,1262 L 1203,1195 Z
+M 650,646 L 647,647 L 646,1399 L 707,1400 L 708,647 Z
+" fill="#E11D3E" fill-rule="evenodd"/>
+      <path d="
+M 778,785 L 779,852 L 989,851 L 988,784 Z
+M 1058,851 L 1203,852 L 1267,784 L 1059,784 Z
+M 778,1059 L 779,1126 L 901,1124 L 899,1058 Z
+M 970,1059 L 971,1126 L 1138,1125 L 1073,1058 Z
+M 1058,1333 L 1059,1400 L 1398,1400 L 1334,1332 Z
+M 778,1333 L 779,1400 L 989,1399 L 988,1332 Z
+" fill="#12232E" fill-rule="evenodd"/>
+    </g>
+</svg>

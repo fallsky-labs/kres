@@ -125,6 +125,119 @@ fn run_fmt_cli(args: &[String]) {
     }
 }
 
+fn run_pkg_cli(args: &[String]) {
+    if args.len() < 3 {
+        eprintln!("Usage: kresc pkg init <name>");
+        eprintln!("       kresc pkg add <name> --path <dir>");
+        eprintln!("       kresc pkg add <name> --git <url> [--rev <rev>]");
+        eprintln!("       kresc pkg lock [--verify]");
+        eprintln!("       kresc pkg list");
+        process::exit(2);
+    }
+    let cwd = env::current_dir().unwrap_or_else(|e| {
+        eprintln!("failed to get cwd: {e}");
+        process::exit(1);
+    });
+    match args[2].as_str() {
+        "init" => {
+            if args.len() != 4 {
+                eprintln!("Usage: kresc pkg init <name>");
+                process::exit(2);
+            }
+            if let Err(e) = kres_lang::pkg::init_package(&cwd, &args[3]) {
+                eprintln!("pkg error: {e}");
+                process::exit(1);
+            }
+            println!(
+                "initialized `{}` ({} + {})",
+                args[3],
+                kres_lang::pkg::MANIFEST_FILE,
+                kres_lang::pkg::DEFAULT_ENTRY
+            );
+        }
+        "add" => {
+            if args.len() < 6 {
+                eprintln!("Usage: kresc pkg add <name> --path <dir>");
+                eprintln!("       kresc pkg add <name> --git <url> [--rev <rev>]");
+                process::exit(2);
+            }
+            let dep_name = args[3].as_str();
+            let mut dep_path: Option<&str> = None;
+            let mut git_url: Option<&str> = None;
+            let mut git_rev: Option<&str> = None;
+            let mut i = 4usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--path" if i + 1 < args.len() => {
+                        dep_path = Some(args[i + 1].as_str());
+                        i += 2;
+                    }
+                    "--git" if i + 1 < args.len() => {
+                        git_url = Some(args[i + 1].as_str());
+                        i += 2;
+                    }
+                    "--rev" if i + 1 < args.len() => {
+                        git_rev = Some(args[i + 1].as_str());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown or incomplete flag `{other}`");
+                        process::exit(2);
+                    }
+                }
+            }
+            let res = match (dep_path, git_url) {
+                (Some(p), None) => kres_lang::pkg::add_path_dependency(&cwd, dep_name, p),
+                (None, Some(u)) => kres_lang::pkg::add_git_dependency(&cwd, dep_name, u, git_rev),
+                _ => {
+                    eprintln!("specify exactly one of --path <dir> or --git <url>");
+                    process::exit(2);
+                }
+            };
+            match res {
+                Ok(entry) => println!("added `{}` [sha256:{}]", entry.name, entry.sha256),
+                Err(e) => {
+                    eprintln!("pkg error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "lock" => {
+            let verify_only = args.len() == 4 && args[3] == "--verify";
+            if args.len() > 4 || (args.len() == 4 && !verify_only) {
+                eprintln!("Usage: kresc pkg lock [--verify]");
+                process::exit(2);
+            }
+            let res = if verify_only {
+                kres_lang::pkg::verify_lock(&cwd)
+            } else {
+                kres_lang::pkg::generate_lock(&cwd)
+            };
+            match res {
+                Ok(lock) => {
+                    let verb = if verify_only { "verified" } else { "locked" };
+                    println!("{verb} {} package(s)", lock.packages.len());
+                }
+                Err(e) => {
+                    eprintln!("pkg error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "list" => match kres_lang::pkg::format_dependency_list(&cwd) {
+            Ok(out) => print!("{out}"),
+            Err(e) => {
+                eprintln!("pkg error: {e}");
+                process::exit(1);
+            }
+        },
+        other => {
+            eprintln!("unknown pkg subcommand `{other}`");
+            process::exit(2);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() >= 2 && args[1] == "test" {
@@ -137,6 +250,17 @@ fn main() {
     }
     if args.len() >= 2 && args[1] == "fmt" {
         run_fmt_cli(&args);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "pkg" {
+        run_pkg_cli(&args);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "lsp" {
+        if let Err(e) = kres_lang::lsp::LspServer::run_stdio() {
+            eprintln!("lsp error: {e}");
+            process::exit(1);
+        }
         return;
     }
 
@@ -224,6 +348,8 @@ fn main() {
         eprintln!("       kresc --manifest [--arena-mb <N>] <input.kres>");
         eprintln!("       kresc test <input.kres>");
         eprintln!("       kresc fmt [--check] <input.kres>...");
+        eprintln!("       kresc pkg <init|add|lock|list> ...");
+        eprintln!("       kresc lsp");
         process::exit(2);
     }
     let in_path = positional[0];

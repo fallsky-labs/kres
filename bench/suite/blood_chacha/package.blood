@@ -1,0 +1,5 @@
+Package {
+    name: "blood_chacha"
+    version: "0.1.0"
+    entry: "blood_chacha.main"
+}

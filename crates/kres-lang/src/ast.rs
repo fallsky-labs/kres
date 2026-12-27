@@ -242,6 +242,7 @@ pub struct UseDecl {
     pub line: usize,
     pub path: String,
     pub is_std: bool,
+    pub is_pkg: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

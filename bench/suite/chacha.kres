@@ -1,0 +1,180 @@
+// bench/suite/chacha.kres — RFC 8439 ChaCha20, 65,536 blocks = 4 MiB (Kres)
+
+cap stdout : Stdout
+cap proc   : Process
+cap fuel   : Fuel
+
+set-fuel !fuel of 1000000
+
+set-val of 0 to checksum
+set-val of 0 to ctr
+looping fuel of 65536 {
+    set-val of 0x61707865 to x0
+    set-val of 0x3320646e to x1
+    set-val of 0x79622d32 to x2
+    set-val of 0x6b206574 to x3
+    set-val of 0x03020100 to x4
+    set-val of 0x07060504 to x5
+    set-val of 0x0b0a0908 to x6
+    set-val of 0x0f0e0d0c to x7
+    set-val of 0x13121110 to x8
+    set-val of 0x17161514 to x9
+    set-val of 0x1b1a1918 to x10
+    set-val of 0x1f1e1d1c to x11
+    set-val of ctr        to x12
+    set-val of 0x00000000 to x13
+    set-val of 0x4a000000 to x14
+    set-val of 0x00000000 to x15
+
+    looping fuel of 10 {
+        // Col 0: (x0, x4, x8, x12)
+        set-val of ((x0 + x4) & 0xFFFFFFFF) to x0
+        set-val of (x12 ^ x0) to t
+        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x12
+        set-val of ((x8 + x12) & 0xFFFFFFFF) to x8
+        set-val of (x4 ^ x8) to t
+        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x4
+        set-val of ((x0 + x4) & 0xFFFFFFFF) to x0
+        set-val of (x12 ^ x0) to t
+        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x12
+        set-val of ((x8 + x12) & 0xFFFFFFFF) to x8
+        set-val of (x4 ^ x8) to t
+        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x4
+
+        // Col 1: (x1, x5, x9, x13)
+        set-val of ((x1 + x5) & 0xFFFFFFFF) to x1
+        set-val of (x13 ^ x1) to t
+        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x13
+        set-val of ((x9 + x13) & 0xFFFFFFFF) to x9
+        set-val of (x5 ^ x9) to t
+        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x5
+        set-val of ((x1 + x5) & 0xFFFFFFFF) to x1
+        set-val of (x13 ^ x1) to t
+        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x13
+        set-val of ((x9 + x13) & 0xFFFFFFFF) to x9
+        set-val of (x5 ^ x9) to t
+        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x5
+
+        // Col 2: (x2, x6, x10, x14)
+        set-val of ((x2 + x6) & 0xFFFFFFFF) to x2
+        set-val of (x14 ^ x2) to t
+        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x14
+        set-val of ((x10 + x14) & 0xFFFFFFFF) to x10
+        set-val of (x6 ^ x10) to t
+        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x6
+        set-val of ((x2 + x6) & 0xFFFFFFFF) to x2
+        set-val of (x14 ^ x2) to t
+        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x14
+        set-val of ((x10 + x14) & 0xFFFFFFFF) to x10
+        set-val of (x6 ^ x10) to t
+        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x6
+
+        // Col 3: (x3, x7, x11, x15)
+        set-val of ((x3 + x7) & 0xFFFFFFFF) to x3
+        set-val of (x15 ^ x3) to t
+        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x15
+        set-val of ((x11 + x15) & 0xFFFFFFFF) to x11
+        set-val of (x7 ^ x11) to t
+        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x7
+        set-val of ((x3 + x7) & 0xFFFFFFFF) to x3
+        set-val of (x15 ^ x3) to t
+        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x15
+        set-val of ((x11 + x15) & 0xFFFFFFFF) to x11
+        set-val of (x7 ^ x11) to t
+        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x7
+
+        // Diag 0: (x0, x5, x10, x15)
+        set-val of ((x0 + x5) & 0xFFFFFFFF) to x0
+        set-val of (x15 ^ x0) to t
+        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x15
+        set-val of ((x10 + x15) & 0xFFFFFFFF) to x10
+        set-val of (x5 ^ x10) to t
+        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x5
+        set-val of ((x0 + x5) & 0xFFFFFFFF) to x0
+        set-val of (x15 ^ x0) to t
+        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x15
+        set-val of ((x10 + x15) & 0xFFFFFFFF) to x10
+        set-val of (x5 ^ x10) to t
+        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x5
+
+        // Diag 1: (x1, x6, x11, x12)
+        set-val of ((x1 + x6) & 0xFFFFFFFF) to x1
+        set-val of (x12 ^ x1) to t
+        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x12
+        set-val of ((x11 + x12) & 0xFFFFFFFF) to x11
+        set-val of (x6 ^ x11) to t
+        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x6
+        set-val of ((x1 + x6) & 0xFFFFFFFF) to x1
+        set-val of (x12 ^ x1) to t
+        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x12
+        set-val of ((x11 + x12) & 0xFFFFFFFF) to x11
+        set-val of (x6 ^ x11) to t
+        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x6
+
+        // Diag 2: (x2, x7, x8, x13)
+        set-val of ((x2 + x7) & 0xFFFFFFFF) to x2
+        set-val of (x13 ^ x2) to t
+        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x13
+        set-val of ((x8 + x13) & 0xFFFFFFFF) to x8
+        set-val of (x7 ^ x8) to t
+        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x7
+        set-val of ((x2 + x7) & 0xFFFFFFFF) to x2
+        set-val of (x13 ^ x2) to t
+        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x13
+        set-val of ((x8 + x13) & 0xFFFFFFFF) to x8
+        set-val of (x7 ^ x8) to t
+        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x7
+
+        // Diag 3: (x3, x4, x9, x14)
+        set-val of ((x3 + x4) & 0xFFFFFFFF) to x3
+        set-val of (x14 ^ x3) to t
+        set-val of (((t & 0xFFFF) * 65536) | (t / 65536)) to x14
+        set-val of ((x9 + x14) & 0xFFFFFFFF) to x9
+        set-val of (x4 ^ x9) to t
+        set-val of (((t & 0xFFFFF) * 4096) | (t / 1048576)) to x4
+        set-val of ((x3 + x4) & 0xFFFFFFFF) to x3
+        set-val of (x14 ^ x3) to t
+        set-val of (((t & 0xFFFFFF) * 256) | (t / 16777216)) to x14
+        set-val of ((x9 + x14) & 0xFFFFFFFF) to x9
+        set-val of (x4 ^ x9) to t
+        set-val of (((t & 0x1FFFFFF) * 128) | (t / 33554432)) to x4
+    }
+
+    set-val of ((x0  + 0x61707865) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x1  + 0x3320646e) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x2  + 0x79622d32) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x3  + 0x6b206574) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x4  + 0x03020100) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x5  + 0x07060504) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x6  + 0x0b0a0908) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x7  + 0x0f0e0d0c) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x8  + 0x13121110) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x9  + 0x17161514) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x10 + 0x1b1a1918) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x11 + 0x1f1e1d1c) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x12 + ctr)        & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x13 + 0x00000000) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x14 + 0x4a000000) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+    set-val of ((x15 + 0x00000000) & 0xFFFFFFFF) to w
+    set-val of ((checksum ^ w) + w) to checksum
+
+    add-val !ctr of 1
+}
+
+out-num of checksum via stdout
+seal-exit of 0 via proc

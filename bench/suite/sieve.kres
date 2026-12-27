@@ -1,0 +1,49 @@
+// bench/suite/sieve.kres — Sieve of Eratosthenes up to N = 2,000,000 (Kres)
+
+cap arena  : Arena
+cap stdout : Stdout
+cap proc   : Process
+cap fuel   : Fuel
+
+set-fuel !fuel of 20000000
+
+alloc-slab in arena of 2000000 to comp
+
+set-val of 2 to p
+looping fuel of 1500 {
+    set-val of (p * p) to pp
+    if pp >= 2000000 {
+        break
+    }
+    load-u8 in arena of (comp + p) to flag
+    if flag == 0 {
+        set-val of pp to m
+        looping fuel of 1000000 {
+            if m >= 2000000 {
+                break
+            }
+            store-u8 in arena from (comp + m) of 1
+            add-val !m of p
+        }
+    }
+    add-val !p of 1
+}
+
+set-val of 0 to count
+set-val of 0 to sum
+set-val of 2 to i
+looping fuel of 2000000 {
+    if i >= 2000000 {
+        break
+    }
+    load-u8 in arena of (comp + i) to flag
+    if flag == 0 {
+        add-val !count of 1
+        add-val !sum of i
+    }
+    add-val !i of 1
+}
+
+out-num of count via stdout
+out-num of sum via stdout
+seal-exit of 0 via proc

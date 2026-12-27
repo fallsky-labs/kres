@@ -1,0 +1,42 @@
+namespace blood_mandel
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let step: f64 = 3.0 / 512.0
+    let total: u64 = 0u64
+    let py: u64 = 0u64
+    while py < 512u64 {
+        let cy: f64 = -1.5 + py.to_f64() * step
+        let px: u64 = 0u64
+        while px < 512u64 {
+            let cx: f64 = -2.0 + px.to_f64() * step
+            let zx: f64 = 0.0
+            let zy: f64 = 0.0
+            let iter: u64 = 0u64
+            while iter < 100u64 {
+                let zx2: f64 = zx * zx
+                let zy2: f64 = zy * zy
+                if zx2 + zy2 > 4.0 {
+                    break
+                }
+                let ny: f64 = 2.0 * zx * zy + cy
+                zx = zx2 - zy2 + cx
+                zy = ny
+                iter = iter + 1u64
+            }
+            total = total + iter
+            px = px + 1u64
+        }
+        py = py + 1u64
+    }
+
+    let out = "${total}\n"
+    try {
+        std.sys.Stdio.write_out(out)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: write failed")
+            return 1u8
+        }
+    }
+    0u8
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "blood_mandel"
+    version: "0.1.0"
+    entry: "blood_mandel.main"
+}

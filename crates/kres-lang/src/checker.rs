@@ -423,6 +423,19 @@ fn declared_fn_ring(f: &FnDef) -> u8 {
     r
 }
 
+/// Computes the effective privilege ring (`0..=3`) for each `def-fn` in `prog`.
+/// Falls back to declared capability/annotation rings when the call graph has errors.
+pub(crate) fn infer_fn_rings(prog: &Program) -> Vec<u8> {
+    if let Ok((_, rings)) = verify_acyclic_call_graph(prog) {
+        rings
+    } else {
+        prog.fns
+            .iter()
+            .map(|f| f.ring.unwrap_or_else(|| declared_fn_ring(f)))
+            .collect()
+    }
+}
+
 fn verify_acyclic_call_graph(prog: &Program) -> Result<(CallGraphStats, Vec<u8>), CompileError> {
     let mut fn_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut node_names: Vec<String> = Vec::with_capacity(prog.fns.len() + 1);

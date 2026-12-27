@@ -180,11 +180,13 @@ pub fn scan_uses(src: &str) -> Result<Vec<UseDecl>, CompileError> {
                                 line,
                                 path,
                                 is_std: false,
+                                is_pkg: false,
                             });
                             i += 2;
                             continue;
                         }
-                        TokenKind::Ident(root) if root == "std" => {
+                        TokenKind::Ident(root) => {
+                            let is_std = root == "std";
                             let mut j = i + 2;
                             let mut parts = Vec::new();
                             while matches!(
@@ -203,10 +205,16 @@ pub fn scan_uses(src: &str) -> Result<Vec<UseDecl>, CompileError> {
                                 }
                             }
                             if !parts.is_empty() {
+                                let path = if is_std {
+                                    parts.join(".")
+                                } else {
+                                    format!("{root}.{}", parts.join("."))
+                                };
                                 uses.push(UseDecl {
                                     line,
-                                    path: parts.join("."),
-                                    is_std: true,
+                                    path,
+                                    is_std,
+                                    is_pkg: !is_std,
                                 });
                                 i = j;
                                 continue;
@@ -407,13 +415,14 @@ impl Parser {
                     line: kw.line,
                     path,
                     is_std: false,
+                    is_pkg: false,
                 })
             }
-            Some(Token { kind: TokenKind::Ident(root), line }) if root == "std" => {
+            Some(Token { kind: TokenKind::Ident(root), line }) => {
                 if !matches!(self.peek(), Some(Token { kind: TokenKind::Dot, .. })) {
                     return Err(CompileError::Parse {
                         line,
-                        msg: "expected `.<module>` after `use std`".into(),
+                        msg: format!("expected `.<module>` after `use {root}`"),
                     });
                 }
                 let mut parts = Vec::new();
@@ -422,10 +431,17 @@ impl Parser {
                     let (seg, _) = self.expect_ident(line)?;
                     parts.push(seg);
                 }
+                let is_std = root == "std";
+                let path = if is_std {
+                    parts.join(".")
+                } else {
+                    format!("{root}.{}", parts.join("."))
+                };
                 Ok(UseDecl {
                     line: kw.line,
-                    path: parts.join("."),
-                    is_std: true,
+                    path,
+                    is_std,
+                    is_pkg: !is_std,
                 })
             }
             Some(tok) => Err(CompileError::Parse {

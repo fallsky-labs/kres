@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::{CompileError, EnumDef, FnDef, Program, StructDef, UseDecl};
 use crate::parser::{parse_program, parse_program_with_extra_verbs, scan_uses};
+use crate::pkg;
 
 fn find_std_dir(base_dir: Option<&Path>) -> Option<PathBuf> {
     if let Ok(custom) = env::var("KRES_STD_DIR") {
@@ -64,6 +65,33 @@ fn resolve_use_path(u: &UseDecl, base_dir: Option<&Path>) -> Result<PathBuf, Com
         })?;
         let rel = u.path.replace('.', "/") + ".kres";
         std_dir.join(rel)
+    } else if u.is_pkg {
+        let (pkg_name, mod_name) =
+            u.path
+                .split_once('.')
+                .ok_or_else(|| CompileError::ImportNotFound {
+                    line: u.line,
+                    path: u.path.clone(),
+                })?;
+        let start = base_dir.unwrap_or_else(|| Path::new("."));
+        let manifest_dir =
+            pkg::find_manifest_dir(start).ok_or_else(|| CompileError::ImportNotFound {
+                line: u.line,
+                path: format!("{} (no {} found)", u.path, pkg::MANIFEST_FILE),
+            })?;
+        let pkg_dir = pkg::resolve_dependency_dir(&manifest_dir, pkg_name).map_err(|e| {
+            CompileError::ImportNotFound {
+                line: u.line,
+                path: format!("{} ({e})", u.path),
+            }
+        })?;
+        let rel = mod_name.replace('.', "/") + ".kres";
+        let in_src = pkg_dir.join("src").join(&rel);
+        if in_src.is_file() {
+            in_src
+        } else {
+            pkg_dir.join(rel)
+        }
     } else if let Some(base) = base_dir {
         base.join(&u.path)
     } else {

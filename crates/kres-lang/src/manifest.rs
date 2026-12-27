@@ -269,13 +269,13 @@ pub fn format_compile_ok_json(output: &str, bytes: usize, m: &ProgramManifest) -
     )
 }
 
-struct ErrorDetails {
-    line: usize,
-    invariant: &'static str,
-    kind: &'static str,
-    message: String,
-    symbol: String,
-    suggested_fix: String,
+pub(crate) struct ErrorDetails {
+    pub(crate) line: usize,
+    pub(crate) invariant: &'static str,
+    pub(crate) kind: &'static str,
+    pub(crate) message: String,
+    pub(crate) symbol: String,
+    pub(crate) suggested_fix: String,
 }
 
 fn case_label(c: Case) -> &'static str {
@@ -292,7 +292,7 @@ fn case_label(c: Case) -> &'static str {
     }
 }
 
-fn error_details(err: &CompileError) -> ErrorDetails {
+pub(crate) fn error_details(err: &CompileError) -> ErrorDetails {
     match err {
         CompileError::Lex { line, msg } => ErrorDetails {
             line: *line,

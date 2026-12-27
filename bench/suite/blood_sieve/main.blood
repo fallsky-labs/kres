@@ -1,0 +1,45 @@
+namespace blood_sieve
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let n: u64 = 2000000u64
+    let comp: Vec<u8> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        comp.push(0u8)
+        k = k + 1u64
+    }
+
+    let p: u64 = 2u64
+    while p * p < n {
+        if comp[p] == 0u8 {
+            let m: u64 = p * p
+            while m < n {
+                comp[m] = 1u8
+                m = m + p
+            }
+        }
+        p = p + 1u64
+    }
+
+    let count: u64 = 0u64
+    let sum: u64 = 0u64
+    let i: u64 = 2u64
+    while i < n {
+        if comp[i] == 0u8 {
+            count = count + 1u64
+            sum = sum + i
+        }
+        i = i + 1u64
+    }
+
+    let out = "${count}\n${sum}\n"
+    try {
+        std.sys.Stdio.write_out(out)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: write failed")
+            return 1u8
+        }
+    }
+    0u8
+}

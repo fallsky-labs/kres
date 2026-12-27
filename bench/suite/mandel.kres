@@ -1,0 +1,42 @@
+// bench/suite/mandel.kres — IEEE-754 f64 Mandelbrot 512x512, max_iter=100 (Kres)
+
+cap stdout : Stdout
+cap proc   : Process
+cap fuel   : Fuel
+
+set-fuel !fuel of 50000000
+
+set-f64 of (3.0 / 512.0) to step
+set-val of 0 to total
+set-val of 0 to py
+
+looping fuel of 512 {
+    u64-to-f64 of py to fpy
+    set-f64 of (-1.5 + (fpy * step)) to cy
+    set-val of 0 to px
+    looping fuel of 512 {
+        u64-to-f64 of px to fpx
+        set-f64 of (-2.0 + (fpx * step)) to cx
+        set-f64 of 0.0 to zx
+        set-f64 of 0.0 to zy
+        set-val of 0 to iter
+        looping fuel of 100 {
+            set-f64 of (zx * zx) to zx2
+            set-f64 of (zy * zy) to zy2
+            set-f64 of (zx2 + zy2) to mag2
+            if mag2 > 4.0 {
+                break
+            }
+            set-f64 of (((2.0 * zx) * zy) + cy) to ny
+            set-f64 of ((zx2 - zy2) + cx) to zx
+            set-f64 of ny to zy
+            add-val !iter of 1
+        }
+        add-val !total of iter
+        add-val !px of 1
+    }
+    add-val !py of 1
+}
+
+out-num of total via stdout
+seal-exit of 0 via proc

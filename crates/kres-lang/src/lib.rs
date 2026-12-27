@@ -8,9 +8,11 @@ pub mod emit_x64;
 pub mod fmt;
 pub mod ir;
 pub mod lexer;
+pub mod lsp;
 pub mod manifest;
 pub mod modules;
 pub mod parser;
+pub mod pkg;
 pub mod runtime;
 
 pub use ast::{
@@ -21,11 +23,13 @@ pub use ast::{
 pub use emit_x64::CompileArtifact;
 pub use fmt::format_kres;
 pub use ir::{ArenaState, CallGraphStats, IrExpr, IrFn, IrProgram, IrStmt, MemWidth};
+pub use lsp::LspServer;
 pub use manifest::{
     build_manifest, format_compile_error_json, format_compile_ok_json, manifest_from_ir,
     manifest_to_json, ProgramManifest,
 };
 pub use modules::{parse_file_with_imports, parse_source_with_base, resolve_imports};
+pub use pkg::{DependencySpec, LockEntry, Lockfile, Manifest, PkgError};
 pub use runtime::{BufferLogger, Logger, RoutineError};
 
 /// Single unified front-end pipeline: Source -> AST -> (DAG imports) -> Typed/Checked IR.
@@ -3461,5 +3465,148 @@ seal-exit of 42 via proc
         let (code, stdout, stderr) = run_elf("ffi_libc_strlen", &elf);
         assert_eq!(code, 0, "stderr: {stderr}");
         assert_eq!(stdout, "MISS_OK\n15\n15\n500\nARENA_INTACT\n");
+    }
+
+    #[test]
+    fn pkg_init_add_lock_verify_and_use_module_import_end_to_end() {
+        let root = std::env::temp_dir().join(format!("kres_pkg_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lib_dir = root.join("mylib");
+        let app_dir = root.join("myapp");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+
+        // 1. Scaffold library & app packages via pkg API
+        pkg::init_package(&lib_dir, "mylib").unwrap();
+        pkg::init_package(&app_dir, "myapp").unwrap();
+        std::fs::write(
+            lib_dir.join("src/math.kres"),
+            "def-fn triple-it of x to out {\n    set-val of (x * 3) to out\n}\n",
+        )
+        .unwrap();
+
+        // 2. Add local path dependency -> writes kres.toml + SHA-256 kres.lock
+        let entry = pkg::add_path_dependency(&app_dir, "mylib", "../mylib").unwrap();
+        assert_eq!(entry.sha256.len(), 64, "SHA-256 hex digest must be 64 chars");
+        assert!(app_dir.join("kres.lock").is_file());
+
+        // Round-trip manifest & lockfile verification
+        let lock = pkg::verify_lock(&app_dir).unwrap();
+        assert_eq!(lock.packages["mylib"].sha256, entry.sha256);
+
+        let list_out = pkg::format_dependency_list(&app_dir).unwrap();
+        assert!(list_out.contains("myapp v0.1.0"));
+        assert!(list_out.contains(&entry.sha256));
+
+        // 3. Import `use mylib.math`, compile, and execute on silicon
+        let main_path = app_dir.join("src/main.kres");
+        std::fs::write(
+            &main_path,
+            "use mylib.math\ncap stdout : Stdout\ntriple-it of 14 to res\nout-num of res via stdout\n",
+        )
+        .unwrap();
+
+        let elf = compile_file_to_elf64(&main_path).unwrap();
+        let (code, stdout, stderr) = run_elf("pkg_mylib_math", &elf.elf);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "42\n");
+
+        // 4. Tamper with a single byte in mylib -> verify_lock AND compile MUST fail closed!
+        std::fs::write(
+            lib_dir.join("src/math.kres"),
+            "def-fn triple-it of x to out {\n    set-val of (x * 4) to out\n}\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            pkg::verify_lock(&app_dir),
+            Err(PkgError::LockMismatch { ref name, .. }) if name == "mylib"
+        ));
+        let tampered_err = compile_file_to_elf64(&main_path).unwrap_err();
+        assert!(
+            format!("{tampered_err:?}").contains("sha256 mismatch"),
+            "expected sha256 mismatch error, got {tampered_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lsp_initialize_diagnostics_hover_definition_and_formatting_roundtrip() {
+        let mut server = LspServer::new();
+
+        // 1. initialize
+        let init_replies = server.handle_message(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        );
+        assert_eq!(init_replies.len(), 1);
+        assert!(init_replies[0].contains("\"textDocumentSync\":1"));
+        assert!(init_replies[0].contains("\"hoverProvider\":true"));
+        assert!(init_replies[0].contains("\"definitionProvider\":true"));
+        assert!(init_replies[0].contains("\"documentFormattingProvider\":true"));
+
+        // initialized notification yields no response
+        assert!(server
+            .handle_message(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+            .is_empty());
+
+        // 2. didOpen with valid messy source -> 0 diagnostics
+        let valid_src = "cap   stdout :  Stdout\n\n\nstruct Point {\n    x : U64\n    y : U32\n}\n\ndef-fn greet of n via s : Stdout {\n    out-num of n via s\n}\n\ngreet of 7 via stdout\n";
+        let escaped_valid = manifest::json_escape(valid_src);
+        let open_ok = server.handle_message(&format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///tmp/demo.kres\",\"languageId\":\"kres\",\"version\":1,\"text\":\"{escaped_valid}\"}}}}}}"
+        ));
+        assert_eq!(open_ok.len(), 1);
+        assert!(open_ok[0].contains("textDocument/publishDiagnostics"));
+        assert!(open_ok[0].contains("\"diagnostics\":[]"));
+
+        // 3. hover on `greet` shows signature + inferred ring 2
+        let hover_fn = server.handle_message(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///tmp/demo.kres"},"position":{"line":12,"character":2}}}"#,
+        );
+        assert_eq!(hover_fn.len(), 1);
+        assert!(hover_fn[0].contains("def-fn greet"));
+        assert!(hover_fn[0].contains("ring 2"));
+
+        // hover on `Point` shows fields & byte size
+        let hover_struct = server.handle_message(
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///tmp/demo.kres"},"position":{"line":3,"character":8}}}"#,
+        );
+        assert_eq!(hover_struct.len(), 1);
+        assert!(hover_struct[0].contains("struct Point"));
+        assert!(hover_struct[0].contains("16 bytes"));
+
+        // 4. definition on call to `greet` jumps to line 8 (0-indexed)
+        let def_reply = server.handle_message(
+            r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///tmp/demo.kres"},"position":{"line":12,"character":2}}}"#,
+        );
+        assert_eq!(def_reply.len(), 1);
+        assert!(def_reply[0].contains("\"line\":8"));
+
+        // 5. formatting returns a TextEdit normalizing whitespace
+        let fmt_reply = server.handle_message(
+            r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///tmp/demo.kres"},"options":{"tabSize":4,"insertSpaces":true}}}"#,
+        );
+        assert_eq!(fmt_reply.len(), 1);
+        assert!(fmt_reply[0].contains("cap stdout : Stdout"));
+
+        // 6. didChange to invalid source -> emits diagnostic with invariant code + suggested fix
+        let bad_src = "raw count : U64\nif no count {\n    abort\n}\n";
+        let escaped_bad = manifest::json_escape(bad_src);
+        let change_bad = server.handle_message(&format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///tmp/demo.kres\",\"version\":2}},\"contentChanges\":[{{\"text\":\"{escaped_bad}\"}}]}}}}"
+        ));
+        assert_eq!(change_bad.len(), 1);
+        assert!(change_bad[0].contains("I-1:NonOptionalIfNo"));
+        assert!(change_bad[0].contains("Fix:"));
+
+        // 7. shutdown + exit lifecycle
+        let shut = server.handle_message(r#"{"jsonrpc":"2.0","id":6,"method":"shutdown"}"#);
+        assert_eq!(shut.len(), 1);
+        assert!(shut[0].contains("\"result\":null"));
+        assert!(!server.should_exit());
+        assert!(server
+            .handle_message(r#"{"jsonrpc":"2.0","method":"exit"}"#)
+            .is_empty());
+        assert!(server.should_exit());
     }
 }
