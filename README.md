@@ -6,9 +6,9 @@
   </picture>
 </p>
 
-*Kres* (Polish for *boundary / limit / edge*) is a self-hosted, bare-metal, bounded systems programming language and deterministic runtime—built with zero external dependencies, no LLVM, and no `libc`.
+*Kres* (Polish for *boundary / limit / edge*) is a self-hosted, bare-metal, bounded systems programming language and deterministic runtime **designed with AI agents in mind**—combining sub-millisecond compile loops, hardware-enforced safety boundaries, structured `--json` diagnostics, and pre-execution `--manifest` capability proofs with zero external dependencies, no LLVM, and no `libc`.
 
-> **Status & Platform:** Kres is a fun experimental side project—designed from first principles and built collaboratively with Google's Gemini models (Neon & Helium). Native backends emit static W^X ELF64 binaries for **Linux x86-64** and **Linux AArch64** (`--target rust` for portable builds). `cap ffi` is an opt-in Ring 3 escape hatch explicitly flagged in `kresc --manifest`.
+> **Status & Platform:** Kres is a fun experimental side project—conceived from first principles for AI-agent workflows and built collaboratively with Google's Gemini models (Neon & Helium). Native backends emit static W^X ELF64 binaries for **Linux x86-64** and **Linux AArch64** (`--target rust` for portable builds). `cap ffi` is an opt-in Ring 3 escape hatch explicitly flagged in `kresc --manifest`.
 
 ## What Kres Looks Like
 
