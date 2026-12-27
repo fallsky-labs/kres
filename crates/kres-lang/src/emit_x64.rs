@@ -84,6 +84,63 @@ const fn align_up(val: u64, align: u64) -> u64 {
     (val + align - 1) & !(align - 1)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MagicU64 {
+    pub magic: u64,
+    pub shift: u8,
+    pub add: bool,
+}
+
+/// Computes exact unsigned 64-bit Granlund-Montgomery / Hacker's Delight magic multiplier
+/// for non-power-of-two divisor `d` with `1 < d < (1u64 << 63)`.
+/// Uses pure 64-bit arithmetic matching `selfhost/kresc.kres`.
+pub fn magic_u64(d: u64) -> MagicU64 {
+    debug_assert!(d > 1 && d < (1u64 << 63) && !d.is_power_of_two());
+    let two63: u64 = 1u64 << 63;
+    let t: u64 = (u64::MAX - d) + 1; // 2^64 - d
+    let nc: u64 = u64::MAX - (t % d); // 2^64 - 1 - (2^64 % d)
+    let mut p: u32 = 63;
+    let mut q1: u64 = two63 / nc;
+    let mut r1: u64 = two63 - q1 * nc;
+    let mut q2: u64 = (two63 - 1) / d;
+    let mut r2: u64 = (two63 - 1) - q2 * d;
+    let mut add = false;
+
+    loop {
+        p += 1;
+        if r1 >= nc - r1 {
+            q1 = q1.wrapping_mul(2).wrapping_add(1);
+            r1 -= nc - r1;
+        } else {
+            q1 = q1.wrapping_mul(2);
+            r1 = r1.wrapping_mul(2);
+        }
+        if r2 >= d - 1 - r2 {
+            if q2 >= two63 - 1 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2).wrapping_add(1);
+            r2 -= d - 1 - r2;
+        } else {
+            if q2 >= two63 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2);
+            r2 = r2.wrapping_mul(2).wrapping_add(1);
+        }
+        let delta = d - 1 - r2;
+        if p >= 128 || q1 > delta || (q1 == delta && r1 != 0) {
+            break;
+        }
+    }
+
+    MagicU64 {
+        magic: q2.wrapping_add(1),
+        shift: (p - 64) as u8,
+        add,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompileArtifact {
     pub elf: Vec<u8>,
@@ -232,6 +289,176 @@ impl X64Emitter {
         let rex = 0x48 | if dst >= 8 { 1 } else { 0 };
         let modrm = 0xE0 | (dst & 7);
         self.emit(&[rex, 0x83, modrm, imm8]);
+    }
+
+    fn shr_r64_imm8(&mut self, dst: u8, imm8: u8) {
+        if imm8 == 0 {
+            return;
+        }
+        let rex = 0x48 | if dst >= 8 { 1 } else { 0 };
+        if imm8 == 1 {
+            self.emit(&[rex, 0xD1, 0xE8 | (dst & 7)]);
+        } else {
+            self.emit(&[rex, 0xC1, 0xE8 | (dst & 7), imm8]);
+        }
+    }
+
+    fn and_rax_imm(&mut self, mask: u64) {
+        if mask <= 127 {
+            self.and_r64_imm8(RAX, mask as u8);
+        } else if mask <= i32::MAX as u64 {
+            self.emit(&[0x48, 0x25]);
+            self.emit(&(mask as u32).to_le_bytes());
+        } else {
+            self.mov_r64_imm64(RCX, mask);
+            self.and_r64_r64(RAX, RCX);
+        }
+    }
+
+    fn add_rax_imm_checked(&mut self, imm: u64) {
+        if imm == 0 {
+            return;
+        }
+        if imm <= 127 {
+            self.add_r64_imm8(RAX, imm as u8);
+        } else if imm <= i32::MAX as u64 {
+            self.emit(&[0x48, 0x05]);
+            self.emit(&(imm as u32).to_le_bytes());
+        } else {
+            self.mov_r64_imm64(RCX, imm);
+            self.add_r64_r64(RAX, RCX);
+        }
+        self.jcc(CC_JC, "__trap_math");
+    }
+
+    fn sub_rax_imm_checked(&mut self, imm: u64) {
+        if imm == 0 {
+            return;
+        }
+        if imm <= 127 {
+            self.sub_r64_imm8(RAX, imm as u8);
+        } else if imm <= i32::MAX as u64 {
+            self.emit(&[0x48, 0x2D]);
+            self.emit(&(imm as u32).to_le_bytes());
+        } else {
+            self.mov_r64_imm64(RCX, imm);
+            self.sub_r64_r64(RAX, RCX);
+        }
+        self.jcc(CC_JC, "__trap_math");
+    }
+
+    fn or_rax_imm(&mut self, imm: u64) {
+        if imm == 0 {
+            return;
+        }
+        if imm <= 127 {
+            self.emit(&[0x48, 0x83, 0xC8, imm as u8]);
+        } else if imm <= i32::MAX as u64 {
+            self.emit(&[0x48, 0x0D]);
+            self.emit(&(imm as u32).to_le_bytes());
+        } else {
+            self.mov_r64_imm64(RCX, imm);
+            self.or_r64_r64(RAX, RCX);
+        }
+    }
+
+    fn xor_rax_imm(&mut self, imm: u64) {
+        if imm == 0 {
+            return;
+        }
+        if imm <= 127 {
+            self.xor_r64_imm8(RAX, imm as u8);
+        } else if imm <= i32::MAX as u64 {
+            self.emit(&[0x48, 0x35]);
+            self.emit(&(imm as u32).to_le_bytes());
+        } else {
+            self.mov_r64_imm64(RCX, imm);
+            self.xor_r64_r64(RAX, RCX);
+        }
+    }
+
+    fn cmp_rax_imm(&mut self, imm: u64) {
+        if imm <= 127 {
+            self.emit(&[0x48, 0x83, 0xF8, imm as u8]);
+        } else if imm <= i32::MAX as u64 {
+            self.emit(&[0x48, 0x3D]);
+            self.emit(&(imm as u32).to_le_bytes());
+        } else {
+            self.mov_r64_imm64(RCX, imm);
+            self.cmp_r64_r64(RAX, RCX);
+        }
+    }
+
+    fn imul_rdx_rcx(&mut self) {
+        self.emit(&[0x48, 0x0F, 0xAF, 0xD1]); // imul rdx, rcx
+    }
+
+    fn emit_div_rem_const(&mut self, is_rem: bool, d: u64) {
+        // Dividend in RAX. Result in RAX. Clobbers RCX, RDX, R8.
+        if d == 0 {
+            self.jmp("__trap_math");
+            return;
+        }
+        if d == 1 {
+            if is_rem {
+                self.xor_r64_r64(RAX, RAX);
+            }
+            return;
+        }
+        if d.is_power_of_two() {
+            if is_rem {
+                self.and_rax_imm(d - 1);
+            } else {
+                self.shr_r64_imm8(RAX, d.trailing_zeros() as u8);
+            }
+            return;
+        }
+        if d >= (1u64 << 63) {
+            // For d >= 2^63: q = (n >= d) as u64, r = if n >= d { n - d } else { n }
+            self.mov_r64_imm64(RCX, d);
+            self.cmp_r64_r64(RAX, RCX);
+            if is_rem {
+                self.mov_r64_r64(RDX, RAX);
+                self.sub_r64_r64(RDX, RCX);
+                self.emit(&[0x48, 0x0F, 0x43, 0xC2]); // cmovae rax, rdx
+            } else {
+                self.setcc_rax(0x93); // setae al; movzx rax, al
+            }
+            return;
+        }
+
+        let m = magic_u64(d);
+        if is_rem || m.add {
+            self.mov_r64_r64(R8, RAX);
+        }
+        self.mov_r64_imm64(RCX, m.magic);
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx -> rdx = high64(n * magic)
+        if m.add {
+            self.mov_r64_r64(RAX, R8);
+            self.sub_r64_r64(RAX, RDX);
+            self.shr_r64_imm8(RAX, 1);
+            self.add_r64_r64(RAX, RDX);
+            if m.shift > 1 {
+                self.shr_r64_imm8(RAX, m.shift - 1);
+            }
+            if is_rem {
+                self.mov_r64_imm64(RCX, d);
+                self.mov_r64_r64(RDX, RAX);
+                self.imul_rdx_rcx();
+                self.mov_r64_r64(RAX, R8);
+                self.sub_r64_r64(RAX, RDX);
+            }
+        } else {
+            self.shr_r64_imm8(RDX, m.shift);
+            if is_rem {
+                self.mov_r64_imm64(RCX, d);
+                self.imul_rdx_rcx();
+                self.mov_r64_r64(RAX, R8);
+                self.sub_r64_r64(RAX, RDX);
+            } else {
+                self.mov_r64_r64(RAX, RDX);
+            }
+        }
     }
 
     fn mul_rcx_checked(&mut self) {
@@ -580,20 +807,90 @@ impl X64Codegen {
             }
             IrExpr::BinOp { op, lhs, rhs, .. } => {
                 self.emit_expr(scope, lhs)?;
-                self.asm.push_r64(RAX);
-                self.emit_expr(scope, rhs)?;
-                self.asm.mov_r64_r64(RCX, RAX);
-                self.asm.pop_r64(RAX);
-                self.emit_binop(*op);
+                match (*op, rhs.as_ref()) {
+                    (BinOp::Div, IrExpr::Int(d)) => {
+                        self.asm.emit_div_rem_const(false, *d);
+                    }
+                    (BinOp::Rem, IrExpr::Int(d)) => {
+                        self.asm.emit_div_rem_const(true, *d);
+                    }
+                    (BinOp::Mul, IrExpr::Int(0)) => {
+                        self.asm.xor_r64_r64(RAX, RAX);
+                    }
+                    (BinOp::Mul, IrExpr::Int(1)) => {}
+                    (BinOp::Add, IrExpr::Int(imm)) => {
+                        self.asm.add_rax_imm_checked(*imm);
+                    }
+                    (BinOp::Sub, IrExpr::Int(imm)) => {
+                        self.asm.sub_rax_imm_checked(*imm);
+                    }
+                    (BinOp::BitAnd, IrExpr::Int(imm)) => {
+                        self.asm.and_rax_imm(*imm);
+                    }
+                    (BinOp::BitOr, IrExpr::Int(imm)) => {
+                        self.asm.or_rax_imm(*imm);
+                    }
+                    (BinOp::BitXor, IrExpr::Int(imm)) => {
+                        self.asm.xor_rax_imm(*imm);
+                    }
+                    (
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                        IrExpr::Int(imm),
+                    ) => {
+                        self.asm.cmp_rax_imm(*imm);
+                        let cc = match op {
+                            BinOp::Eq => 0x94,
+                            BinOp::Ne => 0x95,
+                            BinOp::Lt => 0x92,
+                            BinOp::Le => 0x96,
+                            BinOp::Gt => 0x97,
+                            BinOp::Ge => 0x93,
+                            _ => unreachable!(),
+                        };
+                        self.asm.setcc_rax(cc);
+                    }
+                    (_, IrExpr::Int(imm)) => {
+                        self.asm.mov_r64_imm64(RCX, *imm);
+                        self.emit_binop(*op);
+                    }
+                    (_, IrExpr::Var { name, .. }) => {
+                        let vs = scope.vars.get(name).ok_or_else(|| CompileError::UndefinedIdent {
+                            line: 0,
+                            name: name.clone(),
+                        })?;
+                        self.asm.load_slot(RCX, vs.val_slot);
+                        self.emit_binop(*op);
+                    }
+                    _ => {
+                        self.asm.push_r64(RAX);
+                        self.emit_expr(scope, rhs)?;
+                        self.asm.mov_r64_r64(RCX, RAX);
+                        self.asm.pop_r64(RAX);
+                        self.emit_binop(*op);
+                    }
+                }
                 Ok(())
             }
             IrExpr::BuiltinDiff { lhs, rhs } => {
                 self.emit_expr(scope, lhs)?;
-                self.asm.push_r64(RAX);
-                self.emit_expr(scope, rhs)?;
-                self.asm.mov_r64_r64(RCX, RAX);
-                self.asm.pop_r64(RAX);
-                self.emit_binop(BinOp::Sub);
+                match rhs.as_ref() {
+                    IrExpr::Int(imm) => self.asm.sub_rax_imm_checked(*imm),
+                    IrExpr::Var { name, .. } => {
+                        let vs = scope.vars.get(name).ok_or_else(|| CompileError::UndefinedIdent {
+                            line: 0,
+                            name: name.clone(),
+                        })?;
+                        self.asm.load_slot(RCX, vs.val_slot);
+                        self.emit_binop(BinOp::Sub);
+                    }
+                    _ => {
+                        self.asm.push_r64(RAX);
+                        self.emit_expr(scope, rhs)?;
+                        self.asm.mov_r64_r64(RCX, RAX);
+                        self.asm.pop_r64(RAX);
+                        self.emit_binop(BinOp::Sub);
+                    }
+                }
                 Ok(())
             }
             IrExpr::UserCallExpr {
@@ -744,10 +1041,34 @@ impl X64Codegen {
                         line: 0,
                         name: target.clone(),
                     })?;
-                    self.emit_expr(scope, rhs)?;
-                    self.asm.mov_r64_r64(RCX, RAX);
                     self.asm.load_slot(RAX, vs.val_slot);
-                    self.emit_binop(*op);
+                    match (*op, rhs) {
+                        (BinOp::Div, IrExpr::Int(d)) => self.asm.emit_div_rem_const(false, *d),
+                        (BinOp::Rem, IrExpr::Int(d)) => self.asm.emit_div_rem_const(true, *d),
+                        (BinOp::Add, IrExpr::Int(imm)) => self.asm.add_rax_imm_checked(*imm),
+                        (BinOp::Sub, IrExpr::Int(imm)) => self.asm.sub_rax_imm_checked(*imm),
+                        (BinOp::Mul, IrExpr::Int(0)) => self.asm.xor_r64_r64(RAX, RAX),
+                        (BinOp::Mul, IrExpr::Int(1)) => {}
+                        (_, IrExpr::Int(imm)) => {
+                            self.asm.mov_r64_imm64(RCX, *imm);
+                            self.emit_binop(*op);
+                        }
+                        (_, IrExpr::Var { name, .. }) => {
+                            let rvs = *scope.vars.get(name).ok_or_else(|| CompileError::UndefinedIdent {
+                                line: 0,
+                                name: name.clone(),
+                            })?;
+                            self.asm.load_slot(RCX, rvs.val_slot);
+                            self.emit_binop(*op);
+                        }
+                        _ => {
+                            self.asm.push_r64(RAX);
+                            self.emit_expr(scope, rhs)?;
+                            self.asm.mov_r64_r64(RCX, RAX);
+                            self.asm.pop_r64(RAX);
+                            self.emit_binop(*op);
+                        }
+                    }
                     self.asm.store_slot(vs.val_slot, RAX);
                 }
                 IrStmt::Diff { lhs, rhs, out, .. } => {
@@ -820,6 +1141,28 @@ impl X64Codegen {
                         self.asm.store_slot(vs.val_slot, R13);
                     }
                     self.asm.mov_r64_r64(R13, RAX);
+                }
+                IrStmt::TryAllocSlab { size, out, .. } => {
+                    let fail_lbl = self.fresh_label("try_alloc_fail");
+                    let done_lbl = self.fresh_label("try_alloc_done");
+                    self.emit_expr(scope, size)?;
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::OptRaw)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.mov_r64_r64(RAX, R13);
+                    self.asm.add_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_JC, &fail_lbl);
+                    self.asm.cmp_r64_r64(RAX, R14);
+                    self.asm.jcc(CC_JA, &fail_lbl);
+                    self.asm.store_slot(vs.val_slot, R13);
+                    self.asm.mov_r64_r64(R13, RAX);
+                    self.asm.mov_r64_imm64(RAX, 1);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                    self.asm.jmp(&done_lbl);
+                    self.asm.label(fail_lbl);
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                    self.asm.label(done_lbl);
                 }
                 IrStmt::AllocStruct { size, out, .. } => {
                     self.asm.mov_r64_imm64(RCX, *size as u64);

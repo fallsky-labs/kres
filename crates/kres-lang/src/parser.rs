@@ -42,6 +42,7 @@ pub const BUILTIN_VERBS: &[&str] = &[
     "zong-swap",
     "kingwen-step",
     "alloc-slab",
+    "try-alloc-slab",
     "alloc-struct",
     "get-field",
     "set-field",
@@ -314,6 +315,31 @@ impl Parser {
         }
 
         let mut params = FnParams::default();
+        let mut ring: Option<u8> = None;
+        if matches!(
+            self.peek(),
+            Some(Token { kind: TokenKind::Ident(w), .. }) if w == "ring"
+        ) {
+            let rtok = self.bump().expect("ring");
+            match self.bump() {
+                Some(Token { kind: TokenKind::Int(n), line }) if n <= 3 => {
+                    ring = Some(n as u8);
+                    let _ = line;
+                }
+                Some(tok) => {
+                    return Err(CompileError::Parse {
+                        line: tok.line,
+                        msg: format!("expected ring level 0..=3, got {:?}", tok.kind),
+                    });
+                }
+                None => {
+                    return Err(CompileError::Parse {
+                        line: rtok.line,
+                        msg: "expected ring level 0..=3 after `ring`".into(),
+                    });
+                }
+            }
+        }
         let in_parens = matches!(self.peek(), Some(Token { kind: TokenKind::LParen, .. }));
         if in_parens {
             self.bump();
@@ -349,6 +375,7 @@ impl Parser {
                 return Ok(FnDef {
                     line: kw.line,
                     name,
+                    ring,
                     params,
                     local_decls,
                     body,
@@ -362,6 +389,7 @@ impl Parser {
                     return Ok(FnDef {
                         line: kw.line,
                         name,
+                        ring,
                         params,
                         local_decls,
                         body,
@@ -377,6 +405,32 @@ impl Parser {
                         });
                     }
                     params.mut_param = Some((p, l));
+                }
+                TokenKind::Ident(ref w) if w == "ring" => {
+                    let rtok = self.bump().expect("ring");
+                    if ring.is_some() {
+                        return Err(CompileError::Parse {
+                            line: rtok.line,
+                            msg: format!("duplicate `ring` annotation on `def-fn {name}`"),
+                        });
+                    }
+                    match self.bump() {
+                        Some(Token { kind: TokenKind::Int(n), .. }) if n <= 3 => {
+                            ring = Some(n as u8);
+                        }
+                        Some(tok) => {
+                            return Err(CompileError::Parse {
+                                line: tok.line,
+                                msg: format!("expected ring level 0..=3, got {:?}", tok.kind),
+                            });
+                        }
+                        None => {
+                            return Err(CompileError::Parse {
+                                line: rtok.line,
+                                msg: "expected ring level 0..=3 after `ring`".into(),
+                            });
+                        }
+                    }
                 }
                 TokenKind::Ident(ref w) if w == "of" => {
                     self.bump();

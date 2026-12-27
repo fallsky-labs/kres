@@ -359,7 +359,37 @@ fn scan_edges_iterative(
     Ok((edges, local_stack))
 }
 
-fn verify_acyclic_call_graph(prog: &Program) -> Result<CallGraphStats, CompileError> {
+const fn cap_ring(ty: ValueType) -> u8 {
+    match ty {
+        ValueType::Fuel => 0,
+        ValueType::Arena | ValueType::PingPongArena | ValueType::FixedPool => 1,
+        ValueType::Net | ValueType::Transport => 3,
+        ValueType::Fs
+        | ValueType::Args
+        | ValueType::Stdout
+        | ValueType::Process
+        | ValueType::BlockStore
+        | ValueType::Logger
+        | ValueType::Controller => 2,
+        _ => 0,
+    }
+}
+
+fn declared_fn_ring(f: &FnDef) -> u8 {
+    let mut r = 0u8;
+    if let Some((_, ty, _)) = &f.params.arena_cap {
+        r = r.max(cap_ring(*ty));
+    }
+    if let Some((_, ty, _)) = &f.params.via_cap {
+        r = r.max(cap_ring(*ty));
+    }
+    if f.params.fuel_cap.is_some() {
+        r = r.max(cap_ring(ValueType::Fuel));
+    }
+    r
+}
+
+fn verify_acyclic_call_graph(prog: &Program) -> Result<(CallGraphStats, Vec<u8>), CompileError> {
     let mut fn_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut node_names: Vec<String> = Vec::with_capacity(prog.fns.len() + 1);
     node_names.push("__entry".into());
@@ -393,6 +423,21 @@ fn verify_acyclic_call_graph(prog: &Program) -> Result<CallGraphStats, CompileEr
     let mut color = vec![Color::White; n];
     let mut max_depth = vec![0usize; n];
     let mut max_stack = vec![0usize; n];
+    let mut eff_ring = vec![0u8; n];
+    for (i, f) in prog.fns.iter().enumerate() {
+        let cap_r = declared_fn_ring(f);
+        if let Some(allowed) = f.ring {
+            if cap_r > allowed {
+                return Err(CompileError::RingViolation {
+                    line: f.line,
+                    fn_name: f.name.clone(),
+                    allowed_ring: allowed,
+                    required_ring: cap_r,
+                });
+            }
+        }
+        eff_ring[i + 1] = cap_r;
+    }
 
     for start in 0..n {
         if color[start] != Color::White {
@@ -435,13 +480,30 @@ fn verify_acyclic_call_graph(prog: &Program) -> Result<CallGraphStats, CompileEr
             } else {
                 let mut best_depth = 0usize;
                 let mut best_bytes = local_stack[u_idx];
+                let mut best_ring = eff_ring[u_idx];
                 for edge in &adj[u_idx] {
                     let v = edge.callee;
                     best_depth = best_depth.max(1 + max_depth[v]);
                     best_bytes = best_bytes.max(8 + max_stack[v]);
+                    let callee_ring = eff_ring[v];
+                    if u_idx > 0 {
+                        let caller = &prog.fns[u_idx - 1];
+                        if let Some(allowed) = caller.ring {
+                            if callee_ring > allowed {
+                                return Err(CompileError::RingViolation {
+                                    line: edge.line,
+                                    fn_name: caller.name.clone(),
+                                    allowed_ring: allowed,
+                                    required_ring: callee_ring,
+                                });
+                            }
+                        }
+                    }
+                    best_ring = best_ring.max(callee_ring);
                 }
                 max_depth[u_idx] = best_depth;
                 max_stack[u_idx] = best_bytes;
+                eff_ring[u_idx] = best_ring;
                 color[u_idx] = Color::Black;
                 active_path.pop();
                 dfs_stack.pop();
@@ -458,11 +520,14 @@ fn verify_acyclic_call_graph(prog: &Program) -> Result<CallGraphStats, CompileEr
         });
     }
 
-    Ok(CallGraphStats {
-        fn_count: prog.fns.len(),
-        max_call_depth: entry_depth,
-        max_stack_bytes: entry_stack_bytes,
-    })
+    Ok((
+        CallGraphStats {
+            fn_count: prog.fns.len(),
+            max_call_depth: entry_depth,
+            max_stack_bytes: entry_stack_bytes,
+        },
+        eff_ring[1..].to_vec(),
+    ))
 }
 
 // ============================================================================
@@ -1902,6 +1967,36 @@ impl Checker {
                     out: cases.dative.clone(),
                 })
             }
+            "try-alloc-slab" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::Genitive, Case::Dative],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let (size, st) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if st != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{st:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_opt(scope, out, line)?;
+                Ok(IrStmt::TryAllocSlab {
+                    arena: arena.to_string(),
+                    size,
+                    out: out.to_string(),
+                })
+            }
             "alloc-struct" => {
                 forbid_cases(
                     cases,
@@ -2924,7 +3019,7 @@ impl Checker {
 }
 
 pub fn check_and_lower(prog: &Program) -> Result<IrProgram, CompileError> {
-    let stats = verify_acyclic_call_graph(prog)?;
+    let (stats, fn_rings) = verify_acyclic_call_graph(prog)?;
 
     let mut structs = BTreeMap::new();
     for s in &prog.structs {
@@ -2938,7 +3033,7 @@ pub fn check_and_lower(prog: &Program) -> Result<IrProgram, CompileError> {
     }
 
     let mut fn_sigs = BTreeMap::new();
-    for f in &prog.fns {
+    for (i, f) in prog.fns.iter().enumerate() {
         fn_sigs.insert(
             f.name.clone(),
             FnSig {
@@ -2949,6 +3044,7 @@ pub fn check_and_lower(prog: &Program) -> Result<IrProgram, CompileError> {
                 via_cap: f.params.via_cap.as_ref().map(|(_, ty, _)| *ty),
                 arena_cap: f.params.arena_cap.as_ref().map(|(_, ty, _)| *ty),
                 needs_fuel: f.params.fuel_cap.is_some(),
+                ring: fn_rings[i],
             },
         );
     }

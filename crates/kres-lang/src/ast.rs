@@ -273,6 +273,7 @@ pub struct FnParams {
 pub struct FnDef {
     pub line: usize,
     pub name: String,
+    pub ring: Option<u8>,
     pub params: FnParams,
     pub local_decls: Vec<Decl>,
     pub body: Vec<Stmt>,
@@ -345,6 +346,12 @@ pub enum CompileError {
     OrphanedLiveResource { line: usize, name: String },
     SlotTableFull { line: usize },
     RecursionCycle { line: usize, cycle: Vec<String> },
+    RingViolation {
+        line: usize,
+        fn_name: String,
+        allowed_ring: u8,
+        required_ring: u8,
+    },
     StackBudgetExceeded { max_depth: usize, max_stack_bytes: usize },
     UnsupportedInBackend { line: usize, backend: &'static str, feature: String },
     BreakOutsideLoop { line: usize },

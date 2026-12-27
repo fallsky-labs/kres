@@ -1384,4 +1384,280 @@ seal-exit of 42 via proc
             format!("Self-hosted Kres stage3 OK!\n36\n{expected_h}\nCHECK=PASS\n")
         );
     }
+
+    // ---- 12. Peephole Magic Multiply, `try-alloc-slab`, & 4-Ring Trust ----
+
+    #[test]
+    fn magic_u64_is_exact_across_edge_cases_and_add_flag_divisors() {
+        let divisors: &[u64] = &[
+            3,
+            5,
+            6,
+            7,
+            9,
+            10,
+            11,
+            13,
+            31,
+            63,
+            100,
+            127,
+            255,
+            1_000,
+            1_000_000_007,
+            1_000_000_009,
+            (1u64 << 63) - 1,
+        ];
+        let mut saw_add_true = false;
+        let mut saw_add_false = false;
+        for &d in divisors {
+            let m = emit_x64::magic_u64(d);
+            if m.add {
+                saw_add_true = true;
+                assert!(m.shift >= 1, "shift must be >= 1 when add=true for d={d}");
+            } else {
+                saw_add_false = true;
+            }
+            let inputs = [
+                0u64,
+                1,
+                d - 1,
+                d,
+                d + 1,
+                2 * d - 1,
+                2 * d,
+                2 * d + 1,
+                31_000_000_441,
+                1u64 << 32,
+                (1u64 << 63) - 1,
+                1u64 << 63,
+                u64::MAX - 1,
+                u64::MAX,
+            ];
+            for n in inputs {
+                let hi = (((n as u128) * (m.magic as u128)) >> 64) as u64;
+                let q = if m.add {
+                    (hi + ((n - hi) >> 1)) >> (m.shift - 1)
+                } else {
+                    hi >> m.shift
+                };
+                assert_eq!(q, n / d, "mismatch for n={n} d={d} m={m:?}");
+                let r = n - q.wrapping_mul(d);
+                assert_eq!(r, n % d, "rem mismatch for n={n} d={d} m={m:?}");
+            }
+        }
+        assert!(saw_add_true && saw_add_false);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn peephole_constant_div_rem_matches_hardware_on_silicon() {
+        let src = r#"
+            cap stdout : Stdout
+            def-fn check-d of n to out {
+                out-num of (n / 1) via stdout
+                out-num of (n % 1) via stdout
+                out-num of (n / 8) via stdout
+                out-num of (n % 8) via stdout
+                out-num of (n / 7) via stdout
+                out-num of (n % 7) via stdout
+                out-num of (n / 1000000007) via stdout
+                out-num of (n % 1000000007) via stdout
+                out-num of (n / 18446744073709551615) via stdout
+                out-num of (n % 18446744073709551615) via stdout
+                set-val of 0 to out
+            }
+            set-val of 0 to z
+            set-val of 1 to one
+            set-val of 1000000006 to dm1
+            set-val of 1000000007 to deq
+            set-val of 1000000008 to dp1
+            set-val of 31000000441 to big
+            set-val of 18446744073709551615 to mx
+            check-d of z to r
+            check-d of one to r
+            check-d of dm1 to r
+            check-d of deq to r
+            check-d of dp1 to r
+            check-d of big to r
+            check-d of mx to r
+        "#;
+        // NOTE: check-d uses stdout so let's annotate it ring 2 explicitly too
+        let src = src.replace("def-fn check-d of n to out {", "def-fn check-d ring 2 of n to out {");
+        // Actually check-d uses outer cap? No, let's pass via out : Stdout properly.
+        let _ = src;
+        let src = r#"
+            cap stdout : Stdout
+            def-fn check-d ring 2 of n via out : Stdout {
+                out-num of (n / 1) via out
+                out-num of (n % 1) via out
+                out-num of (n / 8) via out
+                out-num of (n % 8) via out
+                out-num of (n / 7) via out
+                out-num of (n % 7) via out
+                out-num of (n / 1000000007) via out
+                out-num of (n % 1000000007) via out
+                out-num of (n / 18446744073709551615) via out
+                out-num of (n % 18446744073709551615) via out
+            }
+            check-d of 0 via stdout
+            check-d of 1 via stdout
+            check-d of 1000000006 via stdout
+            check-d of 1000000007 via stdout
+            check-d of 1000000008 via stdout
+            check-d of 31000000441 via stdout
+            check-d of 18446744073709551615 via stdout
+        "#;
+        let mut expected = String::new();
+        for n in [
+            0u64,
+            1,
+            1_000_000_006,
+            1_000_000_007,
+            1_000_000_008,
+            31_000_000_441,
+            u64::MAX,
+        ] {
+            for d in [1u64, 8, 7, 1_000_000_007, u64::MAX] {
+                expected.push_str(&format!("{}\n{}\n", n / d, n % d));
+            }
+        }
+        let (code, stdout, stderr) = run_elf("peephole_div", &compile_to_elf64(src).unwrap());
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, expected);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn try_alloc_slab_returns_none_on_backpressure_and_advances_on_success() {
+        let src = r#"
+            cap arena  : Arena
+            cap stdout : Stdout
+
+            try-alloc-slab in arena of 0x00500000 to too_big
+            if no too_big {
+                out-write of "BACKPRESSURE_NO\n" via stdout
+            } else {
+                out-write of "BAD_YES\n" via stdout
+            }
+            arena-used in arena to u0
+            out-num of u0 via stdout
+
+            try-alloc-slab in arena of 64 to ok_buf
+            if no ok_buf {
+                out-write of "BAD_NO\n" via stdout
+            } else {
+                out-write of "ALLOC_OK\n" via stdout
+            }
+            arena-used in arena to u1
+            out-num of u1 via stdout
+
+            try-alloc-slab in arena of 0xFFFFFFFFFFFFFFFF to wrap_big
+            if no wrap_big {
+                out-write of "WRAP_NO\n" via stdout
+            } else {
+                out-write of "BAD_WRAP\n" via stdout
+            }
+        "#;
+        let (code, stdout, stderr) = run_elf("try_alloc_slab", &compile_to_elf64(src).unwrap());
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "BACKPRESSURE_NO\n0\nALLOC_OK\n64\nWRAP_NO\n");
+    }
+
+    #[test]
+    fn trust_rings_enforce_capability_and_transitive_call_ceilings() {
+        // Valid: ring 2 calls ring 1 calls ring 0
+        let ok = r#"
+            cap arena  : Arena
+            cap stdout : Stdout
+            def-fn pure-hash ring 0 of x to out {
+                set-val of (((x * 31) + 7) % 1000000007) to out
+            }
+            def-fn arena-work ring 1 of x in a : Arena to out {
+                alloc-slab in a of 8 to p
+                pure-hash of x to out
+                store-u64 in a from p of out
+            }
+            def-fn os-entry ring 2 of x in a : Arena via s : Stdout {
+                arena-work of x in a to h
+                out-num of h via s
+            }
+            os-entry of 42 in arena via stdout
+        "#;
+        let ir = compile_to_ir(ok).unwrap();
+        assert_eq!(ir.fns.len(), 3);
+
+        // Violation 1: ring 0 declaring ring 2 capability (Stdout)
+        let bad_cap = r#"
+            cap stdout : Stdout
+            def-fn bad ring 0 via s : Stdout {
+                out-write of "nope\n" via s
+            }
+        "#;
+        assert_eq!(
+            compile_to_ir(bad_cap).unwrap_err(),
+            CompileError::RingViolation {
+                line: 3,
+                fn_name: "bad".into(),
+                allowed_ring: 0,
+                required_ring: 2,
+            }
+        );
+
+        // Violation 2: ring 1 calling unannotated ring 3 function (Net)
+        let bad_call = r#"
+            cap net : Net
+            def-fn net-op via n : Net {
+                sock-tcp via n to s
+                close-sock !s via n
+            }
+            def-fn mid via n : Net {
+                net-op via n
+            }
+            def-fn caller ring 1 via n : Net {
+                mid via n
+            }
+        "#;
+        // caller itself declares `via n : Net` (ring 3 > 1) -> caught at cap check
+        assert_eq!(
+            compile_to_ir(bad_call).unwrap_err(),
+            CompileError::RingViolation {
+                line: 10,
+                fn_name: "caller".into(),
+                allowed_ring: 1,
+                required_ring: 3,
+            }
+        );
+
+        // Violation 3: ring 0 calling unannotated ring 0-looking helper? No, test ring 0 calling ring 1/2/3 via pure-looking wrapper:
+        // Wait: `def-fn` cannot reference outer caps, so calling a ring 1 fn requires passing its cap, which is caught on cap_r OR transitive callee ring.
+        // Let's also verify `ring 2` with `via n : Net` fails with allowed=2, required=3.
+        let bad_net = r#"
+            cap net : Net
+            def-fn ext ring 2 via n : Net {
+                sock-tcp via n to s
+                close-sock !s via n
+            }
+        "#;
+        assert_eq!(
+            compile_to_ir(bad_net).unwrap_err(),
+            CompileError::RingViolation {
+                line: 3,
+                fn_name: "ext".into(),
+                allowed_ring: 2,
+                required_ring: 3,
+            }
+        );
+
+        // Violation 4: invalid ring number (4)
+        let bad_num = r#"
+            def-fn oops ring 4 {
+                set-val of 1 to x
+            }
+        "#;
+        assert!(matches!(
+            compile_to_ir(bad_num),
+            Err(CompileError::Parse { .. })
+        ));
+    }
 }

@@ -167,6 +167,11 @@ pub enum IrStmt {
         size: IrExpr,
         out: Option<String>,
     },
+    TryAllocSlab {
+        arena: String,
+        size: IrExpr,
+        out: String,
+    },
     AllocStruct {
         arena: String,
         struct_name: String,
@@ -389,6 +394,7 @@ pub struct FnSig {
     pub via_cap: Option<ValueType>,
     pub arena_cap: Option<ValueType>,
     pub needs_fuel: bool,
+    pub ring: u8,
 }
 
 impl Decl {

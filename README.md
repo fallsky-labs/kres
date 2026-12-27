@@ -29,7 +29,7 @@
 
 ## Fixed-Point Self-Hosting Bootstrap
 
-`selfhost/kresc.kres` (2,353 lines, 55 `def-fn`s, proven max stack **72 bytes**) compiles itself to a byte-identical fixed point:
+`selfhost/kresc.kres` (2,637 lines, 59 `def-fn`s, proven max stack **80 bytes**) compiles itself to a byte-identical fixed point:
 
 ```bash
 # Stage 1 (Rust bootstrap compiler -> stage1_kresc)
@@ -49,13 +49,13 @@ Identical CLI file scanner/hasher (2 MiB input, checked arithmetic, rolling hash
 
 | Metric | Kres (`stage3_kresc`) | Rust (`rustc -O`) | C (`gcc -O3`) | C (`clang -O3`) |
 | --- | ---: | ---: | ---: | ---: |
-| **Compile time** (median) | **1.12 ms** | 105.59 ms | 59.35 ms | 53.48 ms |
-| **Binary size** (stripped) | **4,340 B** | 342,576 B | 14,512 B | 14,528 B |
+| **Compile time** (median) | **0.77 ms** | 101.65 ms | 50.67 ms | 53.58 ms |
+| **Binary size** (stripped) | **4,340 B** | 342,616 B | 14,512 B | 14,528 B |
 | **Dynamic libs (`ldd`)** | **0 (static)** | 4 | 3 | 3 |
-| **Cold-start CLI**, 64 B | **0.285 ms** | 0.750 ms | 0.569 ms | 0.601 ms |
-| **2 MiB scan runtime** | 17.49 ms | **9.84 ms** | 10.21 ms | 11.18 ms |
+| **Cold-start CLI**, 64 B | **0.387 ms** | 0.873 ms | 0.408 ms | 0.540 ms |
+| **2 MiB scan runtime** (median / min) | 10.72 / 8.06 ms | 9.66 / 7.61 ms | 9.44 / 7.33 ms | **8.39 / 7.41 ms** |
 
-Self-compile speed: `stage3_kresc` compiles its own 2,353-line compiler in **20.16 ms** (**116,719 lines/sec**).
+Self-compile speed: `stage3_kresc` compiles its own 2,637-line compiler in **14.02 ms** (**188,088 lines/sec**).
 
 ## Workspace Crates (`#![forbid(unsafe_code)]`, 0 external deps)
 
