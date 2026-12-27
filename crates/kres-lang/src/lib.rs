@@ -3138,4 +3138,328 @@ seal-exit of 42 via proc
             assert_eq!(out_arm, out_x64, "arm64 and x64 bench/scan.kres output must match bit-for-bit!");
         }
     }
+
+    // ---- v0.8.0: Configurable Boot-Time Arena & Ring 3 Dynamic FFI ----
+
+    #[test]
+    fn arena_decl_validation_and_manifest_ram_and_dynamic_ffi_flags() {
+        // Reject out-of-bounds, unaligned, bad unit, and duplicate arena declarations.
+        for bad in [
+            "arena 32K\n",
+            "arena 8192M\n",
+            "arena 65K\n",
+            "arena 16G\n",
+            "arena 16M\narena 32M\n",
+        ] {
+            assert!(
+                compile_to_ir(bad).is_err(),
+                "expected invalid arena decl to fail: {bad:?}"
+            );
+        }
+
+        // Valid arena 64M static program: dynamic_ffi = false, max_ram_bytes = 0x9000 + 64 MiB.
+        let static_src = r#"
+            arena 64M
+            cap arena : Arena
+            alloc-slab in arena of 64 to b
+        "#;
+        let m_static = build_manifest(static_src).unwrap();
+        assert_eq!(m_static.max_ram_bytes, 0x9000 + 64 * 1024 * 1024);
+        assert!(!m_static.dynamic_ffi);
+        let static_json = manifest_to_json(&m_static);
+        assert!(static_json.contains("\"dynamic_ffi\": false"), "{static_json}");
+
+        // Valid arena 256K compiles cleanly.
+        let small_src = r#"
+            arena 256K
+            cap arena : Arena
+            alloc-slab in arena of 1024 to b
+        "#;
+        let m_small = build_manifest(small_src).unwrap();
+        assert_eq!(m_small.max_ram_bytes, 0x9000 + 256 * 1024);
+        assert!(!m_small.dynamic_ffi);
+
+        // Ring 3 FFI program: max_ring = 3, dynamic_ffi = true.
+        let ffi_src = r#"
+            cap ffi : Ffi
+            cap proc : Process
+            try-ffi-open of "libc.so.6" via ffi to opt_lib
+            if no opt_lib {
+                seal-exit of 1 via proc
+            } else {
+                unwrap-lib !opt_lib to lib
+                ffi-close !lib via ffi
+            }
+        "#;
+        let m_ffi = build_manifest(ffi_src).unwrap();
+        assert_eq!(m_ffi.max_ring, 3);
+        assert!(m_ffi.dynamic_ffi);
+        let ffi_json = manifest_to_json(&m_ffi);
+        assert!(ffi_json.contains("\"dynamic_ffi\": true"), "{ffi_json}");
+        assert!(ffi_json.contains("\"max_ring\": 3"), "{ffi_json}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn arena_64m_allocates_32mib_handles_try_alloc_no_and_traps_oob_104() {
+        let src = r#"
+            arena 64M
+            cap arena  : Arena
+            cap stdout : Stdout
+            cap proc   : Process
+
+            alloc-slab in arena of 33554432 to big
+            store-u64 in arena from (big + 33554424) of 0xCAFEBABEDEADBEEF
+            load-u64 in arena of (big + 33554424) to got
+            out-num of got via stdout
+
+            try-alloc-slab in arena of 41943040 to opt_too_big
+            if no opt_too_big {
+                out-write of "TRY_NO\n" via stdout
+            } else {
+                out-write of "BAD\n" via stdout
+                seal-exit of 2 via proc
+            }
+        "#;
+        let elf = compile_to_elf64(src).unwrap();
+        // Zero disk bloat: 64 MiB arena lives purely in p_memsz with p_filesz = 0.
+        assert!(elf.len() < 65536, "arena 64M ELF bloated to {} bytes", elf.len());
+        let (code, stdout, stderr) = run_elf("arena_64m_ok", &elf);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, format!("{}\nTRY_NO\n", 0xCAFE_BABE_DEAD_BEEFu64));
+
+        // OOB past 32 MiB allocated slab must still trap 104!
+        let oob_src = r#"
+            arena 64M
+            cap arena : Arena
+            alloc-slab in arena of 33554432 to big
+            load-u8 in arena of (big + 33554432) to bad
+        "#;
+        let oob_elf = compile_to_elf64(oob_src).unwrap();
+        let (oob_code, _, _) = run_elf("arena_64m_oob", &oob_elf);
+        assert_eq!(oob_code, 104);
+
+        // Self-host stage3_kresc also honors `arena 64M`!
+        let dir = std::env::temp_dir().join(format!("kres_stage3_arena_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let selfhost_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("selfhost")
+            .join("kresc.kres");
+        let s1 = dir.join("stage1");
+        let s2 = dir.join("stage2");
+        let test_kres = dir.join("a64.kres");
+        let test_bin = dir.join("a64");
+        let s1_elf = compile_file_to_elf64(&selfhost_src).unwrap().elf;
+        std::fs::write(&s1, &s1_elf).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&s1, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let st2 = std::process::Command::new(&s1)
+            .arg(&selfhost_src)
+            .arg(&s2)
+            .output()
+            .unwrap();
+        assert!(st2.status.success(), "stage1->stage2 failed");
+        std::fs::write(&test_kres, src).unwrap();
+        let st_a = std::process::Command::new(&s2)
+            .arg(&test_kres)
+            .arg(&test_bin)
+            .output()
+            .unwrap();
+        assert!(st_a.status.success(), "stage2 failed to compile arena 64M");
+        let out_a = std::process::Command::new(&test_bin).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out_a.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&out_a.stdout),
+            format!("{}\nTRY_NO\n", 0xCAFE_BABE_DEAD_BEEFu64)
+        );
+    }
+
+    #[test]
+    fn arena_64m_executes_under_qemu_arm64() {
+        let has_qemu = std::process::Command::new("qemu-aarch64")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_qemu {
+            eprintln!("skipping arena_64m_executes_under_qemu_arm64: qemu-aarch64 not installed");
+            return;
+        }
+        let src = r#"
+            arena 64M
+            cap arena  : Arena
+            cap stdout : Stdout
+            cap proc   : Process
+
+            alloc-slab in arena of 33554432 to big
+            store-u64 in arena from (big + 33554424) of 0x1122334455667788
+            load-u64 in arena of (big + 33554424) to got
+            out-num of got via stdout
+
+            try-alloc-slab in arena of 41943040 to opt_too_big
+            if no opt_too_big {
+                out-write of "ARM_TRY_NO\n" via stdout
+            } else {
+                seal-exit of 2 via proc
+            }
+        "#;
+        let elf = compile_to_arm64_elf64(src).unwrap();
+        assert!(elf.len() < 65536, "arm64 arena 64M ELF bloated to {} bytes", elf.len());
+        let path = std::env::temp_dir().join(format!("kres_arm64_a64_{}", std::process::id()));
+        std::fs::write(&path, &elf).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = std::process::Command::new("qemu-aarch64")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{}\nARM_TRY_NO\n", 0x1122_3344_5566_7788u64)
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn ring3_dynamic_ffi_calls_libc_strlen_handles_missing_lib_and_enforces_linear_dynlib() {
+        // 1. Compile-time linear & ring checks for Ffi / DynLib
+        let leak_src = r#"
+            cap ffi : Ffi
+            try-ffi-open of "libc.so.6" via ffi to opt_lib
+            unwrap-lib !opt_lib to lib
+        "#;
+        assert!(matches!(
+            compile_to_ir(leak_src).unwrap_err(),
+            CompileError::OrphanedLiveResource { .. }
+        ));
+
+        let double_close_src = r#"
+            cap ffi : Ffi
+            try-ffi-open of "libc.so.6" via ffi to opt_lib
+            unwrap-lib !opt_lib to lib
+            ffi-close !lib via ffi
+            ffi-close !lib via ffi
+        "#;
+        assert!(matches!(
+            compile_to_ir(double_close_src).unwrap_err(),
+            CompileError::UseAfterConsume { .. }
+        ));
+
+        let bad_seal_close = r#"
+            cap ffi : Ffi
+            try-ffi-open of "libc.so.6" via ffi to opt_lib
+            unwrap-lib !opt_lib to lib
+            seal-close !lib
+        "#;
+        assert!(matches!(
+            compile_to_ir(bad_seal_close).unwrap_err(),
+            CompileError::TypeMismatch { .. }
+        ));
+
+        let ring_violation = r#"
+            cap ffi : Ffi
+            def-fn bad ring 2 via f : Ffi {
+                try-ffi-open of "libc.so.6" via f to o
+            }
+        "#;
+        assert!(matches!(
+            compile_to_ir(ring_violation).unwrap_err(),
+            CompileError::RingViolation {
+                allowed_ring: 2,
+                required_ring: 3,
+                ..
+            }
+        ));
+
+        // 2. Runtime silicon verification against live libc.so.6
+        let src = r#"
+            cap ffi    : Ffi
+            cap arena  : Arena
+            cap stdout : Stdout
+            cap proc   : Process
+            cap fuel   : Fuel
+
+            set-fuel !fuel of 500
+            str-copy in arena of "hello kres ffi!" to msg
+            arena-used in arena to used_before
+
+            // Missing library cleanly hits `if no`
+            try-ffi-open of "libdefinitely_nonexistent_99.so" via ffi to opt_missing
+            if no opt_missing {
+                out-write of "MISS_OK\n" via stdout
+            } else {
+                seal-exit of 2 via proc
+            }
+
+            // Open libc.so.6, resolve strlen, call it, verify r12 fuel & r13 arena survive!
+            try-ffi-open of "libc.so.6" via ffi to opt_lib
+            if no opt_lib {
+                seal-exit of 3 via proc
+            } else {
+                unwrap-lib !opt_lib to lib
+                ffi-sym !lib of "strlen" via ffi to opt_fn
+                if no opt_fn {
+                    out-write of "NOSYM\n" via stdout
+                } else {
+                    set-val of opt_fn to fn_strlen
+                    ffi-call(of fn_strlen, of msg) via ffi to len1
+                    out-num of len1 via stdout
+                    ffi-call(fn_strlen, msg) via ffi to len2
+                    out-num of len2 via stdout
+                }
+                ffi-close !lib via ffi
+            }
+
+            fuel-left of fuel to f_after
+            arena-used in arena to used_after
+            out-num of f_after via stdout
+            if used_after == used_before {
+                out-write of "ARENA_INTACT\n" via stdout
+            } else {
+                seal-exit of 4 via proc
+            }
+        "#;
+        let elf = compile_to_elf64(src).unwrap();
+
+        // Verify W^X across dynamic ELF64 program headers
+        let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+        let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
+        let e_phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+        assert_eq!(e_phnum, 8);
+        let mut saw_interp = false;
+        let mut saw_dynamic = false;
+        let mut saw_gnu_stack_rw = false;
+        for i in 0..e_phnum {
+            let off = e_phoff + i * e_phentsize;
+            let p_type = u32::from_le_bytes(elf[off..off + 4].try_into().unwrap());
+            let p_flags = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+            if p_type == 1 {
+                assert_ne!(p_flags & 3, 3, "PT_LOAD #{i} must not be both W and X");
+            } else if p_type == 3 {
+                saw_interp = true;
+            } else if p_type == 2 {
+                saw_dynamic = true;
+            } else if p_type == 0x6474_E551 {
+                assert_eq!(p_flags, 6, "PT_GNU_STACK must be RW (non-exec)");
+                saw_gnu_stack_rw = true;
+            }
+        }
+        assert!(saw_interp && saw_dynamic && saw_gnu_stack_rw);
+
+        let (code, stdout, stderr) = run_elf("ffi_libc_strlen", &elf);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "MISS_OK\n15\n15\n500\nARENA_INTACT\n");
+    }
 }

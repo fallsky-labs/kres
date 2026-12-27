@@ -3889,23 +3889,57 @@ def-fn parse-pass from ctx in arena : Arena f : Fuel {
         if pass == 0 and bsp == 0 {
             kw-eq from ctx against 38 in arena f to is_cap // "cap"
             kw-eq from ctx against 29 in arena f to is_def // "def-fn"
-            if is_cap == 1 {
-                looping f of 16 {
-                    load-u64 in arena of (ctx + 24) to ct
-                    if ct == 0 or ct == 1 { break }
-                    next-tok from ctx in arena f
+            kw-eq from ctx against 59 in arena f to is_arena // "arena"
+            if is_arena == 1 {
+                load-u64 in arena of (ctx + 1528) to a_seen
+                if a_seen != 0 { abort }
+                store-u64 in arena from (ctx + 1528) of 1
+                next-tok from ctx in arena f
+                load-u64 in arena of (ctx + 24) to a_ntk
+                if a_ntk != 3 { abort }
+                load-u64 in arena of (ctx + 32) to a_num
+                next-tok from ctx in arena f
+                load-u64 in arena of (ctx + 24) to a_utk
+                if a_utk != 2 { abort }
+                load-u64 in arena of (ctx + 48) to a_ulen
+                if a_ulen != 1 { abort }
+                load-u64 in arena of (ctx + 40) to a_ubuf
+                load-u8 in arena of a_ubuf to a_uch
+                set-val of 0 to a_sz
+                if a_uch == 77 or a_uch == 109 {
+                    if a_num > 4096 { abort }
+                    set-val of (a_num * 1048576) to a_sz
+                } else {
+                    if a_uch == 75 or a_uch == 107 {
+                        if a_num > 4194304 { abort }
+                        set-val of (a_num * 1024) to a_sz
+                    } else {
+                        abort
+                    }
                 }
+                if a_sz < 65536 or a_sz > 4294967296 { abort }
+                if (a_sz & 4095) != 0 { abort }
+                store-u64 in arena from (ctx + 1512) of a_sz
+                next-tok from ctx in arena f
             } else {
-                if is_def == 1 {
-                    looping f of 64 {
+                if is_cap == 1 {
+                    looping f of 16 {
                         load-u64 in arena of (ctx + 24) to ct
-                        if ct == 15 { break }
+                        if ct == 0 or ct == 1 { break }
                         next-tok from ctx in arena f
                     }
-                    skip-brace-block from ctx in arena f
                 } else {
-                    if tk == 16 { abort }
-                    emit-stmt-or-ctrl from ctx in arena f
+                    if is_def == 1 {
+                        looping f of 64 {
+                            load-u64 in arena of (ctx + 24) to ct
+                            if ct == 15 { break }
+                            next-tok from ctx in arena f
+                        }
+                        skip-brace-block from ctx in arena f
+                    } else {
+                        if tk == 16 { abort }
+                        emit-stmt-or-ctrl from ctx in arena f
+                    }
                 }
             }
         } else {
@@ -3916,7 +3950,8 @@ def-fn parse-pass from ctx in arena : Arena f : Fuel {
                     parse-fn-header from ctx in arena f
                 } else {
                     kw-eq from ctx against 38 in arena f to is_cap
-                    if is_cap == 1 {
+                    kw-eq from ctx against 59 in arena f to is_arena
+                    if is_cap == 1 or is_arena == 1 {
                         looping f of 16 {
                             load-u64 in arena of (ctx + 24) to ct
                             if ct == 0 or ct == 1 { break }
@@ -4380,6 +4415,9 @@ store-u64 in arena from (ctx + 1384) of 0
 store-u64 in arena from (ctx + 1488) of ext_kw_buf
 store-u64 in arena from (ctx + 1496) of acc2_buf
 store-u64 in arena from (ctx + 1504) of 0
+store-u64 in arena from (ctx + 1512) of 0x00400000
+store-u64 in arena from (ctx + 1520) of 0
+store-u64 in arena from (ctx + 1528) of 0
 set-val of 0 to rzi
 looping fuel of 768 {
     store-u64 in arena from (ring_buf + (rzi * 8)) of 0
@@ -4446,6 +4484,7 @@ str-copy in arena of "Transport"      to k55; store-u64 in arena from (ctx + 384
 str-copy in arena of "BlockStore"     to k56; store-u64 in arena from (ctx + 384 + (56 * 8)) of k56
 str-copy in arena of "Logger"         to k57; store-u64 in arena from (ctx + 384 + (57 * 8)) of k57
 str-copy in arena of "Controller"     to k58; store-u64 in arena from (ctx + 384 + (58 * 8)) of k58
+str-copy in arena of "arena"          to k59; store-u64 in arena from (ctx + 384 + (59 * 8)) of k59
 str-copy in arena of "Clock"             to ek0;  store-u64 in arena from (ext_kw_buf + (0  * 8)) of ek0
 str-copy in arena of "env-copy"          to ek1;  store-u64 in arena from (ext_kw_buf + (1  * 8)) of ek1
 str-copy in arena of "sock-unix-connect" to ek2;  store-u64 in arena from (ext_kw_buf + (2  * 8)) of ek2
@@ -4624,11 +4663,21 @@ store-u64 in arena from (ctx + 896) of 3; emit-mov-imm from ctx against 0x006000
 emit-store-slot from ctx against ((4096 * 256) + 4) in arena
 store-u64 in arena from (ctx + 896) of 12; emit-mov-imm from ctx against 1000 in arena
 store-u64 in arena from (ctx + 896) of 13; emit-mov-imm from ctx against 0x00609000 in arena
-store-u64 in arena from (ctx + 896) of 14; emit-mov-imm from ctx against 0x00A09000 in arena
+// Emit fixed 10-byte `movabs r14, imm64` and patch after Pass 0 parses optional `arena <N>M|K`.
+emit-u8 from ctx against 0x49 in arena
+emit-u8 from ctx against 0xBE in arena
+load-u64 in arena of (ctx + 64) to r14_patch_off
+store-u64 in arena from (ctx + 1520) of r14_patch_off
+emit-u64 from ctx against 0x00A09000 in arena
 
 // Pass 0: Emit top-level statements
 store-u64 in arena from (ctx + 368) of 0
 parse-pass from ctx in arena fuel
+
+// Patch boot-time ARENA_END in r14
+load-u64 in arena of (ctx + 1512) to cfg_arena_sz
+load-u64 in arena of (ctx + 1520) to cfg_patch_off
+store-u64 in arena from (code_buf + cfg_patch_off) of (0x00609000 + cfg_arena_sz)
 
 // Clean exit(0)
 store-u64 in arena from (ctx + 896) of 7; emit-mov-imm from ctx against 0 in arena
@@ -4741,7 +4790,8 @@ store-u64 in arena from (hdr_buf + 184) of 0
 store-u64 in arena from (hdr_buf + 192) of 0x00600000
 store-u64 in arena from (hdr_buf + 200) of 0x00600000
 store-u64 in arena from (hdr_buf + 208) of 0
-store-u64 in arena from (hdr_buf + 216) of 0x00409000
+load-u64 in arena of (ctx + 1512) to hdr_arena_sz
+store-u64 in arena from (hdr_buf + 216) of (0x00009000 + hdr_arena_sz)
 store-u64 in arena from (hdr_buf + 224) of 0x1000
 
 // PHDR 3: PT_GNU_STACK (PF_R | PF_W = 6)

@@ -173,6 +173,8 @@ fn type_name(ty: ValueType) -> &'static str {
         ValueType::Rng => "Rng",
         ValueType::Epoll => "Epoll",
         ValueType::EpollFd => "EpollFd",
+        ValueType::Ffi => "Ffi",
+        ValueType::DynLib => "DynLib",
     }
 }
 
@@ -339,6 +341,7 @@ fn scan_edges_iterative(
                     for e in [&cases.genitive, &cases.from, &cases.against]
                         .into_iter()
                         .flatten()
+                        .chain(cases.extra_genitives.iter())
                     {
                         collect_expr_edges(e, fn_index, &mut edges)?;
                         local_stack = local_stack.max(expr_stack_depth(e));
@@ -389,7 +392,7 @@ const fn cap_ring(ty: ValueType) -> u8 {
     match ty {
         ValueType::Fuel => 0,
         ValueType::Arena | ValueType::PingPongArena | ValueType::FixedPool => 1,
-        ValueType::Net | ValueType::Transport | ValueType::Epoll => 3,
+        ValueType::Net | ValueType::Transport | ValueType::Epoll | ValueType::Ffi => 3,
         ValueType::Fs
         | ValueType::Args
         | ValueType::Stdout
@@ -1675,6 +1678,14 @@ impl Checker {
                         case: Case::Accusative,
                         expected: "non-EpollFd live resource (use close-epoll)",
                         found: "EpollFd".into(),
+                    });
+                }
+                if b.ty == ValueType::DynLib {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Accusative,
+                        expected: "non-DynLib live resource (use ffi-close)",
+                        found: "DynLib".into(),
                     });
                 }
                 scope.bindings.get_mut(target).expect("exists").state = BindingState::Consumed;
@@ -3997,6 +4008,139 @@ impl Checker {
                     ep: ep.to_string(),
                 })
             }
+            "try-ffi-open" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Instrumental, Case::Dative])?;
+                let ffi = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(ffi, line, Case::Instrumental, ValueType::Ffi, true, false)?;
+                let path_expr = req_expr(&cases.genitive, line, verb, Case::Genitive)?;
+                let (path, pt) = self.check_expr(scope, path_expr, line)?;
+                if !matches!(pt, ValueType::Bytes | ValueType::U64 | ValueType::Ptr) {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "string literal or U64/Ptr C-string",
+                        found: format!("{pt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_opt(scope, out, line)?;
+                Ok(IrStmt::TryFfiOpen {
+                    ffi: ffi.to_string(),
+                    path,
+                    out: out.to_string(),
+                })
+            }
+            "unwrap-lib" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Dative])?;
+                let opt_lib = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(opt_lib, line, Case::Accusative, ValueType::OptRaw, false, false)?;
+                scope.bindings.get_mut(opt_lib).expect("exists").state = BindingState::Consumed;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                scope.insert_new(
+                    out.to_string(),
+                    Binding::simple(line, ResourceClass::Live, ValueType::DynLib),
+                )?;
+                Ok(IrStmt::UnwrapLib {
+                    opt_lib: opt_lib.to_string(),
+                    out: out.to_string(),
+                })
+            }
+            "ffi-sym" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Accusative, Case::Genitive, Case::Instrumental, Case::Dative],
+                )?;
+                let lib = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(lib, line, Case::Accusative, ValueType::DynLib, false, false)?;
+                let ffi = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(ffi, line, Case::Instrumental, ValueType::Ffi, true, false)?;
+                let name_expr = req_expr(&cases.genitive, line, verb, Case::Genitive)?;
+                let (name, nt) = self.check_expr(scope, name_expr, line)?;
+                if !matches!(nt, ValueType::Bytes | ValueType::U64 | ValueType::Ptr) {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "string literal or U64/Ptr C-string",
+                        found: format!("{nt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_opt(scope, out, line)?;
+                Ok(IrStmt::FfiSym {
+                    ffi: ffi.to_string(),
+                    lib: lib.to_string(),
+                    name,
+                    out: out.to_string(),
+                })
+            }
+            "ffi-close" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Instrumental])?;
+                let lib = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(lib, line, Case::Accusative, ValueType::DynLib, false, false)?;
+                let ffi = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(ffi, line, Case::Instrumental, ValueType::Ffi, true, false)?;
+                scope.bindings.get_mut(lib).expect("exists").state = BindingState::Consumed;
+                Ok(IrStmt::FfiClose {
+                    ffi: ffi.to_string(),
+                    lib: lib.to_string(),
+                })
+            }
+            "ffi-call" => {
+                forbid_cases(cases, line, verb, &[Case::Instrumental, Case::Dative])?;
+                let ffi = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(ffi, line, Case::Instrumental, ValueType::Ffi, true, false)?;
+                if cases.extra_genitives.is_empty() {
+                    return Err(CompileError::MissingCase {
+                        line,
+                        verb: verb.to_string(),
+                        case: Case::Genitive,
+                    });
+                }
+                if cases.extra_genitives.len() > 7 {
+                    return Err(CompileError::Parse {
+                        line,
+                        msg: format!(
+                            "ffi-call supports 0..=6 arguments (got {})",
+                            cases.extra_genitives.len() - 1
+                        ),
+                    });
+                }
+                let (func, ft) = self.check_expr(scope, &cases.extra_genitives[0], line)?;
+                let fn_is_proven_opt = matches!(&func, IrExpr::Var { name, ty: ValueType::OptRaw }
+                    if scope.bindings.get(name).is_some_and(|b| b.proven_some));
+                if !matches!(ft, ValueType::U64 | ValueType::Ptr) && !fn_is_proven_opt {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64/Ptr function pointer",
+                        found: format!("{ft:?}"),
+                    });
+                }
+                let mut ir_args = Vec::with_capacity(cases.extra_genitives.len() - 1);
+                for arg_expr in &cases.extra_genitives[1..] {
+                    let (a, at) = self.check_expr(scope, arg_expr, line)?;
+                    if !matches!(at, ValueType::U64 | ValueType::Ptr | ValueType::F64) {
+                        return Err(CompileError::TypeMismatch {
+                            line,
+                            case: Case::Genitive,
+                            expected: "U64/Ptr/F64 argument",
+                            found: format!("{at:?}"),
+                        });
+                    }
+                    ir_args.push(a);
+                }
+                if let Some(d) = &cases.dative {
+                    let _ = self.bind_or_get_u64(scope, d, line)?;
+                }
+                Ok(IrStmt::FfiCall {
+                    ffi: ffi.to_string(),
+                    func,
+                    args: ir_args,
+                    out: cases.dative.clone(),
+                })
+            }
             "wipe-live" => {
                 forbid_cases(cases, line, verb, &[Case::Accusative])?;
                 let target = req(&cases.accusative, line, verb, Case::Accusative)?;
@@ -4031,6 +4175,14 @@ impl Checker {
                         case: Case::Accusative,
                         expected: "non-EpollFd live resource (use close-epoll)",
                         found: "EpollFd".into(),
+                    });
+                }
+                if b.ty == ValueType::DynLib {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Accusative,
+                        expected: "non-DynLib live resource (use ffi-close)",
+                        found: "DynLib".into(),
                     });
                 }
                 scope.bindings.get_mut(target).expect("exists").state = BindingState::Consumed;
@@ -4339,6 +4491,7 @@ pub fn check_and_lower(prog: &Program) -> Result<IrProgram, CompileError> {
     entry_scope.check_live_cleanup()?;
 
     Ok(IrProgram {
+        arena_size: prog.arena_size.unwrap_or(crate::emit_x64::DEFAULT_ARENA_SIZE),
         structs: prog.structs.clone(),
         enums: prog.enums.clone(),
         decls: prog.decls.clone(),
@@ -4351,6 +4504,7 @@ pub fn check_and_lower(prog: &Program) -> Result<IrProgram, CompileError> {
 /// Lowers a single `test "name" { ... }` block against `prog`'s types and functions.
 pub fn check_test_def(prog: &Program, test: &TestDef) -> Result<IrProgram, CompileError> {
     let synthetic = Program {
+        arena_size: prog.arena_size,
         uses: Vec::new(),
         structs: prog.structs.clone(),
         enums: prog.enums.clone(),
@@ -4385,6 +4539,7 @@ pub fn check_test_def(prog: &Program, test: &TestDef) -> Result<IrProgram, Compi
     entry_scope.check_live_cleanup()?;
 
     Ok(IrProgram {
+        arena_size: prog.arena_size.unwrap_or(crate::emit_x64::DEFAULT_ARENA_SIZE),
         structs: prog.structs.clone(),
         enums: prog.enums.clone(),
         decls,

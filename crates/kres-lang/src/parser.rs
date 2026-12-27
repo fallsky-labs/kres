@@ -96,6 +96,11 @@ pub const BUILTIN_VERBS: &[&str] = &[
     "epoll-add",
     "epoll-wait",
     "close-epoll",
+    "try-ffi-open",
+    "unwrap-lib",
+    "ffi-sym",
+    "ffi-close",
+    "ffi-call",
     "wipe-live",
     "out-write",
     "out-num",
@@ -277,6 +282,7 @@ impl Parser {
     }
 
     fn parse_program(&mut self) -> Result<Program, CompileError> {
+        let mut arena_size = None;
         let mut uses = Vec::new();
         let mut structs = Vec::new();
         let mut enums = Vec::new();
@@ -290,6 +296,19 @@ impl Parser {
             let Some(tok) = self.peek() else { break };
 
             if let TokenKind::Ident(w) = &tok.kind {
+                if w == "arena"
+                    && matches!(self.peek_at(1).map(|t| &t.kind), Some(TokenKind::Int(_)))
+                {
+                    let size = self.parse_arena_decl()?;
+                    if arena_size.is_some() {
+                        return Err(CompileError::Parse {
+                            line: self.peek().map(|t| t.line).unwrap_or(0),
+                            msg: "duplicate `arena` declaration".into(),
+                        });
+                    }
+                    arena_size = Some(size);
+                    continue;
+                }
                 if w == "use" {
                     uses.push(self.parse_use_decl()?);
                     continue;
@@ -326,6 +345,7 @@ impl Parser {
         }
 
         Ok(Program {
+            arena_size,
             uses,
             structs,
             enums,
@@ -334,6 +354,45 @@ impl Parser {
             tests,
             stmts,
         })
+    }
+
+    fn parse_arena_decl(&mut self) -> Result<u64, CompileError> {
+        let kw = self.bump().expect("arena keyword");
+        let n = match self.bump() {
+            Some(Token { kind: TokenKind::Int(v), .. }) => v,
+            Some(tok) => {
+                return Err(CompileError::Parse {
+                    line: tok.line,
+                    msg: format!("expected integer size after `arena`, got {:?}", tok.kind),
+                });
+            }
+            None => {
+                return Err(CompileError::Parse {
+                    line: kw.line,
+                    msg: "unexpected EOF after `arena`".into(),
+                });
+            }
+        };
+        let (unit, uline) = self.expect_ident(kw.line)?;
+        let mult: u64 = match unit.as_str() {
+            "K" | "k" => 1024,
+            "M" | "m" => 1024 * 1024,
+            other => {
+                return Err(CompileError::Parse {
+                    line: uline,
+                    msg: format!("expected arena unit `K` or `M`, got `{other}`"),
+                });
+            }
+        };
+        let size = n.checked_mul(mult).ok_or_else(|| CompileError::Parse {
+            line: kw.line,
+            msg: "arena size overflows u64".into(),
+        })?;
+        crate::emit_x64::validate_arena_size(size).map_err(|msg| CompileError::Parse {
+            line: kw.line,
+            msg,
+        })?;
+        Ok(size)
     }
 
     fn parse_use_decl(&mut self) -> Result<UseDecl, CompileError> {
@@ -1229,7 +1288,7 @@ impl Parser {
                         }
                         verb = Some(w.clone());
                         if is_call {
-                            self.parse_paren_args_into(&mut cases, tok.line)?;
+                            self.parse_paren_args_into(&mut cases, tok.line, w == "ffi-call")?;
                         }
                     } else {
                         self.bump();
@@ -1264,6 +1323,7 @@ impl Parser {
         &mut self,
         cases: &mut CaseSlots,
         call_line: usize,
+        is_variadic_genitive: bool,
     ) -> Result<(), CompileError> {
         let lp = self.bump().expect("(");
         debug_assert_eq!(lp.kind, TokenKind::LParen);
@@ -1317,7 +1377,12 @@ impl Parser {
                         TokenKind::Ident(ref w) if w == "of" => {
                             self.bump();
                             let expr = self.parse_expr()?;
-                            if of_count == 0 && cases.genitive.is_none() && cases.from.is_none() {
+                            if is_variadic_genitive {
+                                cases.extra_genitives.push(expr);
+                            } else if of_count == 0
+                                && cases.genitive.is_none()
+                                && cases.from.is_none()
+                            {
                                 cases.genitive = Some(expr);
                             } else if of_count == 1 && cases.against.is_none() {
                                 // Multi-arg `diff(of a, of b)`: move first `of` into `from` and
@@ -1389,6 +1454,10 @@ impl Parser {
                             }
                             cases.locative = Some(id);
                         }
+                        TokenKind::Ident(_) if is_variadic_genitive => {
+                            let expr = self.parse_expr()?;
+                            cases.extra_genitives.push(expr);
+                        }
                         TokenKind::Ident(w) => {
                             self.bump();
                             if cases.nominative.is_some() {
@@ -1398,6 +1467,10 @@ impl Parser {
                                 });
                             }
                             cases.nominative = Some(w);
+                        }
+                        _ if is_variadic_genitive => {
+                            let expr = self.parse_expr()?;
+                            cases.extra_genitives.push(expr);
                         }
                         _ => {
                             return Err(CompileError::Parse {

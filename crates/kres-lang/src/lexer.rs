@@ -203,15 +203,34 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             }
             b'0'..=b'9' => {
                 let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
+                let is_radix = bytes[i] == b'0'
+                    && i + 1 < bytes.len()
+                    && matches!(bytes[i + 1], b'b' | b'o' | b'x');
+                if is_radix {
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    // Leave unit suffixes `K`/`k`/`M`/`m` (e.g. `arena 64M`, `arena 256K`) as a
+                    // separate identifier token while still rejecting malformed suffixes like `12abc`.
+                    let is_unit_suffix = i < bytes.len()
+                        && matches!(bytes[i], b'K' | b'k' | b'M' | b'm')
+                        && (i + 1 >= bytes.len()
+                            || !(bytes[i + 1].is_ascii_alphanumeric() || bytes[i + 1] == b'_'));
+                    if !is_unit_suffix {
+                        while i < bytes.len()
+                            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                        {
+                            i += 1;
+                        }
+                    }
                 }
                 let raw = std::str::from_utf8(&bytes[start..i])
                     .expect("ascii digits")
                     .replace('_', "");
-                let is_radix = raw.starts_with("0b")
-                    || raw.starts_with("0o")
-                    || raw.starts_with("0x");
                 if !is_radix
                     && i + 1 < bytes.len()
                     && bytes[i] == b'.'

@@ -1,0 +1,286 @@
+// tools/kres_vulkan.kres — Real Vulkan VRAM Probe & 16 MiB Allocator in Kres v0.8.0
+//
+// Uses opt-in Ring 3 Dynamic FFI (`cap ffi : Ffi`) to load `libvulkan.so.1`,
+// enumerate physical GPU(s), print GPU name & total device-local VRAM (MiB),
+// create a logical `VkDevice`, allocate a real 16 MiB VRAM slab on the GPU,
+// verify `VK_SUCCESS == 0`, print `VRAM_ALLOC_16MIB_OK`, free it, and linearly
+// close `libvulkan.so.1`.
+//
+// Build: kresc tools/kres_vulkan.kres /tmp/kres-vulkan
+// Run:   /tmp/kres-vulkan
+
+arena 16M
+
+cap ffi    : Ffi
+cap arena  : Arena
+cap stdout : Stdout
+cap proc   : Process
+cap fuel   : Fuel
+
+set-fuel !fuel of 10000
+
+// Load libc `puts` purely for printing the GPU's C-string `deviceName`.
+set-val of 0 to p_puts
+try-ffi-open of "libc.so.6" via ffi to opt_libc
+if no opt_libc {
+    out-write of "kres-vulkan: libc.so.6 not found\n" via stdout
+    seal-exit of 1 via proc
+} else {
+    unwrap-lib !opt_libc to libc_lib
+    ffi-sym !libc_lib of "puts" via ffi to opt_puts
+    if no opt_puts {
+        out-write of "kres-vulkan: puts not found\n" via stdout
+    } else {
+        set-val of opt_puts to p_puts
+    }
+    ffi-close !libc_lib via ffi
+}
+
+// Open libvulkan.so.1 dynamically via Ring 3 FFI.
+try-ffi-open of "libvulkan.so.1" via ffi to opt_vk
+if no opt_vk {
+    out-write of "kres-vulkan: libvulkan.so.1 not found\n" via stdout
+    seal-exit of 0 via proc
+} else {
+    unwrap-lib !opt_vk to vk_lib
+
+    // Resolve Vulkan 1.0/1.1 core functions.
+    set-val of 0 to p_create_instance
+    set-val of 0 to p_enum_gpus
+    set-val of 0 to p_get_props
+    set-val of 0 to p_get_mem_props
+    set-val of 0 to p_create_device
+    set-val of 0 to p_alloc_mem
+    set-val of 0 to p_free_mem
+    set-val of 0 to p_destroy_device
+    set-val of 0 to p_destroy_instance
+    set-val of 0 to p_enum_inst_ver
+    set-val of 0 to missing_sym
+
+    ffi-sym !vk_lib of "vkEnumerateInstanceVersion" via ffi to opt_s0
+    if no opt_s0 {
+        set-val of 0 to p_enum_inst_ver
+    } else {
+        set-val of opt_s0 to p_enum_inst_ver
+    }
+
+    ffi-sym !vk_lib of "vkCreateInstance" via ffi to opt_s1
+    if no opt_s1 { set-val of 1 to missing_sym } else { set-val of opt_s1 to p_create_instance }
+
+    ffi-sym !vk_lib of "vkEnumeratePhysicalDevices" via ffi to opt_s2
+    if no opt_s2 { set-val of 1 to missing_sym } else { set-val of opt_s2 to p_enum_gpus }
+
+    ffi-sym !vk_lib of "vkGetPhysicalDeviceProperties" via ffi to opt_s3
+    if no opt_s3 { set-val of 1 to missing_sym } else { set-val of opt_s3 to p_get_props }
+
+    ffi-sym !vk_lib of "vkGetPhysicalDeviceMemoryProperties" via ffi to opt_s4
+    if no opt_s4 { set-val of 1 to missing_sym } else { set-val of opt_s4 to p_get_mem_props }
+
+    ffi-sym !vk_lib of "vkCreateDevice" via ffi to opt_s5
+    if no opt_s5 { set-val of 1 to missing_sym } else { set-val of opt_s5 to p_create_device }
+
+    ffi-sym !vk_lib of "vkAllocateMemory" via ffi to opt_s6
+    if no opt_s6 { set-val of 1 to missing_sym } else { set-val of opt_s6 to p_alloc_mem }
+
+    ffi-sym !vk_lib of "vkFreeMemory" via ffi to opt_s7
+    if no opt_s7 { set-val of 1 to missing_sym } else { set-val of opt_s7 to p_free_mem }
+
+    ffi-sym !vk_lib of "vkDestroyDevice" via ffi to opt_s8
+    if no opt_s8 { set-val of 1 to missing_sym } else { set-val of opt_s8 to p_destroy_device }
+
+    ffi-sym !vk_lib of "vkDestroyInstance" via ffi to opt_s9
+    if no opt_s9 { set-val of 1 to missing_sym } else { set-val of opt_s9 to p_destroy_instance }
+
+    if missing_sym != 0 {
+        out-write of "kres-vulkan: missing required Vulkan core symbol\n" via stdout
+    } else {
+        // Optional instance API version query
+        alloc-slab in arena of 8 to inst_ver_buf
+        if p_enum_inst_ver != 0 {
+            ffi-call(of p_enum_inst_ver, of inst_ver_buf) via ffi to ver_res
+            if (ver_res & 0xFFFFFFFF) == 0 {
+                load-u32 in arena of inst_ver_buf to inst_ver
+                out-write of "Vulkan Loader API: " via stdout
+                out-num of ((inst_ver / 4194304) & 0x7F) via stdout
+            }
+        }
+
+        // VkApplicationInfo (48 bytes)
+        str-copy in arena of "kres-vulkan" to app_name
+        str-copy in arena of "kres" to eng_name
+        alloc-slab in arena of 64 to app_info
+        store-u32 in arena from (app_info + 0) of 0             // VK_STRUCTURE_TYPE_APPLICATION_INFO
+        store-u64 in arena from (app_info + 8) of 0             // pNext
+        store-u64 in arena from (app_info + 16) of app_name     // pApplicationName
+        store-u32 in arena from (app_info + 24) of 1            // applicationVersion
+        store-u64 in arena from (app_info + 32) of eng_name     // pEngineName
+        store-u32 in arena from (app_info + 40) of 1            // engineVersion
+        store-u32 in arena from (app_info + 44) of 0x00400000   // apiVersion = 1.0
+
+        // VkInstanceCreateInfo (64 bytes)
+        alloc-slab in arena of 64 to inst_ci
+        store-u32 in arena from (inst_ci + 0) of 1              // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
+        store-u64 in arena from (inst_ci + 8) of 0              // pNext
+        store-u32 in arena from (inst_ci + 16) of 0             // flags
+        store-u64 in arena from (inst_ci + 24) of app_info      // pApplicationInfo
+        store-u32 in arena from (inst_ci + 32) of 0             // enabledLayerCount
+        store-u64 in arena from (inst_ci + 40) of 0             // ppEnabledLayerNames
+        store-u32 in arena from (inst_ci + 48) of 0             // enabledExtensionCount
+        store-u64 in arena from (inst_ci + 56) of 0             // ppEnabledExtensionNames
+
+        alloc-slab in arena of 8 to inst_out
+        ffi-call(of p_create_instance, of inst_ci, of 0, of inst_out) via ffi to ci_res
+        if (ci_res & 0xFFFFFFFF) != 0 {
+            out-write of "kres-vulkan: vkCreateInstance failed (VkResult=" via stdout
+            out-num of (ci_res & 0xFFFFFFFF) via stdout
+        } else {
+            load-u64 in arena of inst_out to instance
+
+            // Enumerate up to 8 physical devices
+            alloc-slab in arena of 8 to gpu_cnt_buf
+            alloc-slab in arena of 64 to gpus_buf
+            store-u32 in arena from gpu_cnt_buf of 8
+            ffi-call(of p_enum_gpus, of instance, of gpu_cnt_buf, of gpus_buf) via ffi to enum_res
+            load-u32 in arena of gpu_cnt_buf to gpu_cnt
+            if gpu_cnt == 0 or ((enum_res & 0xFFFFFFFF) != 0 and (enum_res & 0xFFFFFFFF) != 5) {
+                out-write of "kres-vulkan: no Vulkan physical devices found\n" via stdout
+            } else {
+                if gpu_cnt > 8 { set-val of 8 to gpu_cnt }
+                alloc-slab in arena of 1024 to props_buf
+                alloc-slab in arena of 1024 to mem_props_buf
+
+                set-val of 0 to best_gpu
+                set-val of 0 to best_score
+                set-val of 0 to best_vram_bytes
+                set-val of 0 to best_mem_type
+                set-val of 0 to gi
+
+                looping fuel of gpu_cnt {
+                    load-u64 in arena of (gpus_buf + (gi * 8)) to gpu
+                    ffi-call(of p_get_props, of gpu, of props_buf) via ffi
+                    ffi-call(of p_get_mem_props, of gpu, of mem_props_buf) via ffi
+
+                    load-u32 in arena of (props_buf + 16) to dev_type
+                    out-write of "GPU: " via stdout
+                    if p_puts != 0 {
+                        // VkPhysicalDeviceProperties.deviceName sits at offset 20.
+                        ffi-call(of p_puts, of (props_buf + 20)) via ffi
+                    }
+
+                    // Sum all VK_MEMORY_HEAP_DEVICE_LOCAL_BIT (flags & 1 != 0) heaps.
+                    // In VkPhysicalDeviceMemoryProperties:
+                    //   offset   0: memoryTypeCount (u32)
+                    //   offset   4: memoryTypes[32] (8 bytes each: propertyFlags u32, heapIndex u32)
+                    //   offset 260: memoryHeapCount (u32)
+                    //   offset 264: memoryHeaps[16] (16 bytes each: size u64, flags u32, pad u32)
+                    load-u32 in arena of (mem_props_buf + 260) to heap_cnt
+                    if heap_cnt > 16 { set-val of 16 to heap_cnt }
+                    set-val of 0 to vram_bytes
+                    set-val of 0 to hi
+                    looping fuel of heap_cnt {
+                        set-val of (mem_props_buf + 264 + (hi * 16)) to hptr
+                        load-u64 in arena of hptr to hsize
+                        load-u32 in arena of (hptr + 8) to hflags
+                        if (hflags & 1) != 0 {
+                            add-val !vram_bytes of hsize
+                        }
+                        add-val !hi of 1
+                    }
+
+                    out-write of "VRAM_MIB: " via stdout
+                    out-num of (vram_bytes / 1048576) via stdout
+
+                    // Find a DEVICE_LOCAL memory type backed by a heap >= 16 MiB.
+                    load-u32 in arena of (mem_props_buf + 0) to mt_cnt
+                    if mt_cnt > 32 { set-val of 32 to mt_cnt }
+                    set-val of 0 to chosen_mt
+                    set-val of 0 to found_mt
+                    set-val of 0 to mi
+                    looping fuel of mt_cnt {
+                        if found_mt == 0 {
+                            set-val of (mem_props_buf + 4 + (mi * 8)) to mt_ptr
+                            load-u32 in arena of mt_ptr to mt_flags
+                            load-u32 in arena of (mt_ptr + 4) to mt_heap
+                            if (mt_flags & 1) != 0 and mt_heap < heap_cnt {
+                                load-u64 in arena of (mem_props_buf + 264 + (mt_heap * 16)) to mt_hsize
+                                if mt_hsize >= 16777216 {
+                                    set-val of mi to chosen_mt
+                                    set-val of 1 to found_mt
+                                }
+                            }
+                        }
+                        add-val !mi of 1
+                    }
+
+                    // Prefer DISCRETE_GPU (deviceType == 2), then highest VRAM.
+                    set-val of (vram_bytes / 1048576) to score
+                    if dev_type == 2 {
+                        add-val !score of 1000000000
+                    }
+                    if gi == 0 or score > best_score {
+                        set-val of gpu to best_gpu
+                        set-val of score to best_score
+                        set-val of vram_bytes to best_vram_bytes
+                        set-val of chosen_mt to best_mem_type
+                    }
+                    add-val !gi of 1
+                }
+
+                // Create logical VkDevice on queue family 0 with priority 1.0f (0x3F800000).
+                alloc-slab in arena of 8 to prio_buf
+                store-u32 in arena from prio_buf of 0x3F800000
+
+                alloc-slab in arena of 40 to q_ci
+                store-u32 in arena from (q_ci + 0) of 2          // VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+                store-u64 in arena from (q_ci + 8) of 0          // pNext
+                store-u32 in arena from (q_ci + 16) of 0         // flags
+                store-u32 in arena from (q_ci + 20) of 0         // queueFamilyIndex
+                store-u32 in arena from (q_ci + 24) of 1         // queueCount
+                store-u64 in arena from (q_ci + 32) of prio_buf  // pQueuePriorities
+
+                alloc-slab in arena of 72 to dev_ci
+                store-u32 in arena from (dev_ci + 0) of 3        // VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
+                store-u64 in arena from (dev_ci + 8) of 0        // pNext
+                store-u32 in arena from (dev_ci + 16) of 0       // flags
+                store-u32 in arena from (dev_ci + 20) of 1       // queueCreateInfoCount
+                store-u64 in arena from (dev_ci + 24) of q_ci    // pQueueCreateInfos
+                store-u32 in arena from (dev_ci + 32) of 0       // enabledLayerCount
+                store-u64 in arena from (dev_ci + 40) of 0       // ppEnabledLayerNames
+                store-u32 in arena from (dev_ci + 48) of 0       // enabledExtensionCount
+                store-u64 in arena from (dev_ci + 56) of 0       // ppEnabledExtensionNames
+                store-u64 in arena from (dev_ci + 64) of 0       // pEnabledFeatures
+
+                alloc-slab in arena of 8 to dev_out
+                ffi-call(of p_create_device, of best_gpu, of dev_ci, of 0, of dev_out) via ffi to cd_res
+                if (cd_res & 0xFFFFFFFF) != 0 {
+                    out-write of "kres-vulkan: vkCreateDevice failed\n" via stdout
+                } else {
+                    load-u64 in arena of dev_out to device
+
+                    // Allocate a real 16 MiB VRAM slab on the GPU!
+                    alloc-slab in arena of 32 to alloc_info
+                    store-u32 in arena from (alloc_info + 0) of 5            // VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+                    store-u64 in arena from (alloc_info + 8) of 0            // pNext
+                    store-u64 in arena from (alloc_info + 16) of 16777216    // 16 MiB
+                    store-u32 in arena from (alloc_info + 24) of best_mem_type
+
+                    alloc-slab in arena of 8 to mem_out
+                    ffi-call(of p_alloc_mem, of device, of alloc_info, of 0, of mem_out) via ffi to am_res
+                    if (am_res & 0xFFFFFFFF) == 0 {
+                        load-u64 in arena of mem_out to gpu_mem
+                        out-write of "VRAM_ALLOC_16MIB_OK\n" via stdout
+                        ffi-call(of p_free_mem, of device, of gpu_mem, of 0) via ffi
+                    } else {
+                        out-write of "kres-vulkan: vkAllocateMemory failed\n" via stdout
+                    }
+
+                    ffi-call(of p_destroy_device, of device, of 0) via ffi
+                }
+            }
+
+            ffi-call(of p_destroy_instance, of instance, of 0) via ffi
+        }
+    }
+
+    ffi-close !vk_lib via ffi
+}

@@ -69,6 +69,8 @@ pub enum ValueType {
     Rng,
     Epoll,
     EpollFd,
+    Ffi,
+    DynLib,
 }
 
 impl ValueType {
@@ -108,6 +110,8 @@ impl ValueType {
             "Rng" => Some(Self::Rng),
             "Epoll" => Some(Self::Epoll),
             "EpollFd" => Some(Self::EpollFd),
+            "Ffi" => Some(Self::Ffi),
+            "DynLib" => Some(Self::DynLib),
             _ => None,
         }
     }
@@ -292,6 +296,7 @@ pub struct CaseSlots {
     pub accusative2: Option<String>,
     pub accusative_field: Option<String>,
     pub genitive: Option<Expr>,
+    pub extra_genitives: Vec<Expr>,
     pub from: Option<Expr>,
     pub against: Option<Expr>,
     pub dative: Option<String>,
@@ -379,6 +384,7 @@ pub enum Stmt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
+    pub arena_size: Option<u64>,
     pub uses: Vec<UseDecl>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,

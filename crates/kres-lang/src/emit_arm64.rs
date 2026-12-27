@@ -26,10 +26,9 @@ const BASE_RW: u64 = 0x0060_0000;
 const MAX_SLOTS: usize = 4096;
 const VAR_BASE: u64 = BASE_RW;
 const INIT_RSP_SLOT: usize = MAX_SLOTS; // BASE_RW + 0x8000 (initial Linux sp -> argc/argv/envp)
-const ARENA_SIZE: u64 = 0x0040_0000; // 4 MiB fixed bump arena
-const ARENA_BASE: u64 = BASE_RW + 0x0000_9000;
-const ARENA_END: u64 = ARENA_BASE + ARENA_SIZE;
-pub const RW_TOTAL_SIZE: u64 = ARENA_END - BASE_RW; // 0x0040_9000
+const ARENA_HEADER_SIZE: u64 = 0x0000_9000;
+const ARENA_BASE: u64 = BASE_RW + ARENA_HEADER_SIZE;
+pub const RW_TOTAL_SIZE: u64 = ARENA_HEADER_SIZE + crate::emit_x64::DEFAULT_ARENA_SIZE; // 0x0040_9000
 
 const PAGE_ALIGN: u64 = 0x1000;
 
@@ -674,7 +673,8 @@ impl Arm64Emitter {
         }
     }
 
-    fn build_elf64(mut self) -> Vec<u8> {
+    fn build_elf64(mut self, arena_size: u64) -> Vec<u8> {
+        let rw_total_size = ARENA_HEADER_SIZE + arena_size;
         let text_filesz = ENTRY_OFFSET + (self.code.len() as u64);
         let ro_offset = align_up(text_filesz, PAGE_ALIGN);
         let ro_vaddr = BASE_RX + ro_offset;
@@ -759,7 +759,7 @@ impl Arm64Emitter {
         elf.extend_from_slice(&BASE_RW.to_le_bytes());
         elf.extend_from_slice(&BASE_RW.to_le_bytes());
         elf.extend_from_slice(&0u64.to_le_bytes());
-        elf.extend_from_slice(&RW_TOTAL_SIZE.to_le_bytes());
+        elf.extend_from_slice(&rw_total_size.to_le_bytes());
         elf.extend_from_slice(&PAGE_ALIGN.to_le_bytes());
 
         // PHDR 3: PT_GNU_STACK (PF_R | PF_W)
@@ -2130,6 +2130,15 @@ impl Arm64Codegen {
 }
 
 pub fn emit_arm64_elf64(prog: &IrProgram) -> Result<CompileArtifact, CompileError> {
+    let arena_size = if prog.arena_size == 0 {
+        crate::emit_x64::DEFAULT_ARENA_SIZE
+    } else {
+        prog.arena_size
+    };
+    crate::emit_x64::validate_arena_size(arena_size)
+        .map_err(|msg| CompileError::Parse { line: 0, msg })?;
+    let arena_end = ARENA_BASE + arena_size;
+
     let mut cg = Arm64Codegen::new();
     let mut entry_scope = Scope::default();
 
@@ -2145,7 +2154,7 @@ pub fn emit_arm64_elf64(prog: &IrProgram) -> Result<CompileArtifact, CompileErro
     cg.asm.store_slot(INIT_RSP_SLOT, X9);
     cg.asm.mov_imm64(X20, 1_000);
     cg.asm.mov_imm64(X21, ARENA_BASE);
-    cg.asm.mov_imm64(X22, ARENA_END);
+    cg.asm.mov_imm64(X22, arena_end);
 
     cg.emit_stmts(&mut entry_scope, &prog.stmts)?;
 
@@ -2161,7 +2170,7 @@ pub fn emit_arm64_elf64(prog: &IrProgram) -> Result<CompileArtifact, CompileErro
     cg.asm.emit_runtime();
 
     Ok(CompileArtifact {
-        elf: cg.asm.build_elf64(),
+        elf: cg.asm.build_elf64(arena_size),
         stats: prog.stats,
     })
 }

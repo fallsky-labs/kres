@@ -416,6 +416,31 @@ pub enum IrStmt {
         cap: String,
         ep: String,
     },
+    TryFfiOpen {
+        ffi: String,
+        path: IrExpr,
+        out: String,
+    },
+    UnwrapLib {
+        opt_lib: String,
+        out: String,
+    },
+    FfiSym {
+        ffi: String,
+        lib: String,
+        name: IrExpr,
+        out: String,
+    },
+    FfiClose {
+        ffi: String,
+        lib: String,
+    },
+    FfiCall {
+        ffi: String,
+        func: IrExpr,
+        args: Vec<IrExpr>,
+        out: Option<String>,
+    },
     WipeLive {
         target: String,
     },
@@ -525,6 +550,7 @@ pub struct IrFn {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrProgram {
+    pub arena_size: u64,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub decls: Vec<Decl>,

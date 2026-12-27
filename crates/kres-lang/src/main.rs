@@ -142,6 +142,7 @@ fn main() {
 
     let mut json_mode = false;
     let mut manifest_mode = false;
+    let mut arena_mb_override: Option<u64> = None;
     let mut target = "x64";
     let mut positional: Vec<&str> = Vec::new();
 
@@ -155,6 +156,26 @@ fn main() {
             "--manifest" => {
                 manifest_mode = true;
                 i += 1;
+            }
+            "--arena-mb" => {
+                if i + 1 >= args.len() {
+                    eprintln!("missing value for --arena-mb");
+                    process::exit(2);
+                }
+                let mb: u64 = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("invalid integer for --arena-mb: {}", args[i + 1]);
+                    process::exit(2);
+                });
+                let bytes = mb.checked_mul(1024 * 1024).unwrap_or_else(|| {
+                    eprintln!("--arena-mb overflows u64: {mb}");
+                    process::exit(2);
+                });
+                if let Err(msg) = kres_lang::emit_x64::validate_arena_size(bytes) {
+                    eprintln!("invalid --arena-mb {mb}: {msg}");
+                    process::exit(2);
+                }
+                arena_mb_override = Some(bytes);
+                i += 2;
             }
             "--target" => {
                 if i + 1 >= args.len() {
@@ -173,11 +194,11 @@ fn main() {
 
     if manifest_mode {
         if positional.len() != 1 {
-            eprintln!("Usage: kresc --manifest <input.kres>");
+            eprintln!("Usage: kresc --manifest [--arena-mb <N>] <input.kres>");
             process::exit(2);
         }
         let in_path = positional[0];
-        let ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+        let mut ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
             Ok(ir) => ir,
             Err(e) => {
                 if json_mode {
@@ -188,14 +209,19 @@ fn main() {
                 process::exit(1);
             }
         };
+        if let Some(sz) = arena_mb_override {
+            ir.arena_size = sz;
+        }
         let m = kres_lang::manifest_from_ir(&ir);
         println!("{}", kres_lang::manifest_to_json(&m));
         return;
     }
 
     if positional.len() != 2 {
-        eprintln!("Usage: kresc [--json] [--target x64|arm64|rust] <input.kres> <output>");
-        eprintln!("       kresc --manifest <input.kres>");
+        eprintln!(
+            "Usage: kresc [--json] [--arena-mb <N>] [--target x64|arm64|rust] <input.kres> <output>"
+        );
+        eprintln!("       kresc --manifest [--arena-mb <N>] <input.kres>");
         eprintln!("       kresc test <input.kres>");
         eprintln!("       kresc fmt [--check] <input.kres>...");
         process::exit(2);
@@ -205,7 +231,7 @@ fn main() {
 
     match target {
         "x64" => {
-            let ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+            let mut ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
                 Ok(ir) => ir,
                 Err(e) => {
                     if json_mode {
@@ -216,6 +242,9 @@ fn main() {
                     process::exit(1);
                 }
             };
+            if let Some(sz) = arena_mb_override {
+                ir.arena_size = sz;
+            }
             let manifest = kres_lang::manifest_from_ir(&ir);
             let artifact = match kres_lang::emit_x64::emit_elf64(&ir) {
                 Ok(a) => a,
@@ -258,7 +287,7 @@ fn main() {
             }
         }
         "arm64" => {
-            let ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+            let mut ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
                 Ok(ir) => ir,
                 Err(e) => {
                     if json_mode {
@@ -269,6 +298,9 @@ fn main() {
                     process::exit(1);
                 }
             };
+            if let Some(sz) = arena_mb_override {
+                ir.arena_size = sz;
+            }
             let manifest = kres_lang::manifest_from_ir(&ir);
             let artifact = match kres_lang::emit_arm64::emit_arm64_elf64(&ir) {
                 Ok(a) => a,

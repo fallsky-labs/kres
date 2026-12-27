@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::ast::{Case, CompileError, ResourceClass, ValueType};
-use crate::emit_x64::RW_TOTAL_SIZE;
+use crate::emit_x64::{rw_total_size_for, DEFAULT_ARENA_SIZE};
 use crate::ir::{IrProgram, IrStmt};
 
 /// Pre-execution static capability/syscall proof certificate for a Kres program.
@@ -19,13 +19,14 @@ pub struct ProgramManifest {
     pub max_ram_bytes: u64,
     pub recursion_free: bool,
     pub linear_leaks: usize,
+    pub dynamic_ffi: bool,
 }
 
 const fn cap_ring(ty: ValueType) -> u8 {
     match ty {
         ValueType::Fuel => 0,
         ValueType::Arena | ValueType::PingPongArena | ValueType::FixedPool => 1,
-        ValueType::Net | ValueType::Transport | ValueType::Epoll => 3,
+        ValueType::Net | ValueType::Transport | ValueType::Epoll | ValueType::Ffi => 3,
         ValueType::Fs
         | ValueType::Args
         | ValueType::Stdout
@@ -57,6 +58,7 @@ fn cap_type_name(ty: ValueType) -> &'static str {
         ValueType::Clock => "Clock",
         ValueType::Rng => "Rng",
         ValueType::Epoll => "Epoll",
+        ValueType::Ffi => "Ffi",
         _ => "Unknown",
     }
 }
@@ -178,6 +180,16 @@ pub fn manifest_from_ir(ir: &IrProgram) -> ProgramManifest {
     }
     collect_syscalls(&ir.stmts, &mut syscalls);
 
+    let dynamic_ffi = ir
+        .decls
+        .iter()
+        .any(|d| d.class == ResourceClass::Cap && d.ty == ValueType::Ffi);
+    let arena_size = if ir.arena_size == 0 {
+        DEFAULT_ARENA_SIZE
+    } else {
+        ir.arena_size
+    };
+
     ProgramManifest {
         max_ring,
         capabilities: caps.into_iter().collect(),
@@ -185,9 +197,10 @@ pub fn manifest_from_ir(ir: &IrProgram) -> ProgramManifest {
         fn_count: ir.stats.fn_count,
         max_call_depth: ir.stats.max_call_depth,
         max_stack_bytes: ir.stats.max_stack_bytes,
-        max_ram_bytes: RW_TOTAL_SIZE,
+        max_ram_bytes: rw_total_size_for(arena_size),
         recursion_free: true,
         linear_leaks: 0,
+        dynamic_ffi,
     }
 }
 
@@ -232,7 +245,7 @@ fn json_str_array(items: &[String]) -> String {
 /// Deterministic zero-dependency JSON serialization of a `ProgramManifest`.
 pub fn manifest_to_json(m: &ProgramManifest) -> String {
     format!(
-        "{{\"max_ring\": {}, \"capabilities\": {}, \"syscalls_emitted\": {}, \"fn_count\": {}, \"max_call_depth\": {}, \"max_stack_bytes\": {}, \"max_ram_bytes\": {}, \"recursion_free\": {}, \"linear_leaks\": {}}}",
+        "{{\"max_ring\": {}, \"capabilities\": {}, \"syscalls_emitted\": {}, \"fn_count\": {}, \"max_call_depth\": {}, \"max_stack_bytes\": {}, \"max_ram_bytes\": {}, \"recursion_free\": {}, \"linear_leaks\": {}, \"dynamic_ffi\": {}}}",
         m.max_ring,
         json_str_array(&m.capabilities),
         json_str_array(&m.syscalls_emitted),
@@ -242,6 +255,7 @@ pub fn manifest_to_json(m: &ProgramManifest) -> String {
         m.max_ram_bytes,
         m.recursion_free,
         m.linear_leaks,
+        m.dynamic_ffi,
     )
 }
 

@@ -26,10 +26,64 @@ const VAR_BASE: u64 = BASE_RW; // 4,096 x u64 static variable slots (32 KiB)
 const INIT_RSP_SLOT: usize = MAX_SLOTS; // reserved at BASE_RW + 0x8000 (initial Linux rsp -> argc/argv/envp)
 const FB_BASE_SLOT: usize = MAX_SLOTS + 1; // reserved at BASE_RW + 0x8008 (mmap'd framebuffer base)
 const FB_END_SLOT: usize = MAX_SLOTS + 2; // reserved at BASE_RW + 0x8010 (mmap'd framebuffer end)
-const ARENA_SIZE: u64 = 0x0040_0000; // 4 MiB fixed bump arena
-const ARENA_BASE: u64 = BASE_RW + 0x0000_9000; // page-aligned after var table + metadata page
-const ARENA_END: u64 = ARENA_BASE + ARENA_SIZE;
-pub const RW_TOTAL_SIZE: u64 = ARENA_END - BASE_RW; // 0x0040_9000 (4,231,168 bytes)
+pub const DEFAULT_ARENA_SIZE: u64 = 0x0040_0000; // 4 MiB default bump arena
+pub const MIN_ARENA_SIZE: u64 = 64 * 1024; // 64 KiB minimum
+pub const MAX_ARENA_SIZE: u64 = 4096 * 1024 * 1024; // 4 GiB maximum
+pub const ARENA_HEADER_SIZE: u64 = 0x0000_9000;
+const ARENA_BASE: u64 = BASE_RW + ARENA_HEADER_SIZE; // page-aligned after var table + metadata page
+pub const RW_TOTAL_SIZE: u64 = ARENA_HEADER_SIZE + DEFAULT_ARENA_SIZE; // 0x0040_9000 (4,231,168 bytes)
+
+/// Computes total `.bss` segment size (`VAR_BASE` .. `ARENA_END`) for an arena size.
+#[must_use]
+pub const fn rw_total_size_for(arena_size: u64) -> u64 {
+    ARENA_HEADER_SIZE + arena_size
+}
+
+/// Validates arena bounds and page alignment.
+pub fn validate_arena_size(size: u64) -> Result<(), String> {
+    if size < MIN_ARENA_SIZE {
+        return Err(format!(
+            "arena size {size} bytes is below minimum {MIN_ARENA_SIZE} bytes (64 KiB)"
+        ));
+    }
+    if size > MAX_ARENA_SIZE {
+        return Err(format!(
+            "arena size {size} bytes exceeds maximum {MAX_ARENA_SIZE} bytes (4096 MiB)"
+        ));
+    }
+    if !size.is_multiple_of(PAGE_ALIGN) {
+        return Err(format!(
+            "arena size {size} bytes must be a multiple of page size {PAGE_ALIGN}"
+        ));
+    }
+    Ok(())
+}
+
+// Dynamic ELF64 constants (only used when `cap ffi : Ffi` is declared)
+const DYN_INTERP: &[u8] = b"/lib64/ld-linux-x86-64.so.2\0";
+const DYN_PHDR_COUNT: u64 = 8;
+const DYN_INTERP_OFFSET: u64 = EHDR_SIZE + DYN_PHDR_COUNT * PHDR_SIZE; // 0x200
+const DYN_INTERP_VADDR: u64 = BASE_RX + DYN_INTERP_OFFSET;
+const DYN_ENTRY_OFFSET: u64 = (DYN_INTERP_OFFSET + DYN_INTERP.len() as u64 + 15) & !15; // 0x220
+const DYN_ENTRY_VADDR: u64 = BASE_RX + DYN_ENTRY_OFFSET;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
+const DT_NULL: i64 = 0;
+const DT_NEEDED: i64 = 1;
+const DT_HASH: i64 = 4;
+const DT_STRTAB: i64 = 5;
+const DT_SYMTAB: i64 = 6;
+const DT_RELA: i64 = 7;
+const DT_RELASZ: i64 = 8;
+const DT_RELAENT: i64 = 9;
+const DT_STRSZ: i64 = 10;
+const DT_SYMENT: i64 = 11;
+const R_X86_64_GLOB_DAT: u64 = 6;
+const GOT_DLOPEN: usize = 0;
+const GOT_DLSYM: usize = 1;
+const GOT_DLCLOSE: usize = 2;
+const RTLD_LAZY_LOCAL: u64 = 1;
 
 // Linux x86-64 syscall numbers and openat/mmap/socket flags
 const SYS_READ: u64 = 0;
@@ -181,6 +235,7 @@ struct X64Emitter {
     labels: BTreeMap<String, usize>,
     rel_fixups: Vec<(usize, String)>,
     rodata_fixups: Vec<(usize, usize)>,
+    got_fixups: Vec<(usize, usize)>,
 }
 
 impl X64Emitter {
@@ -191,6 +246,7 @@ impl X64Emitter {
             labels: BTreeMap::new(),
             rel_fixups: Vec::new(),
             rodata_fixups: Vec::new(),
+            got_fixups: Vec::new(),
         }
     }
 
@@ -233,6 +289,19 @@ impl X64Emitter {
         self.emit(&[rex, 0xB8 + (reg & 7)]);
         self.rodata_fixups.push((self.code.len(), ro_off));
         self.emit(&[0u8; 8]);
+    }
+
+    fn call_got_slot_aligned(&mut self, slot: usize) {
+        // SysV AMD64: align RSP to 16 bytes before `call`, preserving callee-saved registers.
+        self.push_r64(RBP);
+        self.mov_r64_r64(RBP, RSP);
+        self.emit(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+        self.emit(&[0x48, 0xB8]); // mov rax, imm64 (patched to got_vaddr + slot * 8)
+        self.got_fixups.push((self.code.len(), slot));
+        self.emit(&[0u8; 8]);
+        self.emit(&[0xFF, 0x10]); // call qword ptr [rax]
+        self.mov_r64_r64(RSP, RBP);
+        self.pop_r64(RBP);
     }
 
     fn mov_r64_r64(&mut self, dst: u8, src: u8) {
@@ -890,7 +959,8 @@ impl X64Emitter {
         }
     }
 
-    fn build_elf64(mut self) -> Vec<u8> {
+    fn build_elf64(mut self, arena_size: u64) -> Vec<u8> {
+        let rw_total_size = rw_total_size_for(arena_size);
         let text_filesz = ENTRY_OFFSET + (self.code.len() as u64);
         // Place `.rodata` on its own clean page boundary with strictly PF_R permissions.
         let ro_offset = align_up(text_filesz, PAGE_ALIGN);
@@ -957,7 +1027,7 @@ impl X64Emitter {
         elf.extend_from_slice(&BASE_RW.to_le_bytes());
         elf.extend_from_slice(&BASE_RW.to_le_bytes());
         elf.extend_from_slice(&0u64.to_le_bytes());
-        elf.extend_from_slice(&RW_TOTAL_SIZE.to_le_bytes());
+        elf.extend_from_slice(&rw_total_size.to_le_bytes());
         elf.extend_from_slice(&PAGE_ALIGN.to_le_bytes());
 
         // Program Header 3: PT_GNU_STACK (PF_R | PF_W — non-executable stack)
@@ -973,6 +1043,225 @@ impl X64Emitter {
         elf.extend_from_slice(&self.code);
         elf.resize(ro_offset as usize, 0);
         elf.extend_from_slice(&self.rodata);
+        elf
+    }
+
+    fn build_dynamic_elf64(mut self, arena_size: u64) -> Vec<u8> {
+        let rw_total_size = rw_total_size_for(arena_size);
+        let text_filesz = DYN_ENTRY_OFFSET + (self.code.len() as u64);
+
+        // Segment 1 (PF_R): .rodata followed by .hash, .dynsym, .dynstr, .rela.dyn
+        let ro_offset = align_up(text_filesz, PAGE_ALIGN);
+        let ro_vaddr = BASE_RX + ro_offset;
+        let mut ro_buf = std::mem::take(&mut self.rodata);
+
+        // .hash (SysV hash table: nbucket=1, nchain=4)
+        while !ro_buf.len().is_multiple_of(8) {
+            ro_buf.push(0);
+        }
+        let hash_off = ro_buf.len() as u64;
+        let hash_vaddr = ro_vaddr + hash_off;
+        for w in [1u32, 4, 1, 0, 2, 3, 0] {
+            ro_buf.extend_from_slice(&w.to_le_bytes());
+        }
+
+        // .dynsym (4 x Elf64_Sym: STN_UNDEF, dlopen, dlsym, dlclose)
+        while !ro_buf.len().is_multiple_of(8) {
+            ro_buf.push(0);
+        }
+        let dynsym_off = ro_buf.len() as u64;
+        let dynsym_vaddr = ro_vaddr + dynsym_off;
+        ro_buf.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+        for name_off in [11u32, 18, 24] {
+            ro_buf.extend_from_slice(&name_off.to_le_bytes()); // st_name
+            ro_buf.push(0x12); // STB_GLOBAL | STT_FUNC
+            ro_buf.push(0);    // st_other
+            ro_buf.extend_from_slice(&0u16.to_le_bytes()); // st_shndx (SHN_UNDEF)
+            ro_buf.extend_from_slice(&0u64.to_le_bytes()); // st_value
+            ro_buf.extend_from_slice(&0u64.to_le_bytes()); // st_size
+        }
+
+        // .dynstr (32 bytes)
+        let dynstr_off = ro_buf.len() as u64;
+        let dynstr_vaddr = ro_vaddr + dynstr_off;
+        let dynstr = b"\0libc.so.6\0dlopen\0dlsym\0dlclose\0";
+        debug_assert_eq!(dynstr.len(), 32);
+        ro_buf.extend_from_slice(dynstr);
+
+        // .rela.dyn (3 x Elf64_Rela: R_X86_64_GLOB_DAT into .got slots 0, 1, 2)
+        while !ro_buf.len().is_multiple_of(8) {
+            ro_buf.push(0);
+        }
+        let rela_off = ro_buf.len() as u64;
+        let rela_vaddr = ro_vaddr + rela_off;
+        let rela_size = 3u64 * 24;
+        let ro_filesz_pre_rela = ro_buf.len() as u64 + rela_size;
+
+        // Segment 2 (PF_R | PF_W): .dynamic (10 * 16 = 160 B) + .got (3 * 8 = 24 B)
+        let data_offset = align_up(ro_offset + ro_filesz_pre_rela, PAGE_ALIGN);
+        let data_vaddr = BASE_RX + data_offset;
+        let dynamic_size: u64 = 10 * 16;
+        let got_vaddr = data_vaddr + dynamic_size;
+        let data_filesz: u64 = dynamic_size + 3 * 8;
+        assert!(
+            data_vaddr + data_filesz <= BASE_RW,
+            "dynamic metadata segment overlaps Kres RW base 0x{BASE_RW:x}"
+        );
+
+        for sym_idx in 1u64..=3 {
+            let r_offset = got_vaddr + (sym_idx - 1) * 8;
+            let r_info = (sym_idx << 32) | R_X86_64_GLOB_DAT;
+            ro_buf.extend_from_slice(&r_offset.to_le_bytes());
+            ro_buf.extend_from_slice(&r_info.to_le_bytes());
+            ro_buf.extend_from_slice(&0i64.to_le_bytes());
+        }
+        let ro_filesz = ro_buf.len() as u64;
+
+        let mut data_buf = Vec::with_capacity(data_filesz as usize);
+        let dyn_entries: [(i64, u64); 10] = [
+            (DT_NEEDED, 1), // "libc.so.6"
+            (DT_HASH, hash_vaddr),
+            (DT_STRTAB, dynstr_vaddr),
+            (DT_SYMTAB, dynsym_vaddr),
+            (DT_RELA, rela_vaddr),
+            (DT_RELASZ, rela_size),
+            (DT_RELAENT, 24),
+            (DT_STRSZ, dynstr.len() as u64),
+            (DT_SYMENT, 24),
+            (DT_NULL, 0),
+        ];
+        for (tag, val) in dyn_entries {
+            data_buf.extend_from_slice(&tag.to_le_bytes());
+            data_buf.extend_from_slice(&val.to_le_bytes());
+        }
+        data_buf.extend_from_slice(&[0u8; 24]); // .got (3 slots)
+
+        for (pos, label) in &self.rel_fixups {
+            let target = *self
+                .labels
+                .get(label)
+                .unwrap_or_else(|| panic!("missing internal label `{label}`"));
+            let rel = (target as isize - (*pos as isize + 4)) as i32;
+            self.code[*pos..*pos + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+
+        for (pos, ro_off) in &self.rodata_fixups {
+            let addr = ro_vaddr + (*ro_off as u64);
+            self.code[*pos..*pos + 8].copy_from_slice(&addr.to_le_bytes());
+        }
+
+        for (pos, slot) in &self.got_fixups {
+            let addr = got_vaddr + (*slot as u64) * 8;
+            self.code[*pos..*pos + 8].copy_from_slice(&addr.to_le_bytes());
+        }
+
+        let total_size = (data_offset + data_filesz) as usize;
+        let mut elf = Vec::with_capacity(total_size);
+
+        // ELF64 Header (64 bytes)
+        elf.extend_from_slice(b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        elf.extend_from_slice(&2u16.to_le_bytes());            // ET_EXEC
+        elf.extend_from_slice(&62u16.to_le_bytes());           // EM_X86_64
+        elf.extend_from_slice(&1u32.to_le_bytes());            // EV_CURRENT
+        elf.extend_from_slice(&DYN_ENTRY_VADDR.to_le_bytes()); // e_entry
+        elf.extend_from_slice(&EHDR_SIZE.to_le_bytes());       // e_phoff
+        elf.extend_from_slice(&0u64.to_le_bytes());            // e_shoff
+        elf.extend_from_slice(&0u32.to_le_bytes());            // e_flags
+        elf.extend_from_slice(&(EHDR_SIZE as u16).to_le_bytes());
+        elf.extend_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+        elf.extend_from_slice(&(DYN_PHDR_COUNT as u16).to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+
+        // PHDR 0: PT_PHDR (PF_R)
+        let phdr_bytes = DYN_PHDR_COUNT * PHDR_SIZE;
+        elf.extend_from_slice(&PT_PHDR.to_le_bytes());
+        elf.extend_from_slice(&PF_R.to_le_bytes());
+        elf.extend_from_slice(&EHDR_SIZE.to_le_bytes());
+        elf.extend_from_slice(&(BASE_RX + EHDR_SIZE).to_le_bytes());
+        elf.extend_from_slice(&(BASE_RX + EHDR_SIZE).to_le_bytes());
+        elf.extend_from_slice(&phdr_bytes.to_le_bytes());
+        elf.extend_from_slice(&phdr_bytes.to_le_bytes());
+        elf.extend_from_slice(&8u64.to_le_bytes());
+
+        // PHDR 1: PT_INTERP (PF_R)
+        elf.extend_from_slice(&PT_INTERP.to_le_bytes());
+        elf.extend_from_slice(&PF_R.to_le_bytes());
+        elf.extend_from_slice(&DYN_INTERP_OFFSET.to_le_bytes());
+        elf.extend_from_slice(&DYN_INTERP_VADDR.to_le_bytes());
+        elf.extend_from_slice(&DYN_INTERP_VADDR.to_le_bytes());
+        elf.extend_from_slice(&(DYN_INTERP.len() as u64).to_le_bytes());
+        elf.extend_from_slice(&(DYN_INTERP.len() as u64).to_le_bytes());
+        elf.extend_from_slice(&1u64.to_le_bytes());
+
+        // PHDR 2: PT_LOAD #0 .text (PF_R | PF_X)
+        elf.extend_from_slice(&PT_LOAD.to_le_bytes());
+        elf.extend_from_slice(&(PF_R | PF_X).to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&BASE_RX.to_le_bytes());
+        elf.extend_from_slice(&BASE_RX.to_le_bytes());
+        elf.extend_from_slice(&text_filesz.to_le_bytes());
+        elf.extend_from_slice(&text_filesz.to_le_bytes());
+        elf.extend_from_slice(&PAGE_ALIGN.to_le_bytes());
+
+        // PHDR 3: PT_LOAD #1 .rodata + dynamic tables (PF_R only)
+        elf.extend_from_slice(&PT_LOAD.to_le_bytes());
+        elf.extend_from_slice(&PF_R.to_le_bytes());
+        elf.extend_from_slice(&ro_offset.to_le_bytes());
+        elf.extend_from_slice(&ro_vaddr.to_le_bytes());
+        elf.extend_from_slice(&ro_vaddr.to_le_bytes());
+        elf.extend_from_slice(&ro_filesz.to_le_bytes());
+        elf.extend_from_slice(&ro_filesz.to_le_bytes());
+        elf.extend_from_slice(&PAGE_ALIGN.to_le_bytes());
+
+        // PHDR 4: PT_LOAD #2 .dynamic + .got (PF_R | PF_W)
+        elf.extend_from_slice(&PT_LOAD.to_le_bytes());
+        elf.extend_from_slice(&(PF_R | PF_W).to_le_bytes());
+        elf.extend_from_slice(&data_offset.to_le_bytes());
+        elf.extend_from_slice(&data_vaddr.to_le_bytes());
+        elf.extend_from_slice(&data_vaddr.to_le_bytes());
+        elf.extend_from_slice(&data_filesz.to_le_bytes());
+        elf.extend_from_slice(&data_filesz.to_le_bytes());
+        elf.extend_from_slice(&PAGE_ALIGN.to_le_bytes());
+
+        // PHDR 5: PT_LOAD #3 .bss (PF_R | PF_W, filesz = 0)
+        elf.extend_from_slice(&PT_LOAD.to_le_bytes());
+        elf.extend_from_slice(&(PF_R | PF_W).to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&BASE_RW.to_le_bytes());
+        elf.extend_from_slice(&BASE_RW.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&rw_total_size.to_le_bytes());
+        elf.extend_from_slice(&PAGE_ALIGN.to_le_bytes());
+
+        // PHDR 6: PT_DYNAMIC (PF_R | PF_W)
+        elf.extend_from_slice(&PT_DYNAMIC.to_le_bytes());
+        elf.extend_from_slice(&(PF_R | PF_W).to_le_bytes());
+        elf.extend_from_slice(&data_offset.to_le_bytes());
+        elf.extend_from_slice(&data_vaddr.to_le_bytes());
+        elf.extend_from_slice(&data_vaddr.to_le_bytes());
+        elf.extend_from_slice(&dynamic_size.to_le_bytes());
+        elf.extend_from_slice(&dynamic_size.to_le_bytes());
+        elf.extend_from_slice(&8u64.to_le_bytes());
+
+        // PHDR 7: PT_GNU_STACK (PF_R | PF_W — non-executable stack)
+        elf.extend_from_slice(&PT_GNU_STACK.to_le_bytes());
+        elf.extend_from_slice(&(PF_R | PF_W).to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&16u64.to_le_bytes());
+
+        elf.extend_from_slice(DYN_INTERP);
+        elf.resize(DYN_ENTRY_OFFSET as usize, 0);
+        elf.extend_from_slice(&self.code);
+        elf.resize(ro_offset as usize, 0);
+        elf.extend_from_slice(&ro_buf);
+        elf.resize(data_offset as usize, 0);
+        elf.extend_from_slice(&data_buf);
         elf
     }
 }
@@ -3176,6 +3465,121 @@ impl X64Codegen {
                     self.asm.test_r64_r64(RAX, RAX);
                     self.asm.jcc(CC_JS, "__trap_io");
                 }
+                IrStmt::TryFfiOpen { path, out, .. } => {
+                    if let IrExpr::Str(bytes) = path {
+                        let mut zbytes = bytes.clone();
+                        zbytes.push(0);
+                        let (off, _) = self.asm.add_rodata(&zbytes);
+                        self.asm.mov_r64_rodata(RDI, off);
+                    } else {
+                        self.emit_expr(scope, path)?;
+                        self.emit_cstr_check_in_arena();
+                        self.asm.mov_r64_r64(RDI, RAX);
+                    }
+                    self.asm.mov_r64_imm64(RSI, RTLD_LAZY_LOCAL);
+                    self.asm.call_got_slot_aligned(GOT_DLOPEN);
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::OptRaw)?;
+                    let ok_lbl = self.fresh_label("ffi_open_ok");
+                    let done_lbl = self.fresh_label("ffi_open_done");
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JNE, &ok_lbl);
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                    self.asm.jmp(&done_lbl);
+                    self.asm.label(ok_lbl);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.mov_r64_imm64(RAX, 1);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                    self.asm.label(done_lbl);
+                }
+                IrStmt::UnwrapLib { opt_lib, out } => {
+                    let vs_opt = *scope.vars.get(opt_lib).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: opt_lib.clone(),
+                    })?;
+                    let present_slot = vs_opt.present_slot.expect("OptRaw present slot");
+                    self.asm.load_slot(RAX, present_slot);
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JE, "__trap_io");
+                    self.asm.load_slot(RAX, vs_opt.val_slot);
+                    self.asm.xor_r64_r64(RCX, RCX);
+                    self.asm.store_slot(vs_opt.val_slot, RCX);
+                    self.asm.store_slot(present_slot, RCX);
+                    let vs_lib = self.get_or_alloc_var(scope, out, ValueType::DynLib)?;
+                    self.asm.store_slot(vs_lib.val_slot, RAX);
+                }
+                IrStmt::FfiSym { lib, name, out, .. } => {
+                    let vs_lib = *scope.vars.get(lib).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: lib.clone(),
+                    })?;
+                    if let IrExpr::Str(bytes) = name {
+                        let mut zbytes = bytes.clone();
+                        zbytes.push(0);
+                        let (off, _) = self.asm.add_rodata(&zbytes);
+                        self.asm.mov_r64_rodata(RSI, off);
+                    } else {
+                        self.emit_expr(scope, name)?;
+                        self.emit_cstr_check_in_arena();
+                        self.asm.mov_r64_r64(RSI, RAX);
+                    }
+                    self.asm.load_slot(RDI, vs_lib.val_slot);
+                    self.asm.call_got_slot_aligned(GOT_DLSYM);
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::OptRaw)?;
+                    let ok_lbl = self.fresh_label("ffi_sym_ok");
+                    let done_lbl = self.fresh_label("ffi_sym_done");
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JNE, &ok_lbl);
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                    self.asm.jmp(&done_lbl);
+                    self.asm.label(ok_lbl);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                    self.asm.mov_r64_imm64(RAX, 1);
+                    self.asm.store_slot(vs.present_slot.expect("present slot"), RAX);
+                    self.asm.label(done_lbl);
+                }
+                IrStmt::FfiClose { lib, .. } => {
+                    let vs_lib = *scope.vars.get(lib).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: lib.clone(),
+                    })?;
+                    self.asm.load_slot(RDI, vs_lib.val_slot);
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.store_slot(vs_lib.val_slot, RAX);
+                    self.asm.call_got_slot_aligned(GOT_DLCLOSE);
+                }
+                IrStmt::FfiCall {
+                    func, args, out, ..
+                } => {
+                    debug_assert!(args.len() <= 6);
+                    self.emit_expr(scope, func)?;
+                    self.asm.push_r64(RAX);
+                    for a in args {
+                        self.emit_expr(scope, a)?;
+                        self.asm.push_r64(RAX);
+                    }
+                    const ARG_REGS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
+                    for i in (0..args.len()).rev() {
+                        self.asm.pop_r64(ARG_REGS[i]);
+                    }
+                    self.asm.pop_r64(R10);
+                    self.asm.test_r64_r64(R10, R10);
+                    self.asm.jcc(CC_JE, "__trap_io");
+                    // Align RSP to 16 bytes for SysV AMD64 C/Vulkan ABI.
+                    self.asm.push_r64(RBP);
+                    self.asm.mov_r64_r64(RBP, RSP);
+                    self.asm.emit(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+                    self.asm.emit(&[0x41, 0xFF, 0xD2]);       // call r10
+                    self.asm.mov_r64_r64(RSP, RBP);
+                    self.asm.pop_r64(RBP);
+                    if let Some(dst) = out {
+                        let vs = self.get_or_alloc_var(scope, dst, ValueType::U64)?;
+                        self.asm.store_slot(vs.val_slot, RAX);
+                    }
+                }
                 IrStmt::Match { subject, arms } => {
                     self.emit_expr(scope, subject)?;
                     let subj_slot = self.alloc_slot()?;
@@ -3662,6 +4066,18 @@ impl X64Codegen {
 }
 
 pub fn emit_elf64(prog: &IrProgram) -> Result<CompileArtifact, CompileError> {
+    let arena_size = if prog.arena_size == 0 {
+        DEFAULT_ARENA_SIZE
+    } else {
+        prog.arena_size
+    };
+    validate_arena_size(arena_size).map_err(|msg| CompileError::Parse { line: 0, msg })?;
+    let arena_end = ARENA_BASE + arena_size;
+    let uses_ffi = prog
+        .decls
+        .iter()
+        .any(|d| d.class == ResourceClass::Cap && d.ty == ValueType::Ffi);
+
     let mut cg = X64Codegen::new();
     let mut entry_scope = Scope::default();
 
@@ -3677,7 +4093,7 @@ pub fn emit_elf64(prog: &IrProgram) -> Result<CompileArtifact, CompileError> {
     cg.asm.store_slot(INIT_RSP_SLOT, RSP);
     cg.asm.mov_r64_imm64(R12, 1_000);
     cg.asm.mov_r64_imm64(R13, ARENA_BASE);
-    cg.asm.mov_r64_imm64(R14, ARENA_END);
+    cg.asm.mov_r64_imm64(R14, arena_end);
 
     cg.emit_stmts(&mut entry_scope, &prog.stmts)?;
 
@@ -3692,8 +4108,14 @@ pub fn emit_elf64(prog: &IrProgram) -> Result<CompileArtifact, CompileError> {
 
     cg.asm.emit_runtime();
 
+    let elf = if uses_ffi {
+        cg.asm.build_dynamic_elf64(arena_size)
+    } else {
+        cg.asm.build_elf64(arena_size)
+    };
+
     Ok(CompileArtifact {
-        elf: cg.asm.build_elf64(),
+        elf,
         stats: prog.stats,
     })
 }
