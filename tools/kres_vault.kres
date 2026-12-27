@@ -1,0 +1,813 @@
+// tools/kres_vault.kres — Self-Hosted Encrypted File Vault CLI (kres-vault)
+//
+// Compiled directly by `stage3_kresc` (Kres compiling Kres with zero Rust).
+//
+// CLI:
+//   kres-vault seal   <keyfile> <in_file> <out_vault>
+//   kres-vault verify <keyfile> <in_vault>
+//   kres-vault open   <keyfile> <in_vault> <out_file>
+//
+// Vault format (60-byte header + N-byte ciphertext):
+//   0..8    magic ("KRESVLT1")
+//   8..20   12-byte CSPRNG nonce (from /dev/urandom)
+//   20..28  plaintext length (u64 LE)
+//   28..60  32-byte authenticated MAC (Encrypt-then-MAC)
+//   60..60+N RFC 8439 ChaCha20 ciphertext (counter starts at 1)
+//
+// Trust Stratification:
+//   ring 0  pure ARX math helpers (no Arena, no I/O)
+//   ring 1  arena ChaCha20, KDF, MAC, constant-time compare, zeroization
+//   ring 2  CLI parsing, bounded file I/O, linear Fd cleanup
+
+cap args   : Args
+cap fs     : Fs
+cap arena  : Arena
+cap stdout : Stdout
+cap proc   : Process
+cap fuel   : Fuel
+
+// ============================================================================
+// Context layout (ctx = 256 bytes):
+//   0    st_buf       (64 B: original ChaCha20 state, 16 x u32 LE)
+//   8    wk_buf       (64 B: working ChaCha20 state, 16 x u32 LE)
+//   16   ks_buf       (64 B: output keystream block, 16 x u32 LE)
+//   24   key_buf      (32 B: derived 256-bit master key)
+//   32   mackey_buf   (32 B: one-time per-message MAC key from block 0)
+//   40   macst_buf    (64 B: ChaCha20-sponge MAC state, 16 x u32 LE)
+//   48   tag_buf      (32 B: computed 256-bit MAC tag)
+//   56   nonce_buf    (16 B: 12-byte nonce + 4 zero pad)
+//   64   qr_a         (quarter-round word index 0..15)
+//   72   qr_b
+//   80   qr_c
+//   88   qr_d
+//   96   blk_ctr      (u32 ChaCha20 block counter)
+//   104  data_len     (u64 active payload length)
+//   112  mac_rpos     (sponge rate byte cursor 0..31)
+//   120  keyfile_buf  (65536 B: raw keyfile/passphrase buffer)
+//   128  keyfile_len  (u64 keyfile byte count)
+//   136  data_buf     (3670016 B: in-place header + payload slab)
+//   144  data_cap     (u64 capacity of data_buf)
+//   152  cmd_seal_s   ("seal\0")
+//   160  cmd_verify_s ("verify\0")
+//   168  cmd_open_s   ("open\0")
+//   176  urandom_s    ("/dev/urandom\0")
+// ============================================================================
+
+// ============================================================================
+// Ring 0: Pure ARX / RFC 8439 Primitives (zero capabilities)
+// ============================================================================
+
+def-fn add32 ring 0 from a against b to out {
+    set-val of (((a & 0xFFFFFFFF) + (b & 0xFFFFFFFF)) & 0xFFFFFFFF) to out
+}
+
+def-fn rotl16 ring 0 of x to out {
+    set-val of (x & 0xFFFFFFFF) to v
+    set-val of (((v * 65536) & 0xFFFFFFFF) | (v / 65536)) to out
+}
+
+def-fn rotl12 ring 0 of x to out {
+    set-val of (x & 0xFFFFFFFF) to v
+    set-val of (((v * 4096) & 0xFFFFFFFF) | (v / 1048576)) to out
+}
+
+def-fn rotl8 ring 0 of x to out {
+    set-val of (x & 0xFFFFFFFF) to v
+    set-val of (((v * 256) & 0xFFFFFFFF) | (v / 16777216)) to out
+}
+
+def-fn rotl7 ring 0 of x to out {
+    set-val of (x & 0xFFFFFFFF) to v
+    set-val of (((v * 128) & 0xFFFFFFFF) | (v / 33554432)) to out
+}
+
+// RFC 8439 "expand 32-byte k" constants
+def-fn chacha-const ring 0 of idx to out {
+    set-val of 0 to out
+    if idx == 0 { set-val of 0x61707865 to out }
+    if idx == 1 { set-val of 0x3320646e to out }
+    if idx == 2 { set-val of 0x79622d32 to out }
+    if idx == 3 { set-val of 0x6b206574 to out }
+}
+
+// ============================================================================
+// Ring 1: Arena Memory, RFC 8439 ChaCha20, KDF, MAC & Constant-Time Compare
+// ============================================================================
+
+def-fn zero-mem ring 1 from ptr against len in arena : Arena f : Fuel {
+    set-val of 0 to i
+    looping f of len {
+        store-u8 in arena from (ptr + i) of 0
+        add-val !i of 1
+    }
+}
+
+def-fn copy-mem ring 1 from dst against src in arena : Arena f : Fuel {
+    // Length passed via ctx? No, fixed-size helpers below; this copies NUL-term or use copy-len.
+    set-val of 0 to i
+    looping f of 16 {
+        load-u8 in arena of (src + i) to b
+        store-u8 in arena from (dst + i) of b
+        if b == 0 { break }
+        add-val !i of 1
+    }
+}
+
+def-fn copy-key ring 1 from dst against src in arena : Arena f : Fuel {
+    set-val of 0 to i
+    looping f of 32 {
+        load-u8 in arena of (src + i) to b
+        store-u8 in arena from (dst + i) of b
+        add-val !i of 1
+    }
+}
+
+def-fn copy-nonce ring 1 from dst against src in arena : Arena f : Fuel {
+    set-val of 0 to i
+    looping f of 12 {
+        load-u8 in arena of (src + i) to b
+        store-u8 in arena from (dst + i) of b
+        add-val !i of 1
+    }
+}
+
+def-fn copy-block ring 1 from dst against src in arena : Arena f : Fuel {
+    set-val of 0 to i
+    looping f of 64 {
+        load-u8 in arena of (src + i) to b
+        store-u8 in arena from (dst + i) of b
+        add-val !i of 1
+    }
+}
+
+def-fn cstr-eq ring 1 from a against b in arena : Arena f : Fuel to eq {
+    set-val of 1 to eq
+    set-val of 0 to i
+    looping f of 64 {
+        load-u8 in arena of (a + i) to ca
+        load-u8 in arena of (b + i) to cb
+        if ca != cb {
+            set-val of 0 to eq
+            break
+        }
+        if ca == 0 { break }
+        add-val !i of 1
+    }
+}
+
+// Constant-time 32-byte equality: returns 0 iff identical (no early exit)
+def-fn ct-eq-tag ring 1 from a against b in arena : Arena f : Fuel to diff {
+    set-val of 0 to diff
+    set-val of 0 to i
+    looping f of 32 {
+        load-u8 in arena of (a + i) to ba
+        load-u8 in arena of (b + i) to bb
+        set-val of (diff | (ba ^ bb)) to diff
+        add-val !i of 1
+    }
+}
+
+def-fn write-magic ring 1 from ptr in arena : Arena {
+    // "KRESVLT1"
+    store-u8 in arena from (ptr + 0) of 0x4B
+    store-u8 in arena from (ptr + 1) of 0x52
+    store-u8 in arena from (ptr + 2) of 0x45
+    store-u8 in arena from (ptr + 3) of 0x53
+    store-u8 in arena from (ptr + 4) of 0x56
+    store-u8 in arena from (ptr + 5) of 0x4C
+    store-u8 in arena from (ptr + 6) of 0x54
+    store-u8 in arena from (ptr + 7) of 0x31
+}
+
+def-fn check-magic ring 1 from ptr in arena : Arena to ok {
+    load-u8 in arena of (ptr + 0) to b0
+    load-u8 in arena of (ptr + 1) to b1
+    load-u8 in arena of (ptr + 2) to b2
+    load-u8 in arena of (ptr + 3) to b3
+    load-u8 in arena of (ptr + 4) to b4
+    load-u8 in arena of (ptr + 5) to b5
+    load-u8 in arena of (ptr + 6) to b6
+    load-u8 in arena of (ptr + 7) to b7
+    set-val of 0 to d
+    set-val of (d | (b0 ^ 0x4B)) to d
+    set-val of (d | (b1 ^ 0x52)) to d
+    set-val of (d | (b2 ^ 0x45)) to d
+    set-val of (d | (b3 ^ 0x53)) to d
+    set-val of (d | (b4 ^ 0x56)) to d
+    set-val of (d | (b5 ^ 0x4C)) to d
+    set-val of (d | (b6 ^ 0x54)) to d
+    set-val of (d | (b7 ^ 0x31)) to d
+    set-val of 0 to ok
+    if d == 0 { set-val of 1 to ok }
+}
+
+// Single RFC 8439 ChaCha20 quarter-round on wk_buf[a, b, c, d]
+def-fn qr-run ring 1 from ctx in arena : Arena {
+    load-u64 in arena of (ctx + 8)  to wk
+    load-u64 in arena of (ctx + 64) to ia
+    load-u64 in arena of (ctx + 72) to ib
+    load-u64 in arena of (ctx + 80) to ic
+    load-u64 in arena of (ctx + 88) to id
+    load-u32 in arena of (wk + (ia * 4)) to a
+    load-u32 in arena of (wk + (ib * 4)) to b
+    load-u32 in arena of (wk + (ic * 4)) to c
+    load-u32 in arena of (wk + (id * 4)) to d
+
+    add32 from a against b to a
+    rotl16 of (d ^ a) to d
+
+    add32 from c against d to c
+    rotl12 of (b ^ c) to b
+
+    add32 from a against b to a
+    rotl8 of (d ^ a) to d
+
+    add32 from c against d to c
+    rotl7 of (b ^ c) to b
+
+    store-u32 in arena from (wk + (ia * 4)) of a
+    store-u32 in arena from (wk + (ib * 4)) of b
+    store-u32 in arena from (wk + (ic * 4)) of c
+    store-u32 in arena from (wk + (id * 4)) of d
+}
+
+// 20-round (10 double-round) ChaCha20 permutation in-place on wk_buf
+def-fn chacha-permute ring 1 from ctx in arena : Arena f : Fuel {
+    looping f of 10 {
+        // Column rounds
+        store-u64 in arena from (ctx + 64) of 0;  store-u64 in arena from (ctx + 72) of 4;  store-u64 in arena from (ctx + 80) of 8;  store-u64 in arena from (ctx + 88) of 12; qr-run from ctx in arena
+        store-u64 in arena from (ctx + 64) of 1;  store-u64 in arena from (ctx + 72) of 5;  store-u64 in arena from (ctx + 80) of 9;  store-u64 in arena from (ctx + 88) of 13; qr-run from ctx in arena
+        store-u64 in arena from (ctx + 64) of 2;  store-u64 in arena from (ctx + 72) of 6;  store-u64 in arena from (ctx + 80) of 10; store-u64 in arena from (ctx + 88) of 14; qr-run from ctx in arena
+        store-u64 in arena from (ctx + 64) of 3;  store-u64 in arena from (ctx + 72) of 7;  store-u64 in arena from (ctx + 80) of 11; store-u64 in arena from (ctx + 88) of 15; qr-run from ctx in arena
+        // Diagonal rounds
+        store-u64 in arena from (ctx + 64) of 0;  store-u64 in arena from (ctx + 72) of 5;  store-u64 in arena from (ctx + 80) of 10; store-u64 in arena from (ctx + 88) of 15; qr-run from ctx in arena
+        store-u64 in arena from (ctx + 64) of 1;  store-u64 in arena from (ctx + 72) of 6;  store-u64 in arena from (ctx + 80) of 11; store-u64 in arena from (ctx + 88) of 12; qr-run from ctx in arena
+        store-u64 in arena from (ctx + 64) of 2;  store-u64 in arena from (ctx + 72) of 7;  store-u64 in arena from (ctx + 80) of 8;  store-u64 in arena from (ctx + 88) of 13; qr-run from ctx in arena
+        store-u64 in arena from (ctx + 64) of 3;  store-u64 in arena from (ctx + 72) of 4;  store-u64 in arena from (ctx + 80) of 9;  store-u64 in arena from (ctx + 88) of 14; qr-run from ctx in arena
+    }
+}
+
+// Initialize st_buf from constants + key_buf + blk_ctr + nonce_buf
+def-fn chacha-init-state ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 0)  to st
+    load-u64 in arena of (ctx + 24) to kb
+    load-u64 in arena of (ctx + 56) to nb
+    load-u64 in arena of (ctx + 96) to ctr
+
+    chacha-const of 0 to c0
+    chacha-const of 1 to c1
+    chacha-const of 2 to c2
+    chacha-const of 3 to c3
+    store-u32 in arena from (st + 0)  of c0
+    store-u32 in arena from (st + 4)  of c1
+    store-u32 in arena from (st + 8)  of c2
+    store-u32 in arena from (st + 12) of c3
+
+    set-val of 0 to i
+    looping f of 8 {
+        load-u32 in arena of (kb + (i * 4)) to kw
+        store-u32 in arena from (st + 16 + (i * 4)) of kw
+        add-val !i of 1
+    }
+
+    store-u32 in arena from (st + 48) of (ctr & 0xFFFFFFFF)
+
+    set-val of 0 to j
+    looping f of 3 {
+        load-u32 in arena of (nb + (j * 4)) to nw
+        store-u32 in arena from (st + 52 + (j * 4)) of nw
+        add-val !j of 1
+    }
+}
+
+// RFC 8439 block function: st_buf -> ks_buf (64 bytes)
+def-fn chacha-block ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 0)  to st
+    load-u64 in arena of (ctx + 8)  to wk
+    load-u64 in arena of (ctx + 16) to ks
+    copy-block from wk against st in arena f
+    chacha-permute from ctx in arena f
+    set-val of 0 to i
+    looping f of 16 {
+        load-u32 in arena of (wk + (i * 4)) to wv
+        load-u32 in arena of (st + (i * 4)) to sv
+        add32 from wv against sv to rv
+        store-u32 in arena from (ks + (i * 4)) of rv
+        add-val !i of 1
+    }
+}
+
+// Encrypt or decrypt payload at (data_buf + 60) of length (ctx + 104) in-place.
+// Uses RFC 8439 ChaCha20 starting at counter = 1 (block 0 reserved for MAC key).
+def-fn chacha-xor-payload ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 136) to db
+    load-u64 in arena of (ctx + 104) to dlen
+    load-u64 in arena of (ctx + 16)  to ks
+    set-val of (db + 60) to pbuf
+    set-val of 0 to off
+    set-val of 1 to ctr
+
+    looping f of ((dlen + 63) / 64) {
+        if off >= dlen { break }
+        store-u64 in arena from (ctx + 96) of ctr
+        chacha-init-state from ctx in arena f
+        chacha-block from ctx in arena f
+        set-val of (dlen - off) to rem
+        if rem > 64 { set-val of 64 to rem }
+        set-val of 0 to bi
+        looping f of rem {
+            load-u8 in arena of (pbuf + off + bi) to pb
+            load-u8 in arena of (ks + bi) to kb
+            store-u8 in arena from (pbuf + off + bi) of (pb ^ kb)
+            add-val !bi of 1
+        }
+        add-val !off of 64
+        add-val !ctr of 1
+    }
+}
+
+// Permute macst_buf in-place using wk_buf as scratch
+def-fn mac-permute ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 40) to ms
+    load-u64 in arena of (ctx + 8)  to wk
+    copy-block from wk against ms in arena f
+    chacha-permute from ctx in arena f
+    set-val of 0 to i
+    looping f of 16 {
+        load-u32 in arena of (wk + (i * 4)) to wv
+        load-u32 in arena of (ms + (i * 4)) to mv
+        add32 from wv against mv to rv
+        store-u32 in arena from (ms + (i * 4)) of rv
+        add-val !i of 1
+    }
+}
+
+// Derive 32-byte master key from keyfile_buf[0..keyfile_len].
+// Raw 32-byte keyfiles load directly; arbitrary-length keys use ChaCha20-sponge KDF.
+def-fn derive-key ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 120) to kfb
+    load-u64 in arena of (ctx + 128) to kfl
+    load-u64 in arena of (ctx + 24)  to kb
+    if kfl == 32 {
+        copy-key from kb against kfb in arena f
+    } else {
+        load-u64 in arena of (ctx + 40) to ms
+        chacha-const of 0 to c0
+        chacha-const of 1 to c1
+        chacha-const of 2 to c2
+        chacha-const of 3 to c3
+        store-u32 in arena from (ms + 0)  of c0
+        store-u32 in arena from (ms + 4)  of c1
+        store-u32 in arena from (ms + 8)  of c2
+        store-u32 in arena from (ms + 12) of c3
+        set-val of 0 to zi
+        looping f of 12 {
+            store-u32 in arena from (ms + 16 + (zi * 4)) of 0
+            add-val !zi of 1
+        }
+        // Domain tag "KDF1"
+        store-u32 in arena from (ms + 48) of 0x4B444631
+        store-u32 in arena from (ms + 52) of (kfl & 0xFFFFFFFF)
+        store-u32 in arena from (ms + 56) of ((kfl / 4294967296) & 0xFFFFFFFF)
+        mac-permute from ctx in arena f
+
+        set-val of 0 to rpos
+        set-val of 0 to i
+        looping f of kfl {
+            load-u8 in arena of (kfb + i) to ch
+            load-u8 in arena of (ms + rpos) to mb
+            store-u8 in arena from (ms + rpos) of (mb ^ ch)
+            add-val !rpos of 1
+            if rpos == 32 {
+                mac-permute from ctx in arena f
+                set-val of 0 to rpos
+            }
+            add-val !i of 1
+        }
+        load-u8 in arena of (ms + rpos) to pb
+        store-u8 in arena from (ms + rpos) of (pb ^ 0x80)
+        load-u32 in arena of (ms + 60) to fw
+        store-u32 in arena from (ms + 60) of (fw ^ 0x01)
+        mac-permute from ctx in arena f
+        copy-key from kb against ms in arena f
+        zero-mem from ms against 64 in arena f
+    }
+}
+
+// Compute 32-byte authenticated MAC over:
+//   header[0..28] (magic || nonce || plaintext_len) || 0x01 || ciphertext[0..data_len] || 0x80 || len || 0x02
+// Keyed by one-time MAC key derived from ChaCha20(master_key, nonce, counter=0).
+def-fn mac-compute ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 32)  to mk
+    load-u64 in arena of (ctx + 16)  to ks
+    load-u64 in arena of (ctx + 40)  to ms
+    load-u64 in arena of (ctx + 48)  to tag
+    load-u64 in arena of (ctx + 56)  to nb
+    load-u64 in arena of (ctx + 136) to db
+    load-u64 in arena of (ctx + 104) to dlen
+
+    // 1. One-time MAC key from ChaCha20 block 0 (never used for ciphertext!)
+    store-u64 in arena from (ctx + 96) of 0
+    chacha-init-state from ctx in arena f
+    chacha-block from ctx in arena f
+    copy-key from mk against ks in arena f
+
+    // 2. Initialize 512-bit MAC sponge state
+    chacha-const of 0 to c0
+    chacha-const of 1 to c1
+    chacha-const of 2 to c2
+    chacha-const of 3 to c3
+    store-u32 in arena from (ms + 0)  of c0
+    store-u32 in arena from (ms + 4)  of c1
+    store-u32 in arena from (ms + 8)  of c2
+    store-u32 in arena from (ms + 12) of c3
+    set-val of 0 to ki
+    looping f of 8 {
+        load-u32 in arena of (mk + (ki * 4)) to kw
+        store-u32 in arena from (ms + 16 + (ki * 4)) of kw
+        add-val !ki of 1
+    }
+    store-u32 in arena from (ms + 48) of 0x4D414331
+    load-u32 in arena of (nb + 0) to n0
+    load-u32 in arena of (nb + 4) to n1
+    load-u32 in arena of (nb + 8) to n2
+    store-u32 in arena from (ms + 52) of n0
+    store-u32 in arena from (ms + 56) of n1
+    store-u32 in arena from (ms + 60) of n2
+    mac-permute from ctx in arena f
+
+    // 3. Absorb header bytes 0..28 (magic || nonce || plaintext_len)
+    set-val of 0 to rpos
+    set-val of 0 to hi
+    looping f of 28 {
+        load-u8 in arena of (db + hi) to hb
+        load-u8 in arena of (ms + rpos) to mb
+        store-u8 in arena from (ms + rpos) of (mb ^ hb)
+        add-val !rpos of 1
+        add-val !hi of 1
+    }
+    // Domain separator byte 0x01 between header and ciphertext
+    load-u8 in arena of (ms + rpos) to sb
+    store-u8 in arena from (ms + rpos) of (sb ^ 0x01)
+    add-val !rpos of 1
+    mac-permute from ctx in arena f
+    set-val of 0 to rpos
+
+    // 4. Absorb all ciphertext bytes (db + 60 .. db + 60 + dlen)
+    set-val of (db + 60) to cbuf
+    set-val of 0 to ci
+    looping f of dlen {
+        load-u8 in arena of (cbuf + ci) to cb
+        load-u8 in arena of (ms + rpos) to mb
+        store-u8 in arena from (ms + rpos) of (mb ^ cb)
+        add-val !rpos of 1
+        if rpos == 32 {
+            mac-permute from ctx in arena f
+            set-val of 0 to rpos
+        }
+        add-val !ci of 1
+    }
+
+    // 5. Finalize: pad byte 0x80 + domain separator 0x02 + plaintext_len
+    load-u8 in arena of (ms + rpos) to pb
+    store-u8 in arena from (ms + rpos) of (pb ^ 0x80)
+    load-u32 in arena of (ms + 52) to w13
+    load-u32 in arena of (ms + 56) to w14
+    load-u32 in arena of (ms + 60) to w15
+    store-u32 in arena from (ms + 52) of (w13 ^ (dlen & 0xFFFFFFFF))
+    store-u32 in arena from (ms + 56) of (w14 ^ ((dlen / 4294967296) & 0xFFFFFFFF))
+    store-u32 in arena from (ms + 60) of (w15 ^ 0x02)
+    mac-permute from ctx in arena f
+
+    copy-key from tag against ms in arena f
+}
+
+// Explicit zeroization of all key, keystream, nonce, and crypto state buffers
+def-fn wipe-crypto ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 0)   to st
+    load-u64 in arena of (ctx + 8)   to wk
+    load-u64 in arena of (ctx + 16)  to ks
+    load-u64 in arena of (ctx + 24)  to kb
+    load-u64 in arena of (ctx + 32)  to mk
+    load-u64 in arena of (ctx + 40)  to ms
+    load-u64 in arena of (ctx + 48)  to tag
+    load-u64 in arena of (ctx + 56)  to nb
+    load-u64 in arena of (ctx + 120) to kfb
+    load-u64 in arena of (ctx + 128) to kfl
+    zero-mem from st  against 64 in arena f
+    zero-mem from wk  against 64 in arena f
+    zero-mem from ks  against 64 in arena f
+    zero-mem from kb  against 32 in arena f
+    zero-mem from mk  against 32 in arena f
+    zero-mem from ms  against 64 in arena f
+    zero-mem from tag against 32 in arena f
+    zero-mem from nb  against 16 in arena f
+    if kfl > 0 {
+        zero-mem from kfb against kfl in arena f
+    }
+    store-u64 in arena from (ctx + 128) of 0
+}
+
+def-fn wipe-data ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 136) to db
+    load-u64 in arena of (ctx + 104) to dlen
+    set-val of (dlen + 60) to total
+    load-u64 in arena of (ctx + 144) to dcap
+    if total > dcap { set-val of dcap to total }
+    zero-mem from db against total in arena f
+}
+
+// ============================================================================
+// Ring 2: CLI & File I/O Operations (linear Fd lifetime, recoverable if no)
+// ============================================================================
+
+def-fn load-keyfile ring 2 from ctx against key_path in arena : Arena via fs : Fs via s : Stdout via p : Process f : Fuel {
+    try-open-read of key_path via fs to opt_kf
+    if no opt_kf {
+        out-write of "kres-vault: error: keyfile not found\n" via s
+        seal-exit of 1 via p
+    }
+    unwrap-fd !opt_kf to kf
+    load-u64 in arena of (ctx + 120) to kfb
+    set-val of 0 to kfl
+    looping f of 65536 {
+        set-val of (65536 - kfl) to rem
+        if rem == 0 { break }
+        read-fd !kf in arena of (kfb + kfl) against rem via fs to nr
+        if nr == 0 { break }
+        add-val !kfl of nr
+    }
+    close-fd !kf via fs
+    if kfl == 0 {
+        out-write of "kres-vault: error: keyfile is empty\n" via s
+        seal-exit of 1 via p
+    }
+    store-u64 in arena from (ctx + 128) of kfl
+    derive-key from ctx in arena f
+}
+
+def-fn read-nonce ring 2 from ctx in arena : Arena via fs : Fs via s : Stdout via p : Process f : Fuel {
+    load-u64 in arena of (ctx + 176) to ur_path
+    try-open-read of ur_path via fs to opt_rf
+    if no opt_rf {
+        out-write of "kres-vault: error: cannot open /dev/urandom\n" via s
+        wipe-crypto from ctx in arena f
+        seal-exit of 1 via p
+    }
+    unwrap-fd !opt_rf to rf
+    load-u64 in arena of (ctx + 56) to nb
+    set-val of 0 to got
+    looping f of 12 {
+        set-val of (12 - got) to rem
+        if rem == 0 { break }
+        read-fd !rf in arena of (nb + got) against rem via fs to nr
+        if nr == 0 { break }
+        add-val !got of nr
+    }
+    close-fd !rf via fs
+    if got != 12 {
+        out-write of "kres-vault: error: short read from /dev/urandom\n" via s
+        wipe-crypto from ctx in arena f
+        seal-exit of 1 via p
+    }
+}
+
+def-fn alloc-data-slab ring 2 from ctx in arena : Arena via s : Stdout via p : Process {
+    // 3.5 MiB single in-place payload slab (graceful backpressure via try-alloc-slab)
+    try-alloc-slab in arena of 3670016 to opt_db
+    if no opt_db {
+        out-write of "kres-vault: error: arena exhausted\n" via s
+        seal-exit of 1 via p
+    }
+    set-val of (opt_db + 0) to db
+    store-u64 in arena from (ctx + 136) of db
+    store-u64 in arena from (ctx + 144) of 3670016
+}
+
+// ============================================================================
+// Main Driver
+// ============================================================================
+
+set-fuel !fuel of 500000000
+
+arg-count via args to argc
+if argc < 4 {
+    out-write of "usage: kres-vault <seal|verify|open> <keyfile> <in_file> [out_file]\n" via stdout
+    seal-exit of 2 via proc
+}
+
+// Allocate fixed crypto context & scratch buffers
+alloc-slab in arena of 256   to ctx
+alloc-slab in arena of 64    to st_buf
+alloc-slab in arena of 64    to wk_buf
+alloc-slab in arena of 64    to ks_buf
+alloc-slab in arena of 32    to key_buf
+alloc-slab in arena of 32    to mackey_buf
+alloc-slab in arena of 64    to macst_buf
+alloc-slab in arena of 32    to tag_buf
+alloc-slab in arena of 16    to nonce_buf
+alloc-slab in arena of 65536 to keyfile_buf
+
+str-copy in arena of "seal"         to s_seal
+str-copy in arena of "verify"       to s_verify
+str-copy in arena of "open"         to s_open
+str-copy in arena of "/dev/urandom" to s_urandom
+
+store-u64 in arena from (ctx + 0)   of st_buf
+store-u64 in arena from (ctx + 8)   of wk_buf
+store-u64 in arena from (ctx + 16)  of ks_buf
+store-u64 in arena from (ctx + 24)  of key_buf
+store-u64 in arena from (ctx + 32)  of mackey_buf
+store-u64 in arena from (ctx + 40)  of macst_buf
+store-u64 in arena from (ctx + 48)  of tag_buf
+store-u64 in arena from (ctx + 56)  of nonce_buf
+store-u64 in arena from (ctx + 120) of keyfile_buf
+store-u64 in arena from (ctx + 128) of 0
+store-u64 in arena from (ctx + 104) of 0
+store-u64 in arena from (ctx + 152) of s_seal
+store-u64 in arena from (ctx + 160) of s_verify
+store-u64 in arena from (ctx + 168) of s_open
+store-u64 in arena from (ctx + 176) of s_urandom
+
+zero-mem from nonce_buf against 16 in arena fuel
+
+arg-copy of 1 in arena via args to cmd_arg
+arg-copy of 2 in arena via args to key_arg
+arg-copy of 3 in arena via args to in_arg
+
+cstr-eq from cmd_arg against s_seal   in arena fuel to is_seal
+cstr-eq from cmd_arg against s_verify in arena fuel to is_verify
+cstr-eq from cmd_arg against s_open   in arena fuel to is_open
+
+if is_seal == 0 and is_verify == 0 and is_open == 0 {
+    out-write of "usage: kres-vault <seal|verify|open> <keyfile> <in_file> [out_file]\n" via stdout
+    seal-exit of 2 via proc
+}
+
+// Allocate main payload slab with graceful backpressure (no trap 103)
+alloc-data-slab from ctx in arena via stdout via proc
+load-u64 in arena of (ctx + 136) to db
+load-u64 in arena of (ctx + 144) to dcap
+
+// ---- SEAL ----
+if is_seal == 1 {
+    if argc < 5 {
+        out-write of "usage: kres-vault seal <keyfile> <in_file> <out_vault>\n" via stdout
+        seal-exit of 2 via proc
+    }
+    arg-copy of 4 in arena via args to out_arg
+
+    load-keyfile from ctx against key_arg in arena via fs via stdout via proc fuel
+
+    try-open-read of in_arg via fs to opt_in
+    if no opt_in {
+        out-write of "kres-vault: error: input file not found\n" via stdout
+        wipe-crypto from ctx in arena fuel
+        seal-exit of 1 via proc
+    }
+    unwrap-fd !opt_in to in_fd
+    set-val of (dcap - 60) to max_pt
+    set-val of 0 to pt_len
+    looping fuel of (max_pt + 1) {
+        set-val of (max_pt - pt_len) to rem
+        if rem == 0 { break }
+        read-fd !in_fd in arena of (db + 60 + pt_len) against rem via fs to nr
+        if nr == 0 { break }
+        add-val !pt_len of nr
+    }
+    // Probe 1 extra byte to catch oversized input without silent truncation
+    set-val of 0 to overflowed
+    if pt_len == max_pt {
+        read-fd !in_fd in arena of nonce_buf against 1 via fs to extra_n
+        if extra_n > 0 { set-val of 1 to overflowed }
+    }
+    close-fd !in_fd via fs
+    if overflowed == 1 {
+        out-write of "kres-vault: error: input file exceeds arena capacity\n" via stdout
+        wipe-crypto from ctx in arena fuel
+        zero-mem from db against dcap in arena fuel
+        seal-exit of 1 via proc
+    }
+
+    store-u64 in arena from (ctx + 104) of pt_len
+    read-nonce from ctx in arena via fs via stdout via proc fuel
+
+    // Build header bytes 0..28: magic || nonce || plaintext_len (u64 LE)
+    write-magic from db in arena
+    copy-nonce from (db + 8) against nonce_buf in arena fuel
+    store-u64 in arena from (db + 20) of pt_len
+
+    // Encrypt-then-MAC: encrypt payload in-place with counter=1, then compute MAC
+    chacha-xor-payload from ctx in arena fuel
+    mac-compute from ctx in arena fuel
+    copy-key from (db + 28) against tag_buf in arena fuel
+
+    // Wipe sensitive keys & state immediately before writing output
+    wipe-crypto from ctx in arena fuel
+
+    set-val of (pt_len + 60) to total_out
+    open-create of out_arg via fs to out_fd
+    set-val of 0 to wpos
+    looping fuel of (total_out + 1) {
+        set-val of (total_out - wpos) to wrem
+        if wrem == 0 { break }
+        write-fd !out_fd in arena of (db + wpos) against wrem via fs to nw
+        if nw == 0 { break }
+        add-val !wpos of nw
+    }
+    close-fd !out_fd via fs
+
+    wipe-data from ctx in arena fuel
+    out-write of "SEALED_OK\n" via stdout
+    seal-exit of 0 via proc
+}
+
+// ---- VERIFY / OPEN ----
+if is_verify == 1 or is_open == 1 {
+    if is_open == 1 and argc < 5 {
+        out-write of "usage: kres-vault open <keyfile> <in_vault> <out_file>\n" via stdout
+        seal-exit of 2 via proc
+    }
+
+    load-keyfile from ctx against key_arg in arena via fs via stdout via proc fuel
+
+    try-open-read of in_arg via fs to opt_in
+    if no opt_in {
+        out-write of "kres-vault: error: vault file not found\n" via stdout
+        wipe-crypto from ctx in arena fuel
+        seal-exit of 1 via proc
+    }
+    unwrap-fd !opt_in to in_fd
+    set-val of 0 to v_len
+    looping fuel of (dcap + 1) {
+        set-val of (dcap - v_len) to rem
+        if rem == 0 { break }
+        read-fd !in_fd in arena of (db + v_len) against rem via fs to nr
+        if nr == 0 { break }
+        add-val !v_len of nr
+    }
+    close-fd !in_fd via fs
+
+    // Structural header checks (fail closed)
+    if v_len < 60 {
+        wipe-crypto from ctx in arena fuel
+        zero-mem from db against v_len in arena fuel
+        out-write of "AUTH_FAILED\n" via stdout
+        seal-exit of 1 via proc
+    }
+    check-magic from db in arena to m_ok
+    if m_ok == 0 {
+        wipe-crypto from ctx in arena fuel
+        zero-mem from db against v_len in arena fuel
+        out-write of "AUTH_FAILED\n" via stdout
+        seal-exit of 1 via proc
+    }
+    load-u64 in arena of (db + 20) to pt_len
+    if pt_len != (v_len - 60) {
+        wipe-crypto from ctx in arena fuel
+        zero-mem from db against v_len in arena fuel
+        out-write of "AUTH_FAILED\n" via stdout
+        seal-exit of 1 via proc
+    }
+
+    // Load nonce from header & recompute Encrypt-then-MAC tag
+    copy-nonce from nonce_buf against (db + 8) in arena fuel
+    store-u64 in arena from (ctx + 104) of pt_len
+    mac-compute from ctx in arena fuel
+
+    // Constant-time tag verification (refuses to touch output file on mismatch!)
+    ct-eq-tag from tag_buf against (db + 28) in arena fuel to diff
+    if diff != 0 {
+        wipe-crypto from ctx in arena fuel
+        wipe-data from ctx in arena fuel
+        out-write of "AUTH_FAILED\n" via stdout
+        seal-exit of 1 via proc
+    }
+
+    if is_verify == 1 {
+        wipe-crypto from ctx in arena fuel
+        wipe-data from ctx in arena fuel
+        out-write of "VERIFIED_OK\n" via stdout
+        seal-exit of 0 via proc
+    }
+
+    // OPEN: MAC passed! Decrypt in-place, wipe keys, write plaintext.
+    arg-copy of 4 in arena via args to out_arg
+    chacha-xor-payload from ctx in arena fuel
+    wipe-crypto from ctx in arena fuel
+
+    open-create of out_arg via fs to out_fd
+    set-val of 0 to wpos
+    looping fuel of (pt_len + 1) {
+        set-val of (pt_len - wpos) to wrem
+        if wrem == 0 { break }
+        write-fd !out_fd in arena of (db + 60 + wpos) against wrem via fs to nw
+        if nw == 0 { break }
+        add-val !wpos of nw
+    }
+    close-fd !out_fd via fs
+
+    wipe-data from ctx in arena fuel
+    out-write of "OPENED_OK\n" via stdout
+    seal-exit of 0 via proc
+}

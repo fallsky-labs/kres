@@ -1,0 +1,53 @@
+namespace blood_scan
+
+@derive(Copy)
+pub struct ScanResult {
+    bytes: u64
+    lines: u64
+    hash: u64
+}
+
+pub fn scan_bytes(data: [u8]) -> ScanResult {
+    let total: u64 = data.len()
+    let lines: u64 = 0u64
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total {
+        let b: u64 = data[i].to_u64()
+        if b == 10u64 {
+            lines = lines + 1u64
+        }
+        h = (h * 31u64 + b) % 1000000007u64
+        i = i + 1u64
+    }
+    ScanResult { bytes: total, lines: lines, hash: h }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: scan <input_file>")
+        return 2u8
+    }
+
+    let data = try {
+        std.sys.Fs.read(args[0])?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: file not found")
+            return 1u8
+        }
+    }
+
+    let res = scan_bytes(data.view_of())
+    let out = "${res.bytes}\n${res.lines}\n${res.hash}\n"
+    try {
+        std.sys.Stdio.write_out(out)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: write failed")
+            return 1u8
+        }
+    }
+    0u8
+}

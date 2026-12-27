@@ -1660,4 +1660,219 @@ seal-exit of 42 via proc
             Err(CompileError::Parse { .. })
         ));
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn stage3_compiles_and_runs_kres_vault_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let selfhost_path = manifest_dir.join("../../selfhost/kresc.kres");
+        let vault_src_path = manifest_dir.join("../../tools/kres_vault.kres");
+        let selfhost_src = std::fs::read_to_string(&selfhost_path)
+            .expect("read selfhost/kresc.kres");
+
+        let dir = std::env::temp_dir().join(format!("kres_vault_e2e_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stage1_bin = dir.join("stage1_kresc");
+        let stage2_bin = dir.join("stage2_kresc");
+        let stage3_bin = dir.join("stage3_kresc");
+        let vault_bin = dir.join("kres-vault");
+
+        // Bootstrap stage1 -> stage2 -> stage3 and assert fixed point
+        let stage1_elf = compile_to_elf64(&selfhost_src)
+            .expect("Rust kresc compiles selfhost/kresc.kres");
+        std::fs::write(&stage1_bin, &stage1_elf).unwrap();
+        std::fs::set_permissions(&stage1_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let s2 = Command::new(&stage1_bin)
+            .arg(&selfhost_path)
+            .arg(&stage2_bin)
+            .output()
+            .expect("run stage1_kresc");
+        assert!(s2.status.success(), "stage1 -> stage2 failed: {:?}", s2.status.code());
+
+        let s3 = Command::new(&stage2_bin)
+            .arg(&selfhost_path)
+            .arg(&stage3_bin)
+            .output()
+            .expect("run stage2_kresc");
+        assert!(s3.status.success(), "stage2 -> stage3 failed: {:?}", s3.status.code());
+
+        assert_eq!(
+            std::fs::read(&stage2_bin).unwrap(),
+            std::fs::read(&stage3_bin).unwrap(),
+            "stage2_kresc and stage3_kresc must be byte-for-byte identical"
+        );
+
+        // Verify stage3_kresc enforces ring violations at compile time
+        let bad_ring_path = dir.join("bad_ring.kres");
+        std::fs::write(
+            &bad_ring_path,
+            "cap stdout : Stdout\ndef-fn bad ring 0 via s : Stdout {\n    out-write of \"no\" via s\n}\n",
+        )
+        .unwrap();
+        let bad_ring = Command::new(&stage3_bin)
+            .arg(&bad_ring_path)
+            .arg(dir.join("bad_ring_out"))
+            .output()
+            .expect("run stage3_kresc on ring violation");
+        assert_eq!(bad_ring.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&bad_ring.stdout).contains("ring violation"),
+            "stdout: {}",
+            String::from_utf8_lossy(&bad_ring.stdout)
+        );
+
+        // Compile tools/kres_vault.kres using stage3_kresc itself (not Rust kresc)
+        let build_vault = Command::new(&stage3_bin)
+            .arg(&vault_src_path)
+            .arg(&vault_bin)
+            .output()
+            .expect("compile kres_vault.kres with stage3_kresc");
+        assert!(
+            build_vault.status.success(),
+            "stage3_kresc failed to compile kres_vault.kres ({:?}): stdout={} stderr={}",
+            build_vault.status.code(),
+            String::from_utf8_lossy(&build_vault.stdout),
+            String::from_utf8_lossy(&build_vault.stderr)
+        );
+
+        // Verify W^X ELF64 layout (3 PT_LOAD + PT_GNU_STACK RW)
+        let vbytes = std::fs::read(&vault_bin).unwrap();
+        assert_eq!(&vbytes[0..4], b"\x7fELF");
+        let e_phoff = u64::from_le_bytes(vbytes[32..40].try_into().unwrap()) as usize;
+        let e_phentsize = u16::from_le_bytes(vbytes[54..56].try_into().unwrap()) as usize;
+        let e_phnum = u16::from_le_bytes(vbytes[56..58].try_into().unwrap()) as usize;
+        assert_eq!(e_phnum, 4);
+        let ph_flags = |i: usize| -> (u32, u32) {
+            let off = e_phoff + i * e_phentsize;
+            (
+                u32::from_le_bytes(vbytes[off..off + 4].try_into().unwrap()),
+                u32::from_le_bytes(vbytes[off + 4..off + 8].try_into().unwrap()),
+            )
+        };
+        assert_eq!(ph_flags(0), (1, 5)); // PT_LOAD .text R E
+        assert_eq!(ph_flags(1), (1, 4)); // PT_LOAD .rodata R
+        assert_eq!(ph_flags(2), (1, 6)); // PT_LOAD .bss RW
+        assert_eq!(ph_flags(3), (0x6474_E551, 6)); // PT_GNU_STACK RW
+
+        // Prepare keyfile, wrong keyfile, and deterministic 64 KiB payload
+        let key_path = dir.join("key.bin");
+        let wrong_key_path = dir.join("wrong.bin");
+        let plain_path = dir.join("plain.bin");
+        let vault_path = dir.join("plain.vault");
+        let restored_path = dir.join("restored.bin");
+        let key: Vec<u8> = (0u8..32).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        let wrong_key: Vec<u8> = (0u8..32).map(|i| i.wrapping_mul(53).wrapping_add(7)).collect();
+        let plain: Vec<u8> = (0usize..65_536)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&key_path, &key).unwrap();
+        std::fs::write(&wrong_key_path, &wrong_key).unwrap();
+        std::fs::write(&plain_path, &plain).unwrap();
+
+        // 1. Seal 64 KiB payload
+        let seal = Command::new(&vault_bin)
+            .args(["seal"])
+            .arg(&key_path)
+            .arg(&plain_path)
+            .arg(&vault_path)
+            .output()
+            .expect("run kres-vault seal");
+        assert_eq!(seal.status.code(), Some(0));
+        let sealed = std::fs::read(&vault_path).unwrap();
+        assert_eq!(sealed.len(), 60 + plain.len());
+        assert_eq!(&sealed[0..8], b"KRESVLT1");
+        assert_eq!(u64::from_le_bytes(sealed[20..28].try_into().unwrap()) as usize, plain.len());
+        assert_ne!(&sealed[60..], plain.as_slice());
+
+        // 2. Verify valid vault
+        let verify_ok = Command::new(&vault_bin)
+            .args(["verify"])
+            .arg(&key_path)
+            .arg(&vault_path)
+            .output()
+            .expect("run kres-vault verify");
+        assert_eq!(verify_ok.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&verify_ok.stdout), "VERIFIED_OK\n");
+
+        // 3. Open valid vault and compare byte-for-byte
+        let open_ok = Command::new(&vault_bin)
+            .args(["open"])
+            .arg(&key_path)
+            .arg(&vault_path)
+            .arg(&restored_path)
+            .output()
+            .expect("run kres-vault open");
+        assert_eq!(open_ok.status.code(), Some(0));
+        assert_eq!(std::fs::read(&restored_path).unwrap(), plain);
+
+        // 4. Flip 1 bit in ciphertext -> verify & open fail closed without writing output
+        let tamper_ct_path = dir.join("tamper_ct.vault");
+        let mut tamper_ct = sealed.clone();
+        tamper_ct[1000] ^= 0x01;
+        std::fs::write(&tamper_ct_path, &tamper_ct).unwrap();
+        let bad_out_ct = dir.join("bad_out_ct.bin");
+        let v_ct = Command::new(&vault_bin)
+            .args(["verify"])
+            .arg(&key_path)
+            .arg(&tamper_ct_path)
+            .output()
+            .unwrap();
+        assert_eq!(v_ct.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&v_ct.stdout), "AUTH_FAILED\n");
+        let o_ct = Command::new(&vault_bin)
+            .args(["open"])
+            .arg(&key_path)
+            .arg(&tamper_ct_path)
+            .arg(&bad_out_ct)
+            .output()
+            .unwrap();
+        assert_eq!(o_ct.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&o_ct.stdout), "AUTH_FAILED\n");
+        assert!(!bad_out_ct.exists());
+
+        // 5. Flip 1 bit in header nonce -> verify fails closed
+        let tamper_nonce_path = dir.join("tamper_nonce.vault");
+        let mut tamper_nonce = sealed;
+        tamper_nonce[10] ^= 0x01;
+        std::fs::write(&tamper_nonce_path, &tamper_nonce).unwrap();
+        let v_nonce = Command::new(&vault_bin)
+            .args(["verify"])
+            .arg(&key_path)
+            .arg(&tamper_nonce_path)
+            .output()
+            .unwrap();
+        assert_eq!(v_nonce.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&v_nonce.stdout), "AUTH_FAILED\n");
+
+        // 6. Wrong key -> verify fails closed
+        let v_key = Command::new(&vault_bin)
+            .args(["verify"])
+            .arg(&wrong_key_path)
+            .arg(&vault_path)
+            .output()
+            .unwrap();
+        assert_eq!(v_key.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&v_key.stdout), "AUTH_FAILED\n");
+
+        // 7. Missing input file -> clean exit 1 via `if no`
+        let missing = Command::new(&vault_bin)
+            .args(["seal"])
+            .arg(&key_path)
+            .arg(dir.join("does_not_exist.bin"))
+            .arg(dir.join("never.vault"))
+            .output()
+            .unwrap();
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&missing.stdout).contains("not found"),
+            "stdout: {}",
+            String::from_utf8_lossy(&missing.stdout)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

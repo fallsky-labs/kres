@@ -80,6 +80,10 @@ cap fuel   : Fuel
 //   944 magic_shift  (magic-u64 output: right shift)
 //   952 magic_add    (magic-u64 output: add flag 0/1)
 //   960 div_is_rem   (0 = /, 1 = % input to emit-div-const)
+//   968 ring_buf     (256 * 24 B = 6144 B: [has_ring, allowed_ring, eff_ring])
+//   976 edge_buf     (4096 * 16 B = 65536 B: [caller_fi, callee_fi])
+//   984 edge_cnt
+//   992 ring_err     (0=ok, 1=bad ring syntax, 2=cap ring violation, 3=callee ring violation)
 //
 // Reserved Target .bss Slots:
 //   0..4095    program variables
@@ -1367,6 +1371,81 @@ def-fn skip-brace-block from ctx in arena : Arena f : Fuel {
     }
 }
 
+// ---- Ring Trust Stratification Helpers ----
+
+def-fn cap-ring-of-tok from ctx in arena : Arena f : Fuel to r {
+    set-val of 0 to r
+    // Ring 1: Arena (46), PingPongArena (53), FixedPool (54)
+    kw-eq from ctx against 46 in arena f to is_a
+    if is_a == 1 { set-val of 1 to r }
+    kw-eq from ctx against 53 in arena f to is_ppa
+    if is_ppa == 1 { set-val of 1 to r }
+    kw-eq from ctx against 54 in arena f to is_fp
+    if is_fp == 1 { set-val of 1 to r }
+    // Ring 2: Fs (47), Args (48), Stdout (49), Process (50), BlockStore (56), Logger (57), Controller (58)
+    kw-eq from ctx against 47 in arena f to is_fs
+    if is_fs == 1 { set-val of 2 to r }
+    kw-eq from ctx against 48 in arena f to is_args
+    if is_args == 1 { set-val of 2 to r }
+    kw-eq from ctx against 49 in arena f to is_out
+    if is_out == 1 { set-val of 2 to r }
+    kw-eq from ctx against 50 in arena f to is_proc
+    if is_proc == 1 { set-val of 2 to r }
+    kw-eq from ctx against 56 in arena f to is_bs
+    if is_bs == 1 { set-val of 2 to r }
+    kw-eq from ctx against 57 in arena f to is_log
+    if is_log == 1 { set-val of 2 to r }
+    kw-eq from ctx against 58 in arena f to is_ctl
+    if is_ctl == 1 { set-val of 2 to r }
+    // Ring 3: Net (51), Transport (55)
+    kw-eq from ctx against 51 in arena f to is_net
+    if is_net == 1 { set-val of 3 to r }
+    kw-eq from ctx against 55 in arena f to is_tr
+    if is_tr == 1 { set-val of 3 to r }
+}
+
+def-fn verify-rings from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 968) to rb
+    load-u64 in arena of (ctx + 976) to eb
+    load-u64 in arena of (ctx + 984) to ec
+    load-u64 in arena of (ctx + 120) to fnc
+    // Transitive fixed-point propagation of effective ring across call edges
+    looping f of (fnc + 1) {
+        set-val of 0 to changed
+        set-val of 0 to ei
+        looping f of ec {
+            set-val of (eb + (ei * 16)) to eent
+            load-u64 in arena of eent to caller
+            load-u64 in arena of (eent + 8) to callee
+            load-u64 in arena of (rb + (caller * 24) + 16) to cr
+            load-u64 in arena of (rb + (callee * 24) + 16) to vr
+            if vr > cr {
+                store-u64 in arena from (rb + (caller * 24) + 16) of vr
+                set-val of 1 to changed
+            }
+            add-val !ei of 1
+        }
+        if changed == 0 { break }
+    }
+    // Check declared ring ceiling for every function
+    set-val of 0 to fi
+    looping f of fnc {
+        set-val of (rb + (fi * 24)) to rent
+        load-u64 in arena of rent to has_r
+        if has_r == 1 {
+            load-u64 in arena of (rent + 8) to allow_r
+            load-u64 in arena of (rent + 16) to eff_r
+            if eff_r > allow_r {
+                load-u64 in arena of (ctx + 992) to cur_err
+                if cur_err == 0 {
+                    store-u64 in arena from (ctx + 992) of 3
+                }
+            }
+        }
+        add-val !fi of 1
+    }
+}
+
 // ---- Parse & Emit `def-fn` Header (binds params in `cur_fn` scope) ----
 
 def-fn parse-fn-header from ctx in arena : Arena f : Fuel {
@@ -1385,6 +1464,9 @@ def-fn parse-fn-header from ctx in arena : Arena f : Fuel {
     def-lbl from ctx against fn_lbl in arena
 
     set-val of 0 to flags
+    set-val of 0 to has_ring
+    set-val of 0 to allowed_ring
+    set-val of 0 to cap_ring
     next-tok from ctx in arena f
     looping f of 64 {
         load-u64 in arena of (ctx + 24) to tk
@@ -1398,50 +1480,80 @@ def-fn parse-fn-header from ctx in arena : Arena f : Fuel {
             set-val of (flags | 4) to flags
             next-tok from ctx in arena f
         } else {
+            kw-eq from ctx against 45 in arena f to is_ring    // "ring"
             kw-eq from ctx against 18 in arena f to is_of      // "of"
             kw-eq from ctx against 19 in arena f to is_from    // "from"
             kw-eq from ctx against 20 in arena f to is_against // "against"
             kw-eq from ctx against 21 in arena f to is_to      // "to"
             kw-eq from ctx against 22 in arena f to is_via     // "via"
             kw-eq from ctx against 23 in arena f to is_in      // "in"
-            if is_of == 1 or is_from == 1 {
+            if is_ring == 1 {
+                if has_ring == 1 {
+                    store-u64 in arena from (ctx + 992) of 1
+                }
                 next-tok from ctx in arena f
-                sym-intern from ctx against tb in arena f to ins
-                emit-store-slot from ctx against ((ins * 256) + 7) in arena // rdi -> ins
-                set-val of (flags | 1) to flags
+                load-u64 in arena of (ctx + 24) to rtk
+                load-u64 in arena of (ctx + 32) to rval
+                if rtk != 3 or rval > 3 {
+                    store-u64 in arena from (ctx + 992) of 1
+                } else {
+                    set-val of 1 to has_ring
+                    set-val of rval to allowed_ring
+                }
                 next-tok from ctx in arena f
             } else {
-                if is_against == 1 {
+                if is_of == 1 or is_from == 1 {
                     next-tok from ctx in arena f
-                    sym-intern from ctx against tb in arena f to in2s
-                    emit-store-slot from ctx against ((in2s * 256) + 8) in arena // r8 -> in2s
-                    set-val of (flags | 2) to flags
+                    sym-intern from ctx against tb in arena f to ins
+                    emit-store-slot from ctx against ((ins * 256) + 7) in arena // rdi -> ins
+                    set-val of (flags | 1) to flags
                     next-tok from ctx in arena f
                 } else {
-                    if is_to == 1 {
+                    if is_against == 1 {
                         next-tok from ctx in arena f
-                        sym-intern from ctx against tb in arena f to outs
-                        emit-xor-rr from ctx against ((0 * 256) + 0) in arena
-                        emit-store-slot from ctx against ((outs * 256) + 0) in arena
-                        store-u64 in arena from (ctx + 352) of outs
-                        set-val of (flags | 8) to flags
+                        sym-intern from ctx against tb in arena f to in2s
+                        emit-store-slot from ctx against ((in2s * 256) + 8) in arena // r8 -> in2s
+                        set-val of (flags | 2) to flags
                         next-tok from ctx in arena f
                     } else {
-                        if is_via == 1 or is_in == 1 {
-                            // <cap> : <Type>
+                        if is_to == 1 {
                             next-tok from ctx in arena f
-                            next-tok from ctx in arena f
-                            next-tok from ctx in arena f
+                            sym-intern from ctx against tb in arena f to outs
+                            emit-xor-rr from ctx against ((0 * 256) + 0) in arena
+                            emit-store-slot from ctx against ((outs * 256) + 0) in arena
+                            store-u64 in arena from (ctx + 352) of outs
+                            set-val of (flags | 8) to flags
                             next-tok from ctx in arena f
                         } else {
-                            // <f> : Fuel
-                            next-tok from ctx in arena f
-                            next-tok from ctx in arena f
-                            next-tok from ctx in arena f
+                            if is_via == 1 or is_in == 1 {
+                                // <cap> : <Type>
+                                next-tok from ctx in arena f
+                                next-tok from ctx in arena f
+                                next-tok from ctx in arena f
+                                cap-ring-of-tok from ctx in arena f to cr
+                                if cr > cap_ring { set-val of cr to cap_ring }
+                                next-tok from ctx in arena f
+                            } else {
+                                // <f> : Fuel
+                                next-tok from ctx in arena f
+                                next-tok from ctx in arena f
+                                next-tok from ctx in arena f
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+    load-u64 in arena of (ctx + 968) to rb
+    set-val of (rb + (fi * 24)) to rent
+    store-u64 in arena from rent of has_ring
+    store-u64 in arena from (rent + 8) of allowed_ring
+    store-u64 in arena from (rent + 16) of cap_ring
+    if has_ring == 1 and cap_ring > allowed_ring {
+        load-u64 in arena of (ctx + 992) to cur_err
+        if cur_err == 0 {
+            store-u64 in arena from (ctx + 992) of 2
         }
     }
     store-u64 in arena from (fent + 8) of flags
@@ -1578,6 +1690,12 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
                                             add-val !k2 of 1
                                         }
                                     }
+                                    // also check kw 44 (try-alloc-slab)
+                                    if is_bv == 0 {
+                                        load-u64 in arena of (ctx + 384 + (44 * 8)) to kp3
+                                        str-eq from tb against kp3 in arena f to keq3
+                                        if keq3 == 1 { set-val of 1 to is_bv }
+                                    }
                                 }
                                 if is_bv == 1 {
                                     str-cpy from verb_b against tb in arena f
@@ -1672,6 +1790,34 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
                 emit-store-slot from ctx against ((ds * 256) + 13) in arena
             }
             emit-mov-rr from ctx against ((13 * 256) + 0) in arena
+            set-val of 1 to done
+        }
+    }
+    // 44: try-alloc-slab (returns OptRaw: tag=0 on overflow/full without trap 103, tag=1 + ptr on ok)
+    if done == 0 {
+        load-u64 in arena of (ctx + 384 + (44 * 8)) to kp
+        str-eq from verb_b against kp in arena f to eq
+        if eq == 1 {
+            sym-intern-opt from ctx against dat_b in arena f to vs
+            sym-pres from ctx against dat_b in arena f to ps
+            new-lbl from ctx in arena to fail_l
+            new-lbl from ctx in arena to done_l
+            emit-load-slot from ctx against ((1 * 65536) + 4097) in arena
+            emit-mov-rr from ctx against ((0 * 256) + 13) in arena
+            emit-add-r-r from ctx against ((0 * 256) + 1) in arena
+            emit-jcc from ctx against ((0x82 * 65536) + fail_l) in arena
+            emit-cmp-rr from ctx against ((0 * 256) + 14) in arena
+            emit-jcc from ctx against ((0x87 * 65536) + fail_l) in arena
+            emit-store-slot from ctx against ((vs * 256) + 13) in arena
+            emit-mov-rr from ctx against ((13 * 256) + 0) in arena
+            store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 1 in arena
+            emit-store-slot from ctx against ((ps * 256) + 0) in arena
+            emit-jmp from ctx against done_l in arena
+            def-lbl from ctx against fail_l in arena
+            emit-xor-rr from ctx against ((0 * 256) + 0) in arena
+            emit-store-slot from ctx against ((vs * 256) + 0) in arena
+            emit-store-slot from ctx against ((ps * 256) + 0) in arena
+            def-lbl from ctx against done_l in arena
             set-val of 1 to done
         }
     }
@@ -2065,6 +2211,18 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
     if done == 0 {
         fn-find from ctx against verb_b in arena f to fi
         if fi == 0xFFFFFFFF { abort }
+        // Record call edge (cur_fn_idx -> fi) for transitive ring verification
+        load-u64 in arena of (ctx + 192) to cfn
+        if cfn != 0 {
+            load-u64 in arena of (ctx + 976) to eb
+            load-u64 in arena of (ctx + 984) to ec
+            if ec >= 4096 { abort }
+            load-u64 in arena of (ctx + 376) to caller_fi
+            set-val of (eb + (ec * 16)) to eent
+            store-u64 in arena from eent of caller_fi
+            store-u64 in arena from (eent + 8) of fi
+            store-u64 in arena from (ctx + 984) of (ec + 1)
+        }
         load-u64 in arena of (ctx + 112) to fnb
         load-u64 in arena of (fnb + (fi * 64)) to fn_lbl
         load-u64 in arena of (ctx + 304) to hg
@@ -2405,6 +2563,8 @@ alloc-slab in arena of 64      to verb_buf
 alloc-slab in arena of 64      to nom_buf
 alloc-slab in arena of 288     to hdr_buf
 alloc-slab in arena of 4096    to pad_buf
+alloc-slab in arena of 6144    to ring_buf
+alloc-slab in arena of 65536   to edge_buf
 
 // Initialize context
 store-u64 in arena from (ctx + 0)   of src_buf
@@ -2441,6 +2601,15 @@ store-u64 in arena from (ctx + 248) of acc_buf
 store-u64 in arena from (ctx + 256) of dat_buf
 store-u64 in arena from (ctx + 264) of verb_buf
 store-u64 in arena from (ctx + 272) of nom_buf
+store-u64 in arena from (ctx + 968) of ring_buf
+store-u64 in arena from (ctx + 976) of edge_buf
+store-u64 in arena from (ctx + 984) of 0
+store-u64 in arena from (ctx + 992) of 0
+set-val of 0 to rzi
+looping fuel of 768 {
+    store-u64 in arena from (ring_buf + (rzi * 8)) of 0
+    add-val !rzi of 1
+}
 
 // Intern keyword strings into ctx + 384 + idx*8
 str-copy in arena of "set-fuel"      to k0;  store-u64 in arena from (ctx + 384 + (0  * 8)) of k0
@@ -2486,7 +2655,22 @@ str-copy in arena of "if"            to k39; store-u64 in arena from (ctx + 384 
 str-copy in arena of "no"            to k40; store-u64 in arena from (ctx + 384 + (40 * 8)) of k40
 str-copy in arena of "else"          to k41; store-u64 in arena from (ctx + 384 + (41 * 8)) of k41
 str-copy in arena of "abort"         to k42; store-u64 in arena from (ctx + 384 + (42 * 8)) of k42
-str-copy in arena of "break"         to k43; store-u64 in arena from (ctx + 384 + (43 * 8)) of k43
+str-copy in arena of "break"          to k43; store-u64 in arena from (ctx + 384 + (43 * 8)) of k43
+str-copy in arena of "try-alloc-slab" to k44; store-u64 in arena from (ctx + 384 + (44 * 8)) of k44
+str-copy in arena of "ring"           to k45; store-u64 in arena from (ctx + 384 + (45 * 8)) of k45
+str-copy in arena of "Arena"          to k46; store-u64 in arena from (ctx + 384 + (46 * 8)) of k46
+str-copy in arena of "Fs"             to k47; store-u64 in arena from (ctx + 384 + (47 * 8)) of k47
+str-copy in arena of "Args"           to k48; store-u64 in arena from (ctx + 384 + (48 * 8)) of k48
+str-copy in arena of "Stdout"         to k49; store-u64 in arena from (ctx + 384 + (49 * 8)) of k49
+str-copy in arena of "Process"        to k50; store-u64 in arena from (ctx + 384 + (50 * 8)) of k50
+str-copy in arena of "Net"            to k51; store-u64 in arena from (ctx + 384 + (51 * 8)) of k51
+str-copy in arena of "Fuel"           to k52; store-u64 in arena from (ctx + 384 + (52 * 8)) of k52
+str-copy in arena of "PingPongArena"  to k53; store-u64 in arena from (ctx + 384 + (53 * 8)) of k53
+str-copy in arena of "FixedPool"      to k54; store-u64 in arena from (ctx + 384 + (54 * 8)) of k54
+str-copy in arena of "Transport"      to k55; store-u64 in arena from (ctx + 384 + (55 * 8)) of k55
+str-copy in arena of "BlockStore"     to k56; store-u64 in arena from (ctx + 384 + (56 * 8)) of k56
+str-copy in arena of "Logger"         to k57; store-u64 in arena from (ctx + 384 + (57 * 8)) of k57
+str-copy in arena of "Controller"     to k58; store-u64 in arena from (ctx + 384 + (58 * 8)) of k58
 
 // Read input source file (recoverable `if no`)
 try-open-read of in_path via fs to opt_in
@@ -2523,6 +2707,22 @@ emit-u8 from ctx against 0x05 in arena
 // Pass 1: Emit all `def-fn` bodies
 store-u64 in arena from (ctx + 368) of 1
 parse-pass from ctx in arena fuel
+
+// Verify 4-ring trust stratification (capabilities + transitive calls)
+verify-rings from ctx in arena fuel
+load-u64 in arena of (ctx + 992) to rerr
+if rerr == 1 {
+    out-write of "kresc: error: invalid or duplicate ring annotation (expected 0..3)\n" via stdout
+    seal-exit of 1 via proc
+}
+if rerr == 2 {
+    out-write of "kresc: error: ring violation: capability exceeds declared ring\n" via stdout
+    seal-exit of 1 via proc
+}
+if rerr == 3 {
+    out-write of "kresc: error: ring violation: callee exceeds declared ring\n" via stdout
+    seal-exit of 1 via proc
+}
 
 // Emit runtime helpers & fail-stop traps
 emit-runtime from ctx in arena fuel

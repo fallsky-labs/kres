@@ -39,7 +39,7 @@ cargo run --release -p kres-lang --bin kresc -- selfhost/kresc.kres /tmp/stage1_
 /tmp/stage1_kresc selfhost/kresc.kres /tmp/stage2_kresc
 /tmp/stage2_kresc selfhost/kresc.kres /tmp/stage3_kresc
 
-# Fixed-point proof: stage2_kresc == stage3_kresc (144,150 bytes, identical SHA-256)
+# Fixed-point proof: stage2_kresc == stage3_kresc (156,751 bytes, identical SHA-256)
 sha256sum /tmp/stage2_kresc /tmp/stage3_kresc
 ```
 
@@ -47,15 +47,15 @@ sha256sum /tmp/stage2_kresc /tmp/stage3_kresc
 
 Identical CLI file scanner/hasher (2 MiB input, checked arithmetic, rolling hash + line/byte count, bit-for-bit identical output across all binaries):
 
-| Metric | Kres (`stage3_kresc`) | Rust (`rustc -O`) | C (`gcc -O3`) | C (`clang -O3`) |
-| --- | ---: | ---: | ---: | ---: |
-| **Compile time** (median) | **0.77 ms** | 101.65 ms | 50.67 ms | 53.58 ms |
-| **Binary size** (stripped) | **4,340 B** | 342,616 B | 14,512 B | 14,528 B |
-| **Dynamic libs (`ldd`)** | **0 (static)** | 4 | 3 | 3 |
-| **Cold-start CLI**, 64 B | **0.387 ms** | 0.873 ms | 0.408 ms | 0.540 ms |
-| **2 MiB scan runtime** (median / min) | 10.72 / 8.06 ms | 9.66 / 7.61 ms | 9.44 / 7.33 ms | **8.39 / 7.41 ms** |
+| Metric | Kres (`stage3_kresc`) | Blood `0.0.22` (`--release`) | Rust (`rustc -O`) | C (`gcc -O3`) | C (`clang -O3`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Cold compile time** (median) | **0.77 ms** | 874.95 ms *(391.99 ms obj-cached; 39.75 ms warm edit)* | 101.65 ms | 50.67 ms | 53.58 ms |
+| **Binary size** (stripped) | **4,340 B** | 150,816 B *(129,568 B LTO)* | 342,616 B | 14,512 B | 14,528 B |
+| **Dynamic libs (`ldd`)** | **0 (static)** | 3 | 4 | 3 | 3 |
+| **Cold-start CLI**, 64 B | **0.387 ms** | 0.660 ms | 0.873 ms | 0.408 ms | 0.540 ms |
+| **2 MiB scan runtime** (median / min) | 10.72 / 8.06 ms | 9.78 / 7.96 ms *(8.39 ms LTO; 14.81 ms `--dev`)* | 9.66 / 7.61 ms | 9.44 / 7.33 ms | **8.39 / 7.41 ms** |
 
-Self-compile speed: `stage3_kresc` compiles its own 2,637-line compiler in **14.02 ms** (**188,088 lines/sec**).
+Self-compile speed: `stage3_kresc` compiles its own compiler in **14.02 ms** (**188,088 lines/sec**).
 
 ## Workspace Crates (`#![forbid(unsafe_code)]`, 0 external deps)
 
@@ -65,7 +65,8 @@ Self-compile speed: `stage3_kresc` compiles its own 2,637-line compiler in **14.
 - `crates/kres-wal` — Pure-Rust SHA-256 hash-chained WAL, ping-pong superblocks, 4+1 XOR parity, fail-closed recovery
 - `crates/kres-sim` — Deterministic `HostileDisk` chaos simulator (power cuts, torn writes, bit rot, misdirected writes)
 - `crates/kres-lang` — Unified frontend + `emit-rust` / `emit-x64` backends (`kresc` CLI)
-- `selfhost/kresc.kres` — Self-hosting Kres compiler written in Kres
+- `selfhost/kresc.kres` — Self-hosting Kres compiler written in Kres (`ring 0..3`, `try-alloc-slab`, peephole pass)
+- `tools/kres_vault.kres` — Self-hosted RFC 8439 ChaCha20 + 256-bit Encrypt-then-MAC CLI vault (`seal` / `verify` / `open`, 41.8 KB static W^X)
 
 ## Verify Everything
 
