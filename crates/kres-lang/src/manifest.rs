@@ -76,7 +76,8 @@ fn collect_syscalls(stmts: &[IrStmt], out: &mut BTreeSet<&'static str>) {
             IrStmt::WriteFd { .. }
             | IrStmt::SockSend { .. }
             | IrStmt::OutWrite { .. }
-            | IrStmt::OutNum { .. } => {
+            | IrStmt::OutNum { .. }
+            | IrStmt::OutF64 { .. } => {
                 out.insert("write");
             }
             IrStmt::ChmodFd { .. } => {

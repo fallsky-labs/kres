@@ -99,6 +99,18 @@ pub const BUILTIN_VERBS: &[&str] = &[
     "wipe-live",
     "out-write",
     "out-num",
+    "set-f64",
+    "add-f64",
+    "sub-f64",
+    "mul-f64",
+    "div-f64",
+    "sqrt-f64",
+    "neg-f64",
+    "u64-to-f64",
+    "f64-to-u64",
+    "load-f64",
+    "store-f64",
+    "out-f64",
     "seal-exit",
     "looping",
 ];
@@ -1554,6 +1566,20 @@ impl Parser {
         })?;
         match tok.kind {
             TokenKind::Int(n) => Ok(Expr::Int(n)),
+            TokenKind::Float(bits) => Ok(Expr::Float(bits)),
+            TokenKind::Minus => match self.bump() {
+                Some(Token { kind: TokenKind::Float(bits), .. }) => {
+                    Ok(Expr::Float(bits ^ (1u64 << 63)))
+                }
+                Some(t) => Err(CompileError::Parse {
+                    line: t.line,
+                    msg: format!("expected float literal after unary `-`, got {:?}", t.kind),
+                }),
+                None => Err(CompileError::Parse {
+                    line: tok.line,
+                    msg: "unexpected EOF after unary `-`".into(),
+                }),
+            },
             TokenKind::Str(b) => Ok(Expr::Str(b)),
             TokenKind::LParen => {
                 let inner = self.parse_expr()?;

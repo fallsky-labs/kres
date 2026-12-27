@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod checker;
+pub mod emit_arm64;
 pub mod emit_rust;
 pub mod emit_x64;
 pub mod fmt;
@@ -67,6 +68,23 @@ pub fn compile_with_stats(src: &str) -> Result<CompileArtifact, CompileError> {
 /// Convenience wrapper returning only raw ELF64 bytes.
 pub fn compile_to_elf64(src: &str) -> Result<Vec<u8>, CompileError> {
     Ok(compile_with_stats(src)?.elf)
+}
+
+/// Compiles `src` through the unified front-end directly to a W^X Linux AArch64 ELF64 binary.
+pub fn compile_arm64_with_stats(src: &str) -> Result<CompileArtifact, CompileError> {
+    let ir = compile_to_ir(src)?;
+    emit_arm64::emit_arm64_elf64(&ir)
+}
+
+/// Convenience wrapper returning only raw AArch64 ELF64 bytes.
+pub fn compile_to_arm64_elf64(src: &str) -> Result<Vec<u8>, CompileError> {
+    Ok(compile_arm64_with_stats(src)?.elf)
+}
+
+/// Compiles a `.kres` file (with `use` DAG resolution) directly to W^X Linux AArch64 ELF64.
+pub fn compile_file_to_arm64_elf64(path: &std::path::Path) -> Result<CompileArtifact, CompileError> {
+    let ir = compile_file_to_ir(path)?;
+    emit_arm64::emit_arm64_elf64(&ir)
 }
 
 // ============================================================================
@@ -2797,5 +2815,327 @@ seal-exit of 42 via proc
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(run.status.code(), Some(0));
         assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+    }
+
+    // ---- 7. v0.7.0: Fail-Closed IEEE-754 F64 Floating-Point ----
+
+    #[test]
+    fn f64_lexer_keeps_dot_field_and_enum_unambiguous() {
+        let src = r#"
+            enum Mode { Fast, Safe }
+            set-val of Mode.Fast to m
+            set-f64 of 3.14159 to pi
+            set-f64 of -0.5 to half
+            set-f64 of (pi + half) to sum
+            if sum > 2.0 {
+                set-val of 1 to ok
+            }
+        "#;
+        let ir = compile_to_ir(src).unwrap();
+        assert!(!ir.stmts.is_empty());
+    }
+
+    #[test]
+    fn f64_emits_finite_checked_rust() {
+        let src = r#"
+            set-f64 of 3.5 to a
+            add-f64 !a of 1.5
+            mul-f64 !a of 2.0
+            div-f64 !a of 4.0
+            sqrt-f64 of 2.0 to r2
+            neg-f64 !r2
+            u64-to-f64 of 7 to f7
+            f64-to-u64 of f7 to u7
+            set-f64 of (a + 0.25) to b
+            if b > 2.5 {
+                set-val of 1 to flag
+            }
+        "#;
+        let rs = compile_to_rust_standalone("f64_demo", src).unwrap();
+        assert!(rs.contains(".is_finite()"));
+        assert!(rs.contains(".sqrt()"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn f64_sse2_math_arena_cmp_and_print_on_silicon() {
+        let src = r#"
+            cap stdout : Stdout
+            cap arena  : Arena
+
+            sqrt-f64 of 2.0 to r2
+            out-f64 of r2 via stdout
+
+            set-f64 of ((3.5 + 1.5) * 2.0 / 4.0) to calc
+            out-f64 of calc via stdout
+
+            set-f64 of 3.5 to negv
+            neg-f64 !negv
+            out-f64 of negv via stdout
+
+            set-f64 of -0.0 to nz
+            out-f64 of nz via stdout
+
+            u64-to-f64 of 42 to f42
+            f64-to-u64 of f42 to u42
+            out-num of u42 via stdout
+
+            alloc-slab in arena of 16 to buf
+            store-f64 in arena from buf of r2
+            load-f64 in arena of buf to r2_loaded
+            out-f64 of r2_loaded via stdout
+
+            if calc == 2.5 {
+                out-write of "EQ_OK\n" via stdout
+            }
+            if negv < 0.0 {
+                out-write of "LT_OK\n" via stdout
+            }
+            if r2 <= 1.5 {
+                out-write of "LE_OK\n" via stdout
+            }
+            if r2 > 1.4 {
+                out-write of "GT_OK\n" via stdout
+            }
+            if r2 >= 1.414 {
+                out-write of "GE_OK\n" via stdout
+            }
+            if calc != 3.0 {
+                out-write of "NE_OK\n" via stdout
+            }
+        "#;
+        let (code, stdout, stderr) = run_elf("f64_x64_ok", &compile_to_elf64(src).unwrap());
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "1.414213\n2.500000\n-3.500000\n0.000000\n42\n1.414213\nEQ_OK\nLT_OK\nLE_OK\nGT_OK\nGE_OK\nNE_OK\n"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn f64_fail_closed_traps_101_on_div0_neg_sqrt_and_neg_to_u64() {
+        let div0 = "
+            set-f64 of 1.0 to x
+            div-f64 !x of 0.0
+        ";
+        let (code, _, stderr) = run_elf("f64_div0", &compile_to_elf64(div0).unwrap());
+        assert_eq!(code, 101, "expected 101 on f64 div0, got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-5"));
+
+        let neg_sqrt = "
+            sqrt-f64 of -1.0 to bad
+        ";
+        let (code, _, stderr) = run_elf("f64_nsqrt", &compile_to_elf64(neg_sqrt).unwrap());
+        assert_eq!(code, 101, "expected 101 on sqrt(-1), got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-5"));
+
+        let neg_cast = "
+            f64-to-u64 of -1.0 to bad
+        ";
+        let (code, _, stderr) = run_elf("f64_ncast", &compile_to_elf64(neg_cast).unwrap());
+        assert_eq!(code, 101, "expected 101 on f64-to-u64(-1), got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-5"));
+
+        let inf_ovf = "
+            set-f64 of 100000000000000000000000000000000000000000000000000.0 to big
+            mul-f64 !big of big
+            mul-f64 !big of big
+            mul-f64 !big of big
+            mul-f64 !big of big
+        ";
+        let (code, _, stderr) = run_elf("f64_inf", &compile_to_elf64(inf_ovf).unwrap());
+        assert_eq!(code, 101, "expected 101 on f64 overflow->Inf, got {code} ({stderr})");
+        assert!(stderr.contains("FAIL-STOP I-5"));
+    }
+
+    // ---- 8. v0.7.0: Bare-Metal AArch64 Linux ELF64 Backend ----
+
+    #[test]
+    fn arm64_elf64_has_em_aarch64_and_3_wx_pt_load_plus_gnu_stack() {
+        let src = r#"
+            cap stdout : Stdout
+            out-write of "arm64 ok\n" via stdout
+        "#;
+        let elf = compile_to_arm64_elf64(src).unwrap();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        let e_machine = u16::from_le_bytes(elf[18..20].try_into().unwrap());
+        assert_eq!(e_machine, 183, "expected EM_AARCH64 (183)");
+        let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+        let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
+        let e_phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+        assert_eq!(e_phnum, 4);
+
+        let read_ph = |idx: usize| -> (u32, u32, u64, u64, u64, u64) {
+            let off = e_phoff + idx * e_phentsize;
+            (
+                u32::from_le_bytes(elf[off..off + 4].try_into().unwrap()),
+                u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap()),
+                u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap()),
+                u64::from_le_bytes(elf[off + 16..off + 24].try_into().unwrap()),
+                u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()),
+                u64::from_le_bytes(elf[off + 40..off + 48].try_into().unwrap()),
+            )
+        };
+        let (t0, f0, _, v0, fs0, ms0) = read_ph(0);
+        assert_eq!((t0, f0), (1, 5));
+        assert!(fs0 > 0 && ms0 == fs0);
+
+        let (t1, f1, o1, v1, fs1, ms1) = read_ph(1);
+        assert_eq!((t1, f1), (1, 4));
+        assert_eq!(o1 % 0x1000, 0);
+        assert_eq!(v1 % 0x1000, 0);
+        assert!(v1 >= v0 + ms0);
+        assert!(fs1 > 0 && ms1 == fs1);
+
+        let (t2, f2, _, _, fs2, ms2) = read_ph(2);
+        assert_eq!((t2, f2), (1, 6));
+        assert_eq!(fs2, 0);
+        assert_eq!(ms2, 0x0040_9000);
+
+        let (t3, f3, _, _, _, _) = read_ph(3);
+        assert_eq!((t3, f3), (0x6474_E551, 6));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_arm64_qemu(name: &str, elf: &[u8], args: &[&str]) -> Option<(i32, String, String)> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let qemu = ["qemu-aarch64", "qemu-aarch64-static"]
+            .into_iter()
+            .find(|bin| {
+                Command::new("which")
+                    .arg(bin)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            })?;
+
+        let path = std::env::temp_dir().join(format!("kres_arm64_{name}_{}", std::process::id()));
+        std::fs::write(&path, elf).expect("write temp arm64 elf");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+        let out = Command::new(qemu)
+            .arg(&path)
+            .args(args)
+            .output()
+            .expect("run qemu-aarch64");
+        let _ = std::fs::remove_file(&path);
+        Some((
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arm64_executes_f64_functions_arena_scan_and_traps_under_qemu() {
+        // 1. F64 + def-fn + arena + enum/match + slice + loop
+        let src = r#"
+            cap stdout : Stdout
+            cap arena  : Arena
+            cap fuel   : Fuel
+
+            enum Kind { Alpha, Beta }
+
+            def-fn mix from h against x to next {
+                set-val of (((h * 31) + x) % 1000000007) to next
+            }
+
+            set-fuel !fuel of 100
+            alloc-slab in arena of 32 to buf
+            set-val of 0 to h
+            set-val of 1 to i
+            looping fuel of 5 {
+                mix from h against i to h
+                store-u8 in arena from (buf + (i - 1)) of i
+                add-val !i of 1
+            }
+            out-num of h via stdout
+
+            slice-new in arena from buf against 5 to sl
+            slice-get-u8 in arena from sl against 4 to last_b
+            out-num of last_b via stdout
+
+            set-val of Kind.Beta to k
+            match k {
+                Kind.Alpha => { out-write of "A\n" via stdout },
+                Kind.Beta  => { out-write of "B\n" via stdout },
+            }
+
+            sqrt-f64 of 2.0 to r2
+            out-f64 of r2 via stdout
+            set-f64 of ((3.5 + 1.5) * 2.0 / 4.0) to q
+            out-f64 of q via stdout
+            set-f64 of 3.5 to negv
+            neg-f64 !negv
+            out-f64 of negv via stdout
+            store-f64 in arena from (buf + 16) of r2
+            load-f64 in arena of (buf + 16) to r2b
+            out-f64 of r2b via stdout
+            if r2 > 1.4 {
+                out-write of "ARM_F64_OK\n" via stdout
+            }
+        "#;
+        let mut expected_h = 0u64;
+        for i in 1u64..=5 {
+            expected_h = (expected_h * 31 + i) % 1_000_000_007;
+        }
+        let elf = compile_to_arm64_elf64(src).unwrap();
+        let Some((code, stdout, stderr)) = run_arm64_qemu("full", &elf, &[]) else {
+            return;
+        };
+        assert_eq!(code, 0, "qemu stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            format!("{expected_h}\n5\nB\n1.414213\n2.500000\n-3.500000\n1.414213\nARM_F64_OK\n")
+        );
+
+        // 2. Fail-closed traps 101 / 102 / 103 / 104 on AArch64
+        let trap_cases: [(&str, &str, i32); 6] = [
+            ("div0", "set-val of (5 / 0) to bad", 101),
+            ("fdiv0", "set-f64 of 1.0 to x; div-f64 !x of 0.0", 101),
+            ("fsqrt", "sqrt-f64 of -1.0 to x", 101),
+            ("fuel", "cap fuel : Fuel; set-fuel !fuel of 2; looping fuel of 3 { set-val of 1 to x }", 102),
+            ("arena", "cap arena : Arena; alloc-slab in arena of 0x00400001 to big", 103),
+            ("oob", "cap arena : Arena; alloc-slab in arena of 4 to b; load-u8 in arena of (b + 4) to x", 104),
+        ];
+        for (name, tsrc, want_code) in trap_cases {
+            let telf = compile_to_arm64_elf64(tsrc).unwrap();
+            let (c, _, err) = run_arm64_qemu(name, &telf, &[]).unwrap();
+            assert_eq!(c, want_code, "arm64 trap `{name}` expected {want_code}, got {c} ({err})");
+        }
+
+        // 3. Compile & execute bench/scan.kres on AArch64 QEMU!
+        let scan_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("bench")
+            .join("scan.kres");
+        let scan_elf = compile_file_to_arm64_elf64(&scan_path).unwrap().elf;
+        let sample = std::env::temp_dir().join(format!("kres_arm64_scan_in_{}.txt", std::process::id()));
+        std::fs::write(&sample, b"hello world\nsecond line\n").unwrap();
+        let (sc_x64, out_x64, err_x64) = {
+            let x64_elf = compile_file_to_elf64(&scan_path).unwrap().elf;
+            #[cfg(target_arch = "x86_64")]
+            {
+                run_elf_args("scan_x64_cmp", &x64_elf, &[sample.to_str().unwrap()])
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = x64_elf;
+                (0, String::new(), String::new())
+            }
+        };
+        let (sc_arm, out_arm, err_arm) =
+            run_arm64_qemu("scan", &scan_elf, &[sample.to_str().unwrap()]).unwrap();
+        let _ = std::fs::remove_file(&sample);
+        assert_eq!(sc_arm, 0, "arm64 scan stderr: {err_arm}");
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(sc_x64, 0, "x64 scan stderr: {err_x64}");
+            assert_eq!(out_arm, out_x64, "arm64 and x64 bench/scan.kres output must match bit-for-bit!");
+        }
     }
 }

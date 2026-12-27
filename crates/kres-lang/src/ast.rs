@@ -46,6 +46,7 @@ pub enum ValueType {
     Bytes,
     BytesMut,
     U64,
+    F64,
     PeerId,
     Telemetry,
     Decision,
@@ -85,6 +86,7 @@ impl ValueType {
             "Bytes" => Some(Self::Bytes),
             "BytesMut" => Some(Self::BytesMut),
             "U64" => Some(Self::U64),
+            "F64" => Some(Self::F64),
             "PeerId" => Some(Self::PeerId),
             "Telemetry" => Some(Self::Telemetry),
             "Decision" => Some(Self::Decision),
@@ -124,6 +126,7 @@ impl ValueType {
             (_, ValueType::Key16) => "[u8; 16]",
             (_, ValueType::Bytes) => "&[u8]",
             (_, ValueType::U64) => "u64",
+            (_, ValueType::F64) => "f64",
             (_, ValueType::PeerId) => "kres_env::PeerId",
             (_, ValueType::Telemetry) => "kres_iching::LoadTelemetry",
             (_, ValueType::Ticket) => "u64",
@@ -256,6 +259,7 @@ pub struct TestDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     Int(u64),
+    Float(u64), // IEEE-754 f64 bit pattern (`to_bits()`)
     Str(Vec<u8>),
     Ident(String),
     Field {

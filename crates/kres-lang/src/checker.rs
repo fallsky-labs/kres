@@ -151,6 +151,7 @@ fn type_name(ty: ValueType) -> &'static str {
         ValueType::Bytes => "Bytes",
         ValueType::BytesMut => "BytesMut",
         ValueType::U64 => "U64",
+        ValueType::F64 => "F64",
         ValueType::PeerId => "PeerId",
         ValueType::Telemetry => "Telemetry",
         ValueType::Decision => "Decision",
@@ -262,7 +263,7 @@ enum Color {
 
 fn expr_stack_depth(expr: &Expr) -> usize {
     match expr {
-        Expr::Int(_) | Expr::Str(_) | Expr::Ident(_) | Expr::Field { .. } => 0,
+        Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Ident(_) | Expr::Field { .. } => 0,
         Expr::BinOp { lhs, rhs, .. } => {
             (8 + expr_stack_depth(rhs)).max(expr_stack_depth(lhs))
         }
@@ -315,6 +316,8 @@ fn scan_edges_iterative(
                 Stmt::VerbCall { line, verb, cases, body } => {
                     if verb == "out-num" {
                         local_stack = local_stack.max(48);
+                    } else if verb == "out-f64" {
+                        local_stack = local_stack.max(64);
                     } else if verb == "sock-pair"
                         || verb == "epoll-add"
                         || verb == "epoll-wait"
@@ -597,6 +600,7 @@ impl Checker {
     fn check_expr(&self, scope: &Scope, expr: &Expr, line: usize) -> Result<(IrExpr, ValueType), CompileError> {
         match expr {
             Expr::Int(n) => Ok((IrExpr::Int(*n), ValueType::U64)),
+            Expr::Float(bits) => Ok((IrExpr::Float(*bits), ValueType::F64)),
             Expr::Str(b) => Ok((IrExpr::Str(b.clone()), ValueType::Bytes)),
             Expr::Field { base, field } => {
                 if let Some(en) = self.enums.get(base) {
@@ -628,6 +632,31 @@ impl Checker {
             Expr::BinOp { op, lhs, rhs } => {
                 let (ir_l, lt) = self.check_expr(scope, lhs, line)?;
                 let (ir_r, rt) = self.check_expr(scope, rhs, line)?;
+                if lt == ValueType::F64 && rt == ValueType::F64 {
+                    let out_ty = match op {
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => ValueType::F64,
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            ValueType::U64
+                        }
+                        _ => {
+                            return Err(CompileError::TypeMismatch {
+                                line,
+                                case: Case::Genitive,
+                                expected: "F64 arithmetic or comparison operator",
+                                found: format!("{op:?}"),
+                            });
+                        }
+                    };
+                    return Ok((
+                        IrExpr::BinOp {
+                            op: *op,
+                            lhs: Box::new(ir_l),
+                            rhs: Box::new(ir_r),
+                            ty: out_ty,
+                        },
+                        out_ty,
+                    ));
+                }
                 if lt != ValueType::U64 || rt != ValueType::U64 {
                     return Err(CompileError::TypeMismatch {
                         line,
@@ -929,6 +958,43 @@ impl Checker {
             scope.insert_new(
                 name.to_string(),
                 Binding::simple(line, ResourceClass::Raw, ValueType::U64),
+            )?;
+            Ok(true)
+        }
+    }
+
+    fn bind_or_get_f64(
+        &self,
+        scope: &mut Scope,
+        name: &str,
+        line: usize,
+    ) -> Result<bool, CompileError> {
+        if let Some(b) = scope.bindings.get(name) {
+            if b.state == BindingState::Consumed {
+                return Err(CompileError::UseAfterConsume {
+                    line,
+                    name: name.to_string(),
+                });
+            }
+            if b.state == BindingState::NegatedAbsence {
+                return Err(CompileError::WriteToNegatedAbsence {
+                    line,
+                    name: name.to_string(),
+                });
+            }
+            if b.ty != ValueType::F64 {
+                return Err(CompileError::TypeMismatch {
+                    line,
+                    case: Case::Dative,
+                    expected: "F64",
+                    found: format!("{:?}", b.ty),
+                });
+            }
+            Ok(false)
+        } else {
+            scope.insert_new(
+                name.to_string(),
+                Binding::simple(line, ResourceClass::Raw, ValueType::F64),
             )?;
             Ok(true)
         }
@@ -1988,6 +2054,15 @@ impl Checker {
                 forbid_cases(cases, line, verb, &[Case::Genitive, Case::Dative])?;
                 let gen_expr = req_expr(&cases.genitive, line, verb, Case::Genitive)?;
                 let (val, vt) = self.check_expr(scope, gen_expr, line)?;
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                if vt == ValueType::F64 {
+                    let is_new = self.bind_or_get_f64(scope, out, line)?;
+                    return Ok(IrStmt::SetF64 {
+                        val,
+                        out: out.to_string(),
+                        is_new,
+                    });
+                }
                 let is_proven_opt = matches!(&val, IrExpr::Var { name, ty: ValueType::OptRaw }
                     if scope.bindings.get(name).is_some_and(|b| b.proven_some));
                 if vt != ValueType::U64 && !is_proven_opt {
@@ -1998,7 +2073,6 @@ impl Checker {
                         found: format!("{vt:?}"),
                     });
                 }
-                let out = req(&cases.dative, line, verb, Case::Dative)?;
                 let is_new = self.bind_or_get_u64(scope, out, line)?;
                 let enum_hint = self.infer_enum_name(scope, gen_expr);
                 if let Some(b) = scope.bindings.get_mut(out) {
@@ -2008,6 +2082,226 @@ impl Checker {
                     val,
                     out: out.to_string(),
                     is_new,
+                })
+            }
+            "set-f64" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Dative])?;
+                let gen_expr = req_expr(&cases.genitive, line, verb, Case::Genitive)?;
+                let (val, vt) = self.check_expr(scope, gen_expr, line)?;
+                if vt != ValueType::F64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "F64",
+                        found: format!("{vt:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let is_new = self.bind_or_get_f64(scope, out, line)?;
+                Ok(IrStmt::SetF64 {
+                    val,
+                    out: out.to_string(),
+                    is_new,
+                })
+            }
+            "add-f64" | "sub-f64" | "mul-f64" | "div-f64" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative, Case::Genitive])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(target, line, Case::Accusative, ValueType::F64, false, false)?;
+                let (rhs, rt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if rt != ValueType::F64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "F64",
+                        found: format!("{rt:?}"),
+                    });
+                }
+                let op = match verb {
+                    "add-f64" => BinOp::Add,
+                    "sub-f64" => BinOp::Sub,
+                    "mul-f64" => BinOp::Mul,
+                    _ => BinOp::Div,
+                };
+                Ok(IrStmt::AssignF64BinOp {
+                    op,
+                    target: target.to_string(),
+                    rhs,
+                })
+            }
+            "sqrt-f64" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Dative])?;
+                let (src, st) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if st != ValueType::F64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "F64",
+                        found: format!("{st:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_f64(scope, out, line)?;
+                Ok(IrStmt::SqrtF64 {
+                    src,
+                    out: out.to_string(),
+                })
+            }
+            "neg-f64" => {
+                forbid_cases(cases, line, verb, &[Case::Accusative])?;
+                let target = req(&cases.accusative, line, verb, Case::Accusative)?;
+                scope.expect_type(target, line, Case::Accusative, ValueType::F64, false, false)?;
+                Ok(IrStmt::NegF64 {
+                    target: target.to_string(),
+                })
+            }
+            "u64-to-f64" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Dative])?;
+                let (src, st) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if st != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64",
+                        found: format!("{st:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_f64(scope, out, line)?;
+                Ok(IrStmt::U64ToF64 {
+                    src,
+                    out: out.to_string(),
+                })
+            }
+            "f64-to-u64" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Dative])?;
+                let (src, st) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if st != ValueType::F64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "F64",
+                        found: format!("{st:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_u64(scope, out, line)?;
+                Ok(IrStmt::F64ToU64 {
+                    src,
+                    out: out.to_string(),
+                })
+            }
+            "load-f64" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::Genitive, Case::AblativeFrom, Case::Dative],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let addr_expr = cases
+                    .genitive
+                    .as_ref()
+                    .or(cases.from.as_ref())
+                    .ok_or_else(|| CompileError::MissingCase {
+                        line,
+                        verb: verb.to_string(),
+                        case: Case::Genitive,
+                    })?;
+                let (addr, at) = self.check_expr(scope, addr_expr, line)?;
+                if at != ValueType::U64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "U64 address",
+                        found: format!("{at:?}"),
+                    });
+                }
+                let out = req(&cases.dative, line, verb, Case::Dative)?;
+                let _ = self.bind_or_get_f64(scope, out, line)?;
+                Ok(IrStmt::LoadF64 {
+                    arena: arena.to_string(),
+                    addr,
+                    out: out.to_string(),
+                })
+            }
+            "store-f64" => {
+                forbid_cases(
+                    cases,
+                    line,
+                    verb,
+                    &[Case::Locative, Case::AblativeFrom, Case::Genitive],
+                )?;
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+                let (addr, at) = self.check_expr(
+                    scope,
+                    req_expr(&cases.from, line, verb, Case::AblativeFrom)?,
+                    line,
+                )?;
+                let (val, vt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if at != ValueType::U64 || vt != ValueType::F64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::AblativeFrom,
+                        expected: "U64 addr, F64 val",
+                        found: format!("{at:?}, {vt:?}"),
+                    });
+                }
+                Ok(IrStmt::StoreF64 {
+                    arena: arena.to_string(),
+                    addr,
+                    val,
+                })
+            }
+            "out-f64" => {
+                forbid_cases(cases, line, verb, &[Case::Genitive, Case::Instrumental])?;
+                let stdout = req(&cases.instrumental, line, verb, Case::Instrumental)?;
+                scope.expect_type(
+                    stdout,
+                    line,
+                    Case::Instrumental,
+                    ValueType::Stdout,
+                    true,
+                    false,
+                )?;
+                let (val, vt) = self.check_expr(
+                    scope,
+                    req_expr(&cases.genitive, line, verb, Case::Genitive)?,
+                    line,
+                )?;
+                if vt != ValueType::F64 {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "F64",
+                        found: format!("{vt:?}"),
+                    });
+                }
+                Ok(IrStmt::OutF64 {
+                    val,
+                    stdout: stdout.to_string(),
                 })
             }
             "set-some" => {

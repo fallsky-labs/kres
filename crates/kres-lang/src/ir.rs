@@ -18,6 +18,7 @@ pub struct CallGraphStats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrExpr {
     Int(u64),
+    Float(u64), // IEEE-754 f64 bit pattern (`to_bits()`)
     Str(Vec<u8>),
     Var {
         name: String,
@@ -423,6 +424,45 @@ pub enum IrStmt {
         stdout: String,
     },
     OutNum {
+        val: IrExpr,
+        stdout: String,
+    },
+    SetF64 {
+        val: IrExpr,
+        out: String,
+        is_new: bool,
+    },
+    AssignF64BinOp {
+        op: BinOp,
+        target: String,
+        rhs: IrExpr,
+    },
+    SqrtF64 {
+        src: IrExpr,
+        out: String,
+    },
+    NegF64 {
+        target: String,
+    },
+    U64ToF64 {
+        src: IrExpr,
+        out: String,
+    },
+    F64ToU64 {
+        src: IrExpr,
+        out: String,
+    },
+    LoadF64 {
+        arena: String,
+        addr: IrExpr,
+        out: String,
+    },
+    StoreF64 {
+        arena: String,
+        addr: IrExpr,
+        val: IrExpr,
+    },
+    OutF64 {
         val: IrExpr,
         stdout: String,
     },

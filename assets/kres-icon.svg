@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2048" viewBox="0 0 2048 2048" role="img" aria-labelledby="title desc">
-  <title id="title">Kres emblem — Redline (Adaptive Transparent)</title>
-  <desc id="desc">Transparent, theme-aware Kres emblem in Redline colors (#F12743 Yang, adaptive #F4F1E9/#050505 Yin).</desc>
+  <title id="title">Kres emblem — Cold Signal (Adaptive Transparent)</title>
+  <desc id="desc">Transparent, theme-aware Kres emblem in Cold Signal colors (#E11D3E Yang, adaptive #E8F0F4/#080D13 Yin).</desc>
   <style>
-    .yang { fill: #F12743; }
-    .yin { fill: #F4F1E9; }
+    .yang { fill: #E11D3E; }
+    .yin { fill: #E8F0F4; }
     @media (prefers-color-scheme: light) {
-      .yin { fill: #050505; }
+      .yin { fill: #080D13; }
     }
   </style>
   <g class="yang" fill-rule="evenodd">

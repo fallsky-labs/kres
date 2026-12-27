@@ -10,9 +10,19 @@ fn ident_to_rust(name: &str) -> String {
     name.replace('-', "_")
 }
 
+fn expr_is_f64(expr: &IrExpr) -> bool {
+    match expr {
+        IrExpr::Float(_) => true,
+        IrExpr::Var { ty, .. } => *ty == ValueType::F64,
+        IrExpr::BinOp { ty, .. } => *ty == ValueType::F64,
+        _ => false,
+    }
+}
+
 fn format_expr(expr: &IrExpr, in_replay_closure: bool) -> Result<String, CompileError> {
     match expr {
         IrExpr::Int(n) => Ok(format!("{n}u64")),
+        IrExpr::Float(bits) => Ok(format!("f64::from_bits(0x{bits:016x}u64)")),
         IrExpr::Str(bytes) => {
             let escaped: String = bytes
                 .iter()
@@ -32,6 +42,22 @@ fn format_expr(expr: &IrExpr, in_replay_closure: bool) -> Result<String, Compile
         IrExpr::BinOp { op, lhs, rhs, .. } => {
             let l = format_expr(lhs, in_replay_closure)?;
             let r = format_expr(rhs, in_replay_closure)?;
+            if expr_is_f64(lhs) {
+                let s = match op {
+                    BinOp::Add => format!("({{ let __v: f64 = ({l}) + ({r}); if !__v.is_finite() {{ return Err(RoutineError::MathOverflow); }} __v }})"),
+                    BinOp::Sub => format!("({{ let __v: f64 = ({l}) - ({r}); if !__v.is_finite() {{ return Err(RoutineError::MathOverflow); }} __v }})"),
+                    BinOp::Mul => format!("({{ let __v: f64 = ({l}) * ({r}); if !__v.is_finite() {{ return Err(RoutineError::MathOverflow); }} __v }})"),
+                    BinOp::Div => format!("({{ let __v: f64 = ({l}) / ({r}); if !__v.is_finite() {{ return Err(RoutineError::MathOverflow); }} __v }})"),
+                    BinOp::Eq => format!("u64::from(({l}) == ({r}))"),
+                    BinOp::Ne => format!("u64::from(({l}) != ({r}))"),
+                    BinOp::Lt => format!("u64::from(({l}) < ({r}))"),
+                    BinOp::Le => format!("u64::from(({l}) <= ({r}))"),
+                    BinOp::Gt => format!("u64::from(({l}) > ({r}))"),
+                    BinOp::Ge => format!("u64::from(({l}) >= ({r}))"),
+                    _ => unreachable!(),
+                };
+                return Ok(s);
+            }
             let s = match op {
                 BinOp::Add => format!("({l}).checked_add({r}).ok_or(RoutineError::MathOverflow)?"),
                 BinOp::Sub => format!("({l}).checked_sub({r}).ok_or(RoutineError::MathOverflow)?"),
@@ -375,6 +401,76 @@ fn emit_stmts(
                 } else {
                     writeln!(out, "{pad}{d} = {v};").unwrap();
                 }
+            }
+            IrStmt::SetF64 { val, out: dst, is_new } => {
+                let v = format_expr(val, in_replay_closure)?;
+                let d = ident_to_rust(dst);
+                if *is_new {
+                    writeln!(out, "{pad}let mut {d}: f64 = {v};").unwrap();
+                } else {
+                    writeln!(out, "{pad}{d} = {v};").unwrap();
+                }
+                writeln!(
+                    out,
+                    "{pad}if !{d}.is_finite() {{ return Err(RoutineError::MathOverflow); }}"
+                )
+                .unwrap();
+            }
+            IrStmt::AssignF64BinOp { op, target, rhs } => {
+                let t = ident_to_rust(target);
+                let r = format_expr(rhs, in_replay_closure)?;
+                let sym = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div => "/",
+                    _ => unreachable!(),
+                };
+                writeln!(out, "{pad}{t} = {t} {sym} ({r});").unwrap();
+                writeln!(
+                    out,
+                    "{pad}if !{t}.is_finite() {{ return Err(RoutineError::MathOverflow); }}"
+                )
+                .unwrap();
+            }
+            IrStmt::SqrtF64 { src, out: dst } => {
+                let s = format_expr(src, in_replay_closure)?;
+                let d = ident_to_rust(dst);
+                writeln!(out, "{pad}let mut {d}: f64 = ({s}).sqrt();").unwrap();
+                writeln!(
+                    out,
+                    "{pad}if !{d}.is_finite() {{ return Err(RoutineError::MathOverflow); }}"
+                )
+                .unwrap();
+            }
+            IrStmt::NegF64 { target } => {
+                let t = ident_to_rust(target);
+                writeln!(out, "{pad}{t} = -{t};").unwrap();
+                writeln!(
+                    out,
+                    "{pad}if !{t}.is_finite() {{ return Err(RoutineError::MathOverflow); }}"
+                )
+                .unwrap();
+            }
+            IrStmt::U64ToF64 { src, out: dst } => {
+                let s = format_expr(src, in_replay_closure)?;
+                let d = ident_to_rust(dst);
+                writeln!(out, "{pad}let mut {d}: f64 = ({s}) as f64;").unwrap();
+            }
+            IrStmt::F64ToU64 { src, out: dst } => {
+                let s = format_expr(src, in_replay_closure)?;
+                let d = ident_to_rust(dst);
+                writeln!(out, "{pad}let __fv: f64 = {s};").unwrap();
+                writeln!(
+                    out,
+                    "{pad}if !__fv.is_finite() || __fv < 0.0 || __fv >= 18446744073709551616.0 {{ return Err(RoutineError::MathOverflow); }}"
+                )
+                .unwrap();
+                writeln!(out, "{pad}let mut {d}: u64 = __fv as u64;").unwrap();
+            }
+            IrStmt::OutF64 { val, .. } => {
+                let v = format_expr(val, in_replay_closure)?;
+                writeln!(out, "{pad}println!(\"{{:.6}}\", {v});").unwrap();
             }
             IrStmt::SetSome { val, out: dst, is_new } => {
                 let v = format_expr(val, in_replay_closure)?;

@@ -674,6 +674,71 @@ impl X64Emitter {
         self.emit(&[0x0F, 0x05]);
     }
 
+    fn emit_f64_finite_check_rax(&mut self) {
+        // Expects IEEE-754 f64 bits in RAX. Preserves RAX. Clobbers RCX.
+        // Traps with exit 101 (__trap_math) if exponent == 0x7FF (NaN or ±Inf).
+        self.mov_r64_r64(RCX, RAX);
+        self.emit(&[0x48, 0xC1, 0xE9, 0x34]); // shr rcx, 52
+        self.emit(&[0x81, 0xE1, 0xFF, 0x07, 0x00, 0x00]); // and ecx, 0x7FF
+        self.emit(&[0x81, 0xF9, 0xFF, 0x07, 0x00, 0x00]); // cmp ecx, 0x7FF
+        self.jcc(CC_JE, "__trap_math");
+    }
+
+    fn emit_f64_binop_arith(&mut self, op: BinOp) {
+        // Inputs: lhs f64 bits in RAX, rhs f64 bits in RCX. Result bits in RAX.
+        self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+        self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+        match op {
+            BinOp::Add => self.emit(&[0xF2, 0x0F, 0x58, 0xC1]), // addsd xmm0, xmm1
+            BinOp::Sub => self.emit(&[0xF2, 0x0F, 0x5C, 0xC1]), // subsd xmm0, xmm1
+            BinOp::Mul => self.emit(&[0xF2, 0x0F, 0x59, 0xC1]), // mulsd xmm0, xmm1
+            BinOp::Div => self.emit(&[0xF2, 0x0F, 0x5E, 0xC1]), // divsd xmm0, xmm1
+            _ => unreachable!(),
+        }
+        self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+        self.emit_f64_finite_check_rax();
+    }
+
+    fn emit_f64_cmp(&mut self, op: BinOp) {
+        // Inputs: lhs f64 bits in RAX, rhs f64 bits in RCX. Boolean 0/1 in RAX.
+        self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+        self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+        match op {
+            BinOp::Gt => {
+                self.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
+                self.setcc_rax(0x97); // seta
+            }
+            BinOp::Ge => {
+                self.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
+                self.setcc_rax(0x93); // setae
+            }
+            BinOp::Lt => {
+                // Swap operands so unordered (NaN) yields 0.
+                self.emit(&[0x66, 0x0F, 0x2E, 0xC8]); // ucomisd xmm1, xmm0
+                self.setcc_rax(0x97); // seta
+            }
+            BinOp::Le => {
+                self.emit(&[0x66, 0x0F, 0x2E, 0xC8]); // ucomisd xmm1, xmm0
+                self.setcc_rax(0x93); // setae
+            }
+            BinOp::Eq => {
+                self.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
+                self.emit(&[0x0F, 0x94, 0xC0]); // sete al
+                self.emit(&[0x0F, 0x9B, 0xC1]); // setnp cl
+                self.emit(&[0x20, 0xC8]);       // and al, cl
+                self.emit(&[0x0F, 0xB6, 0xC0]); // movzx eax, al
+            }
+            BinOp::Ne => {
+                self.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
+                self.emit(&[0x0F, 0x95, 0xC0]); // setne al
+                self.emit(&[0x0F, 0x9A, 0xC1]); // setp cl
+                self.emit(&[0x08, 0xC8]);       // or al, cl
+                self.emit(&[0x0F, 0xB6, 0xC0]); // movzx eax, al
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn emit_runtime(&mut self) {
         // 1. __rt_print_u64(rdi = val) — 48 bytes total stack (8 ret + 40 scratchpad)
         self.label("__rt_print_u64");
@@ -716,6 +781,91 @@ impl X64Emitter {
         let zrel = (zloop as isize - (self.pc() as isize + 2)) as i8;
         self.emit(&[0x75, zrel as u8]);
         self.mov_r64_r64(RAX, RDX);
+        self.ret();
+
+        // 2b. __rt_print_f64(rdi = f64_bits) — 64-byte stack frame, pure SSE2
+        // Prints fixed-point decimal with 6 fractional digits (e.g. `1.414213\n` or `-3.500000\n`).
+        self.label("__rt_print_f64");
+        self.emit(&[0x48, 0x83, 0xEC, 0x40]); // sub rsp, 64
+        self.mov_r64_r64(RAX, RDI);
+        self.emit_f64_finite_check_rax();
+        // Extract sign bit into R9 and |x| bits into RAX
+        self.mov_r64_r64(R9, RAX);
+        self.emit(&[0x49, 0xC1, 0xE9, 0x3F]); // shr r9, 63
+        self.mov_r64_imm64(RCX, 0x7FFF_FFFF_FFFF_FFFF);
+        self.and_r64_r64(RAX, RCX);
+        // Normalize -0.0 -> 0.0 for clean output
+        let not_zero_lbl_pos = self.pc();
+        self.test_r64_r64(RAX, RAX);
+        self.emit(&[0x75, 0x00]); // jnz skip_zero_sign
+        let zero_sign_fix = self.pc() - 1;
+        self.xor_r64_r64(R9, R9);
+        let skip_zero_sign = self.pc();
+        self.code[zero_sign_fix] = (skip_zero_sign - (zero_sign_fix + 1)) as u8;
+        let _ = not_zero_lbl_pos;
+        // Require |x| < 2^63 so cvttsd2si fits cleanly in i64
+        self.mov_r64_imm64(RCX, 0x43E0_0000_0000_0000_u64); // 2^63
+        self.cmp_r64_r64(RAX, RCX);
+        self.jcc(CC_JAE, "__trap_math");
+        // int_part = trunc(|x|) -> r8
+        self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+        self.emit(&[0xF2, 0x4C, 0x0F, 0x2C, 0xC0]); // cvttsd2si r8, xmm0
+        // frac = (|x| - cvtsi2sd(r8)) * 1_000_000.0 -> r10
+        self.emit(&[0xF2, 0x49, 0x0F, 0x2A, 0xC8]); // cvtsi2sd xmm1, r8
+        self.emit(&[0xF2, 0x0F, 0x5C, 0xC1]);       // subsd xmm0, xmm1
+        self.mov_r64_imm64(RCX, 1_000_000.0_f64.to_bits());
+        self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+        self.emit(&[0xF2, 0x0F, 0x59, 0xC1]);       // mulsd xmm0, xmm1
+        self.emit(&[0xF2, 0x4C, 0x0F, 0x2C, 0xD0]); // cvttsd2si r10, xmm0
+        // Clamp r10 to [0, 999_999]
+        self.mov_r64_imm64(RCX, 999_999);
+        self.cmp_r64_r64(R10, RCX);
+        self.emit(&[0x76, 0x03]); // jbe +3 (skip mov r10, rcx)
+        self.mov_r64_r64(R10, RCX);
+        // Format backwards starting at rcx = rsp + 56
+        self.emit(&[0x48, 0x8D, 0x4C, 0x24, 0x38]); // lea rcx, [rsp + 56]
+        self.emit(&[0x48, 0xFF, 0xC9]);             // dec rcx
+        self.emit(&[0xC6, 0x01, 0x0A]);             // mov byte ptr [rcx], '\n'
+        // 6 fractional digits from r10
+        self.mov_r64_r64(RAX, R10);
+        self.mov_r64_imm64(R10, 10);
+        self.mov_r64_imm64(R11, 6);
+        let frac_loop = self.pc();
+        self.xor_r64_r64(RDX, RDX);
+        self.emit(&[0x49, 0xF7, 0xF2]);             // div r10
+        self.emit(&[0x80, 0xC2, 0x30]);             // add dl, '0'
+        self.emit(&[0x48, 0xFF, 0xC9]);             // dec rcx
+        self.emit(&[0x88, 0x11]);                   // mov byte ptr [rcx], dl
+        self.emit(&[0x49, 0xFF, 0xCB]);             // dec r11
+        let frel = (frac_loop as isize - (self.pc() as isize + 2)) as i8;
+        self.emit(&[0x75, frel as u8]);             // jnz frac_loop
+        // Decimal point
+        self.emit(&[0x48, 0xFF, 0xC9]);             // dec rcx
+        self.emit(&[0xC6, 0x01, b'.']);             // mov byte ptr [rcx], '.'
+        // Integer digits from r8 (at least one digit)
+        self.mov_r64_r64(RAX, R8);
+        let int_loop = self.pc();
+        self.xor_r64_r64(RDX, RDX);
+        self.emit(&[0x49, 0xF7, 0xF2]);             // div r10
+        self.emit(&[0x80, 0xC2, 0x30]);             // add dl, '0'
+        self.emit(&[0x48, 0xFF, 0xC9]);             // dec rcx
+        self.emit(&[0x88, 0x11]);                   // mov byte ptr [rcx], dl
+        self.test_r64_r64(RAX, RAX);
+        let irel = (int_loop as isize - (self.pc() as isize + 2)) as i8;
+        self.emit(&[0x75, irel as u8]);             // jnz int_loop
+        // Optional '-' sign
+        self.test_r64_r64(R9, R9);
+        self.emit(&[0x74, 0x06]);                   // jz +6 (skip dec rcx; mov [rcx], '-')
+        self.emit(&[0x48, 0xFF, 0xC9]);             // dec rcx
+        self.emit(&[0xC6, 0x01, b'-']);             // mov byte ptr [rcx], '-'
+        // write(1, rcx, (rsp + 56) - rcx)
+        self.emit(&[0x48, 0x8D, 0x54, 0x24, 0x38]); // lea rdx, [rsp + 56]
+        self.sub_r64_r64(RDX, RCX);
+        self.mov_r64_r64(RSI, RCX);
+        self.mov_r64_imm64(RDI, 1);
+        self.mov_r64_imm64(RAX, 1);
+        self.syscall();
+        self.emit(&[0x48, 0x83, 0xC4, 0x40]);       // add rsp, 64
         self.ret();
 
         // 3. Hardware Fail-Stop Traps (101 math, 102 fuel, 103 arena full, 104 OOB, 105 I/O)
@@ -871,11 +1021,21 @@ impl LeafLoopInfo {
 fn collect_expr_vars(expr: &IrExpr, info: &mut LeafLoopInfo) -> bool {
     match expr {
         IrExpr::Int(_) | IrExpr::Str(_) => true,
-        IrExpr::Var { name, .. } => {
+        IrExpr::Float(_) => false,
+        IrExpr::Var { name, ty } => {
+            if *ty == ValueType::F64 {
+                return false;
+            }
             info.read(name);
             true
         }
-        IrExpr::BinOp { lhs, rhs, .. } | IrExpr::BuiltinDiff { lhs, rhs } => {
+        IrExpr::BinOp { lhs, rhs, ty, .. } => {
+            if *ty == ValueType::F64 {
+                return false;
+            }
+            collect_expr_vars(lhs, info) && collect_expr_vars(rhs, info)
+        }
+        IrExpr::BuiltinDiff { lhs, rhs } => {
             collect_expr_vars(lhs, info) && collect_expr_vars(rhs, info)
         }
         IrExpr::UserCallExpr { .. } => false,
@@ -1122,6 +1282,10 @@ impl X64Codegen {
                 self.asm.mov_r64_imm64(RAX, *n);
                 Ok(())
             }
+            IrExpr::Float(bits) => {
+                self.asm.mov_r64_imm64(RAX, *bits);
+                Ok(())
+            }
             IrExpr::Str(_) => Err(CompileError::UnsupportedInBackend {
                 line: 0,
                 backend: "emit-x64",
@@ -1136,6 +1300,26 @@ impl X64Codegen {
                 Ok(())
             }
             IrExpr::BinOp { op, lhs, rhs, .. } => {
+                let lhs_is_f64 = matches!(lhs.as_ref(), IrExpr::Float(_))
+                    || matches!(lhs.as_ref(), IrExpr::Var { ty: ValueType::F64, .. })
+                    || matches!(lhs.as_ref(), IrExpr::BinOp { ty: ValueType::F64, .. });
+                if lhs_is_f64 {
+                    self.emit_expr(scope, lhs)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, rhs)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.pop_r64(RAX);
+                    match op {
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                            self.asm.emit_f64_binop_arith(*op);
+                        }
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            self.asm.emit_f64_cmp(*op);
+                        }
+                        _ => unreachable!(),
+                    }
+                    return Ok(());
+                }
                 self.emit_expr(scope, lhs)?;
                 match (*op, rhs.as_ref()) {
                     (BinOp::Div, IrExpr::Int(d)) => {
@@ -3047,6 +3231,122 @@ impl X64Codegen {
                     self.emit_expr(scope, val)?;
                     self.asm.mov_r64_r64(RDI, RAX);
                     self.asm.call("__rt_print_u64");
+                }
+                IrStmt::SetF64 { val, out, .. } => {
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::F64)?;
+                    self.emit_expr(scope, val)?;
+                    self.asm.emit_f64_finite_check_rax();
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::AssignF64BinOp { op, target, rhs } => {
+                    let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: target.clone(),
+                    })?;
+                    self.emit_expr(scope, rhs)?;
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.load_slot(RAX, vs.val_slot);
+                    self.asm.emit_f64_binop_arith(*op);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::SqrtF64 { src, out } => {
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::F64)?;
+                    self.emit_expr(scope, src)?;
+                    self.asm.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                    self.asm.emit(&[0xF2, 0x0F, 0x51, 0xC0]);       // sqrtsd xmm0, xmm0
+                    self.asm.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+                    self.asm.emit_f64_finite_check_rax();
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::NegF64 { target } => {
+                    let vs = *scope.vars.get(target).ok_or_else(|| CompileError::UndefinedIdent {
+                        line: 0,
+                        name: target.clone(),
+                    })?;
+                    self.asm.load_slot(RAX, vs.val_slot);
+                    self.asm.mov_r64_imm64(RCX, 1u64 << 63);
+                    self.asm.xor_r64_r64(RAX, RCX);
+                    self.asm.emit_f64_finite_check_rax();
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::U64ToF64 { src, out } => {
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::F64)?;
+                    self.emit_expr(scope, src)?;
+                    let high_lbl = self.fresh_label("u2f_hi");
+                    let done_lbl = self.fresh_label("u2f_done");
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JS, &high_lbl);
+                    self.asm.emit(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
+                    self.asm.jmp(&done_lbl);
+                    self.asm.label(high_lbl);
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.emit(&[0x48, 0xD1, 0xE9]); // shr rcx, 1
+                    self.asm.and_r64_imm8(RAX, 1);
+                    self.asm.or_r64_r64(RCX, RAX);
+                    self.asm.emit(&[0xF2, 0x48, 0x0F, 0x2A, 0xC1]); // cvtsi2sd xmm0, rcx
+                    self.asm.emit(&[0xF2, 0x0F, 0x58, 0xC0]);       // addsd xmm0, xmm0
+                    self.asm.label(done_lbl);
+                    self.asm.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::F64ToU64 { src, out } => {
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::U64)?;
+                    self.emit_expr(scope, src)?;
+                    self.asm.emit_f64_finite_check_rax();
+                    let nonneg_lbl = self.fresh_label("f2u_nn");
+                    let high_lbl = self.fresh_label("f2u_hi");
+                    let done_lbl = self.fresh_label("f2u_done");
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_JNS, &nonneg_lbl);
+                    // Negative: allow -0.0 -> 0, trap anything < 0.0
+                    self.asm.mov_r64_r64(RCX, RAX);
+                    self.asm.emit(&[0x48, 0xD1, 0xE1]); // shl rcx, 1
+                    self.asm.test_r64_r64(RCX, RCX);
+                    self.asm.jcc(CC_JNE, "__trap_math");
+                    self.asm.xor_r64_r64(RAX, RAX);
+                    self.asm.jmp(&done_lbl);
+                    self.asm.label(nonneg_lbl);
+                    self.asm.mov_r64_imm64(RCX, 0x43F0_0000_0000_0000_u64); // 2^64
+                    self.asm.cmp_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_JAE, "__trap_math");
+                    self.asm.mov_r64_imm64(RCX, 0x43E0_0000_0000_0000_u64); // 2^63
+                    self.asm.cmp_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_JAE, &high_lbl);
+                    self.asm.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                    self.asm.emit(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]); // cvttsd2si rax, xmm0
+                    self.asm.jmp(&done_lbl);
+                    self.asm.label(high_lbl);
+                    self.asm.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                    self.asm.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+                    self.asm.emit(&[0xF2, 0x0F, 0x5C, 0xC1]);       // subsd xmm0, xmm1
+                    self.asm.emit(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]); // cvttsd2si rax, xmm0
+                    self.asm.mov_r64_imm64(RCX, 1u64 << 63);
+                    self.asm.or_r64_r64(RAX, RCX);
+                    self.asm.label(done_lbl);
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::LoadF64 { addr, out, .. } => {
+                    let vs = self.get_or_alloc_var(scope, out, ValueType::F64)?;
+                    self.emit_expr(scope, addr)?;
+                    self.asm.emit_arena_bounds_check(8);
+                    self.asm.emit(&[0x48, 0x8B, 0x00]); // mov rax, qword ptr [rax]
+                    self.asm.emit_f64_finite_check_rax();
+                    self.asm.store_slot(vs.val_slot, RAX);
+                }
+                IrStmt::StoreF64 { addr, val, .. } => {
+                    self.emit_expr(scope, addr)?;
+                    self.asm.push_r64(RAX);
+                    self.emit_expr(scope, val)?;
+                    self.asm.emit_f64_finite_check_rax();
+                    self.asm.mov_r64_r64(R8, RAX);
+                    self.asm.pop_r64(RAX);
+                    self.asm.emit_arena_bounds_check(8);
+                    self.asm.emit(&[0x4C, 0x89, 0x00]); // mov qword ptr [rax], r8
+                }
+                IrStmt::OutF64 { val, .. } => {
+                    self.emit_expr(scope, val)?;
+                    self.asm.mov_r64_r64(RDI, RAX);
+                    self.asm.call("__rt_print_f64");
                 }
                 IrStmt::SealExit { code, .. } => {
                     self.emit_expr(scope, code)?;

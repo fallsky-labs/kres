@@ -194,7 +194,7 @@ fn main() {
     }
 
     if positional.len() != 2 {
-        eprintln!("Usage: kresc [--json] [--target x64|rust] <input.kres> <output>");
+        eprintln!("Usage: kresc [--json] [--target x64|arm64|rust] <input.kres> <output>");
         eprintln!("       kresc --manifest <input.kres>");
         eprintln!("       kresc test <input.kres>");
         eprintln!("       kresc fmt [--check] <input.kres>...");
@@ -257,6 +257,59 @@ fn main() {
                 );
             }
         }
+        "arm64" => {
+            let ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    if json_mode {
+                        println!("{}", kres_lang::format_compile_error_json(&e));
+                    } else {
+                        eprintln!("compile error: {e:?}");
+                    }
+                    process::exit(1);
+                }
+            };
+            let manifest = kres_lang::manifest_from_ir(&ir);
+            let artifact = match kres_lang::emit_arm64::emit_arm64_elf64(&ir) {
+                Ok(a) => a,
+                Err(e) => {
+                    if json_mode {
+                        println!("{}", kres_lang::format_compile_error_json(&e));
+                    } else {
+                        eprintln!("compile error: {e:?}");
+                    }
+                    process::exit(1);
+                }
+            };
+            fs::write(out_path, &artifact.elf).unwrap_or_else(|e| {
+                eprintln!("failed to write `{out_path}`: {e}");
+                process::exit(1);
+            });
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(out_path, fs::Permissions::from_mode(0o755)).unwrap_or_else(
+                    |e| {
+                        eprintln!("failed to chmod `{out_path}`: {e}");
+                        process::exit(1);
+                    },
+                );
+            }
+            if json_mode {
+                println!(
+                    "{}",
+                    kres_lang::format_compile_ok_json(out_path, artifact.elf.len(), &manifest)
+                );
+            } else {
+                eprintln!(
+                    "emitted {} bytes (arm64) -> {out_path} (fns: {}, max_call_depth: {}, max_stack: {} bytes)",
+                    artifact.elf.len(),
+                    artifact.stats.fn_count,
+                    artifact.stats.max_call_depth,
+                    artifact.stats.max_stack_bytes,
+                );
+            }
+        }
         "rust" => {
             let ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
                 Ok(ir) => ir,
@@ -296,7 +349,7 @@ fn main() {
             }
         }
         other => {
-            eprintln!("unknown target `{other}`; expected `x64` or `rust`");
+            eprintln!("unknown target `{other}`; expected `x64`, `arm64`, or `rust`");
             process::exit(2);
         }
     }

@@ -30,6 +30,7 @@ pub enum TokenKind {
     Ge,
     Newline,
     Int(u64),
+    Float(u64), // IEEE-754 f64 bit pattern (`to_bits()`)
     Str(Vec<u8>),
     Ident(String),
 }
@@ -208,20 +209,54 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                 let raw = std::str::from_utf8(&bytes[start..i])
                     .expect("ascii digits")
                     .replace('_', "");
-                let val = if let Some(bin) = raw.strip_prefix("0b") {
-                    u64::from_str_radix(bin, 2)
-                } else if let Some(oct) = raw.strip_prefix("0o") {
-                    u64::from_str_radix(oct, 8)
-                } else if let Some(hex) = raw.strip_prefix("0x") {
-                    u64::from_str_radix(hex, 16)
+                let is_radix = raw.starts_with("0b")
+                    || raw.starts_with("0o")
+                    || raw.starts_with("0x");
+                if !is_radix
+                    && i + 1 < bytes.len()
+                    && bytes[i] == b'.'
+                    && bytes[i + 1].is_ascii_digit()
+                {
+                    // Decimal float literal: `digits '.' digits`
+                    // Only consumed when `.` is immediately followed by an ASCII digit
+                    // so `ptr.field` and `Enum.Variant` stay 100% unambiguous.
+                    i += 1; // skip '.'
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    let fraw = std::str::from_utf8(&bytes[start..i])
+                        .expect("ascii float")
+                        .replace('_', "");
+                    let val: f64 = fraw.parse().map_err(|_| CompileError::Lex {
+                        line,
+                        msg: format!("invalid float literal `{fraw}`"),
+                    })?;
+                    if !val.is_finite() {
+                        return Err(CompileError::Lex {
+                            line,
+                            msg: format!("non-finite float literal `{fraw}`"),
+                        });
+                    }
+                    out.push(Token {
+                        kind: TokenKind::Float(val.to_bits()),
+                        line,
+                    });
                 } else {
-                    raw.parse::<u64>()
+                    let val = if let Some(bin) = raw.strip_prefix("0b") {
+                        u64::from_str_radix(bin, 2)
+                    } else if let Some(oct) = raw.strip_prefix("0o") {
+                        u64::from_str_radix(oct, 8)
+                    } else if let Some(hex) = raw.strip_prefix("0x") {
+                        u64::from_str_radix(hex, 16)
+                    } else {
+                        raw.parse::<u64>()
+                    }
+                    .map_err(|_| CompileError::Lex {
+                        line,
+                        msg: format!("invalid integer literal `{raw}`"),
+                    })?;
+                    out.push(Token { kind: TokenKind::Int(val), line });
                 }
-                .map_err(|_| CompileError::Lex {
-                    line,
-                    msg: format!("invalid integer literal `{raw}`"),
-                })?;
-                out.push(Token { kind: TokenKind::Int(val), line });
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
