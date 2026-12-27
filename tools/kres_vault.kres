@@ -575,11 +575,13 @@ def-fn read-nonce ring 2 from ctx in arena : Arena via fs : Fs via s : Stdout vi
 def-fn alloc-data-slab ring 2 from ctx in arena : Arena via s : Stdout via p : Process {
     // 3.5 MiB single in-place payload slab (graceful backpressure via try-alloc-slab)
     try-alloc-slab in arena of 3670016 to opt_db
+    set-val of 0 to db
     if no opt_db {
         out-write of "kres-vault: error: arena exhausted\n" via s
         seal-exit of 1 via p
+    } else {
+        set-val of opt_db to db
     }
-    set-val of (opt_db + 0) to db
     store-u64 in arena from (ctx + 136) of db
     store-u64 in arena from (ctx + 144) of 3670016
 }

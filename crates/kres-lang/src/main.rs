@@ -6,16 +6,70 @@ use std::process;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let (target, in_path, out_path) = match args.as_slice() {
-        [_, in_p, out_p] => ("x64", in_p.as_str(), out_p.as_str()),
-        [_, flag, tgt, in_p, out_p] if flag == "--target" => {
-            (tgt.as_str(), in_p.as_str(), out_p.as_str())
+    let mut json_mode = false;
+    let mut manifest_mode = false;
+    let mut target = "x64";
+    let mut positional: Vec<&str> = Vec::new();
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--manifest" => {
+                manifest_mode = true;
+                i += 1;
+            }
+            "--target" => {
+                if i + 1 >= args.len() {
+                    eprintln!("missing value for --target");
+                    process::exit(2);
+                }
+                target = args[i + 1].as_str();
+                i += 2;
+            }
+            s => {
+                positional.push(s);
+                i += 1;
+            }
         }
-        _ => {
-            eprintln!("Usage: kresc [--target x64|rust] <input.kres> <output>");
+    }
+
+    if manifest_mode {
+        if positional.len() != 1 {
+            eprintln!("Usage: kresc --manifest <input.kres>");
             process::exit(2);
         }
-    };
+        let in_path = positional[0];
+        let src = fs::read_to_string(in_path).unwrap_or_else(|e| {
+            eprintln!("failed to read `{in_path}`: {e}");
+            process::exit(1);
+        });
+        match kres_lang::build_manifest(&src) {
+            Ok(m) => {
+                println!("{}", kres_lang::manifest_to_json(&m));
+            }
+            Err(e) => {
+                if json_mode {
+                    println!("{}", kres_lang::format_compile_error_json(&e));
+                } else {
+                    eprintln!("compile error: {e:?}");
+                }
+                process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if positional.len() != 2 {
+        eprintln!("Usage: kresc [--json] [--target x64|rust] <input.kres> <output>");
+        eprintln!("       kresc --manifest <input.kres>");
+        process::exit(2);
+    }
+    let in_path = positional[0];
+    let out_path = positional[1];
 
     let src = fs::read_to_string(in_path).unwrap_or_else(|e| {
         eprintln!("failed to read `{in_path}`: {e}");
@@ -24,10 +78,29 @@ fn main() {
 
     match target {
         "x64" => {
-            let artifact = kres_lang::compile_with_stats(&src).unwrap_or_else(|e| {
-                eprintln!("compile error: {e:?}");
-                process::exit(1);
-            });
+            let ir = match kres_lang::compile_to_ir(&src) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    if json_mode {
+                        println!("{}", kres_lang::format_compile_error_json(&e));
+                    } else {
+                        eprintln!("compile error: {e:?}");
+                    }
+                    process::exit(1);
+                }
+            };
+            let manifest = kres_lang::manifest_from_ir(&ir);
+            let artifact = match kres_lang::emit_x64::emit_elf64(&ir) {
+                Ok(a) => a,
+                Err(e) => {
+                    if json_mode {
+                        println!("{}", kres_lang::format_compile_error_json(&e));
+                    } else {
+                        eprintln!("compile error: {e:?}");
+                    }
+                    process::exit(1);
+                }
+            };
             fs::write(out_path, &artifact.elf).unwrap_or_else(|e| {
                 eprintln!("failed to write `{out_path}`: {e}");
                 process::exit(1);
@@ -42,26 +115,58 @@ fn main() {
                     },
                 );
             }
-            eprintln!(
-                "emitted {} bytes -> {out_path} (fns: {}, max_call_depth: {}, max_stack: {} bytes)",
-                artifact.elf.len(),
-                artifact.stats.fn_count,
-                artifact.stats.max_call_depth,
-                artifact.stats.max_stack_bytes,
-            );
+            if json_mode {
+                println!(
+                    "{}",
+                    kres_lang::format_compile_ok_json(out_path, artifact.elf.len(), &manifest)
+                );
+            } else {
+                eprintln!(
+                    "emitted {} bytes -> {out_path} (fns: {}, max_call_depth: {}, max_stack: {} bytes)",
+                    artifact.elf.len(),
+                    artifact.stats.fn_count,
+                    artifact.stats.max_call_depth,
+                    artifact.stats.max_stack_bytes,
+                );
+            }
         }
         "rust" => {
-            let rs = kres_lang::compile_to_rust_standalone("kres_entry", &src).unwrap_or_else(
-                |e| {
-                    eprintln!("compile error: {e:?}");
+            let ir = match kres_lang::compile_to_ir(&src) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    if json_mode {
+                        println!("{}", kres_lang::format_compile_error_json(&e));
+                    } else {
+                        eprintln!("compile error: {e:?}");
+                    }
                     process::exit(1);
-                },
-            );
+                }
+            };
+            let manifest = kres_lang::manifest_from_ir(&ir);
+            let rs = match kres_lang::emit_rust::emit_rust_with_runtime("kres_entry", &ir) {
+                Ok(rs) => rs,
+                Err(e) => {
+                    if json_mode {
+                        println!("{}", kres_lang::format_compile_error_json(&e));
+                    } else {
+                        eprintln!("compile error: {e:?}");
+                    }
+                    process::exit(1);
+                }
+            };
+            let byte_len = rs.len();
             fs::write(out_path, rs).unwrap_or_else(|e| {
                 eprintln!("failed to write `{out_path}`: {e}");
                 process::exit(1);
             });
-            eprintln!("emitted Rust source -> {out_path}");
+            if json_mode {
+                println!(
+                    "{}",
+                    kres_lang::format_compile_ok_json(out_path, byte_len, &manifest)
+                );
+            } else {
+                eprintln!("emitted Rust source -> {out_path}");
+            }
         }
         other => {
             eprintln!("unknown target `{other}`; expected `x64` or `rust`");

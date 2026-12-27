@@ -117,9 +117,11 @@ cap fuel   : Fuel
 // Reserved Target .bss Slots:
 //   0..4095    program variables
 //   4096       INIT_RSP_SLOT  (0x608000)
-//   4097       SCR_GEN        (0x608008)
-//   4098       SCR_FROM       (0x608010)
-//   4099       SCR_AGAINST    (0x608018)
+//   4097       FB_BASE_SLOT   (0x608008)
+//   4098       FB_END_SLOT    (0x608010)
+//   4100       SCR_GEN        (0x608020)
+//   4101       SCR_FROM       (0x608028)
+//   4102       SCR_AGAINST    (0x608030)
 //
 // Reserved Label IDs:
 //   0  __rt_print_u64
@@ -1024,6 +1026,17 @@ def-fn kw-eq from ctx against kw_idx in arena : Arena f : Fuel to eq {
     }
 }
 
+def-fn ext-kw-eq from ctx against kw_idx in arena : Arena f : Fuel to eq {
+    load-u64 in arena of (ctx + 24) to tk
+    set-val of 0 to eq
+    if tk == 2 {
+        load-u64 in arena of (ctx + 40) to tb
+        load-u64 in arena of (ctx + 1488) to ekb
+        load-u64 in arena of (ekb + (kw_idx * 8)) to kw_ptr
+        str-eq from tb against kw_ptr in arena f to eq
+    }
+}
+
 def-fn sym-find from ctx against name_ptr in arena : Arena f : Fuel to idx {
     load-u64 in arena of (ctx + 88) to sb
     load-u64 in arena of (ctx + 96) to sc
@@ -1787,7 +1800,7 @@ def-fn cap-ring-of-tok from ctx in arena : Arena f : Fuel to r {
     if is_ppa == 1 { set-val of 1 to r }
     kw-eq from ctx against 54 in arena f to is_fp
     if is_fp == 1 { set-val of 1 to r }
-    // Ring 2: Fs (47), Args (48), Stdout (49), Process (50), BlockStore (56), Logger (57), Controller (58)
+    // Ring 2: Fs (47), Args (48), Stdout (49), Process (50), BlockStore (56), Logger (57), Controller (58), Clock (ext 0)
     kw-eq from ctx against 47 in arena f to is_fs
     if is_fs == 1 { set-val of 2 to r }
     kw-eq from ctx against 48 in arena f to is_args
@@ -1802,6 +1815,8 @@ def-fn cap-ring-of-tok from ctx in arena : Arena f : Fuel to r {
     if is_log == 1 { set-val of 2 to r }
     kw-eq from ctx against 58 in arena f to is_ctl
     if is_ctl == 1 { set-val of 2 to r }
+    ext-kw-eq from ctx against 0 in arena f to is_clk
+    if is_clk == 1 { set-val of 2 to r }
     // Ring 3: Net (51), Transport (55)
     kw-eq from ctx against 51 in arena f to is_net
     if is_net == 1 { set-val of 3 to r }
@@ -2102,6 +2117,17 @@ def-fn loop-is-leaf-kw from ctx in arena : Arena f : Fuel to kind {
     if kind == 0 { kw-eq from ctx against 38 in arena f to f38; if f38 == 1 { set-val of 9 to kind } }
     if kind == 0 { kw-eq from ctx against 42 in arena f to f42; if f42 == 1 { set-val of 9 to kind } }
     if kind == 0 { kw-eq from ctx against 44 in arena f to f44; if f44 == 1 { set-val of 9 to kind } }
+    if kind == 0 {
+        set-val of 1 to ek
+        looping f of 12 {
+            ext-kw-eq from ctx against ek in arena f to fek
+            if fek == 1 {
+                set-val of 9 to kind
+                break
+            }
+            add-val !ek of 1
+        }
+    }
 }
 
 def-fn scan-leaf-loop from ctx in arena : Arena f : Fuel {
@@ -2444,9 +2470,455 @@ def-fn emit-open-path from ctx in arena : Arena f : Fuel {
         load-u64 in arena of (ctx + 280) to roff
         emit-mov-ro from ctx against ((6 * 16777216) + roff) in arena
     } else {
-        emit-load-slot from ctx against ((0 * 65536) + 4097) in arena
+        emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
         emit-cstr-chk from ctx in arena f
         emit-mov-rr from ctx against ((6 * 256) + 0) in arena
+    }
+}
+
+def-fn emit-ext-verb from ctx in arena : Arena f : Fuel to done {
+    load-u64 in arena of (ctx + 248) to acc_b
+    load-u64 in arena of (ctx + 1496) to acc2_b
+    load-u64 in arena of (ctx + 256) to dat_b
+    load-u64 in arena of (ctx + 264) to verb_b
+    load-u64 in arena of (ctx + 1488) to ekb
+    set-val of 0 to done
+
+    // ext 1: env-copy of "VAR"|ptr in arena via args to opt_ptr
+    if done == 0 {
+        load-u64 in arena of (ekb + (1 * 8)) to kp
+        str-eq from verb_b against kp in arena f to eq
+        if eq == 1 {
+            new-lbl from ctx in arena to klen_l
+            new-lbl from ctx in arena to klen_d
+            new-lbl from ctx in arena to enext_l
+            new-lbl from ctx in arena to ecmp_l
+            new-lbl from ctx in arena to eeq_l
+            new-lbl from ctx in arena to vscan_l
+            new-lbl from ctx in arena to vdone_l
+            new-lbl from ctx in arena to miss_l
+            new-lbl from ctx in arena to end_l
+
+            load-u64 in arena of (ctx + 296) to hs
+            if hs == 1 {
+                load-u64 in arena of (ctx + 280) to roff
+                load-u64 in arena of (ctx + 288) to rlen
+                emit-mov-ro from ctx against ((8 * 16777216) + roff) in arena
+                store-u64 in arena from (ctx + 896) of 9; emit-mov-imm from ctx against rlen in arena
+            } else {
+                emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
+                emit-cstr-chk from ctx in arena f
+                emit-mov-rr from ctx against ((8 * 256) + 0) in arena
+                emit-xor-rr from ctx against ((9 * 256) + 9) in arena
+                def-lbl from ctx against klen_l in arena
+                emit-u8 from ctx against 0x43 in arena; emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0xB6 in arena; emit-u8 from ctx against 0x04 in arena; emit-u8 from ctx against 0x08 in arena
+                emit-u8 from ctx against 0x84 in arena; emit-u8 from ctx against 0xC0 in arena
+                emit-jcc from ctx against ((0x84 * 65536) + klen_d) in arena
+                emit-u8 from ctx against 0x49 in arena; emit-u8 from ctx against 0xFF in arena; emit-u8 from ctx against 0xC1 in arena
+                emit-jmp from ctx against klen_l in arena
+                def-lbl from ctx against klen_d in arena
+            }
+            // r10 = envp = rsp0 + (argc + 2) * 8
+            emit-load-slot from ctx against ((10 * 65536) + 4096) in arena
+            emit-u8 from ctx against 0x49 in arena; emit-u8 from ctx against 0x8B in arena; emit-u8 from ctx against 0x0A in arena
+            emit-u8 from ctx against 0x4D in arena; emit-u8 from ctx against 0x8D in arena; emit-u8 from ctx against 0x54 in arena; emit-u8 from ctx against 0xCA in arena; emit-u8 from ctx against 0x10 in arena
+
+            def-lbl from ctx against enext_l in arena
+            emit-u8 from ctx against 0x49 in arena; emit-u8 from ctx against 0x8B in arena; emit-u8 from ctx against 0x32 in arena
+            emit-test-rr from ctx against ((6 * 256) + 6) in arena
+            emit-jcc from ctx against ((0x84 * 65536) + miss_l) in arena
+            emit-add-r-i8 from ctx against ((10 * 256) + 8) in arena
+            emit-xor-rr from ctx against ((1 * 256) + 1) in arena
+
+            def-lbl from ctx against ecmp_l in arena
+            emit-cmp-rr from ctx against ((1 * 256) + 9) in arena
+            emit-jcc from ctx against ((0x84 * 65536) + eeq_l) in arena
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0xB6 in arena; emit-u8 from ctx against 0x04 in arena; emit-u8 from ctx against 0x0E in arena
+            emit-u8 from ctx against 0x84 in arena; emit-u8 from ctx against 0xC0 in arena
+            emit-jcc from ctx against ((0x84 * 65536) + enext_l) in arena
+            emit-u8 from ctx against 0x41 in arena; emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0xB6 in arena; emit-u8 from ctx against 0x14 in arena; emit-u8 from ctx against 0x08 in arena
+            emit-u8 from ctx against 0x38 in arena; emit-u8 from ctx against 0xD0 in arena
+            emit-jcc from ctx against ((0x85 * 65536) + enext_l) in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0xFF in arena; emit-u8 from ctx against 0xC1 in arena
+            emit-jmp from ctx against ecmp_l in arena
+
+            def-lbl from ctx against eeq_l in arena
+            emit-u8 from ctx against 0x80 in arena; emit-u8 from ctx against 0x3C in arena; emit-u8 from ctx against 0x0E in arena; emit-u8 from ctx against 61 in arena
+            emit-jcc from ctx against ((0x85 * 65536) + enext_l) in arena
+
+            // Advance rsi past '='
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x8D in arena; emit-u8 from ctx against 0x74 in arena; emit-u8 from ctx against 0x0E in arena; emit-u8 from ctx against 0x01 in arena
+            emit-xor-rr from ctx against ((1 * 256) + 1) in arena
+            def-lbl from ctx against vscan_l in arena
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0xB6 in arena; emit-u8 from ctx against 0x04 in arena; emit-u8 from ctx against 0x0E in arena
+            emit-u8 from ctx against 0x84 in arena; emit-u8 from ctx against 0xC0 in arena
+            emit-jcc from ctx against ((0x84 * 65536) + vdone_l) in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0xFF in arena; emit-u8 from ctx against 0xC1 in arena
+            emit-jmp from ctx against vscan_l in arena
+            def-lbl from ctx against vdone_l in arena
+
+            // Arena ceiling check -> trap 3 (__trap_arena = 103)
+            emit-mov-rr from ctx against ((0 * 256) + 13) in arena
+            emit-add-r-r from ctx against ((0 * 256) + 1) in arena
+            emit-jcc from ctx against ((0x82 * 65536) + 3) in arena
+            emit-add-r-i8 from ctx against ((0 * 256) + 1) in arena
+            emit-jcc from ctx against ((0x82 * 65536) + 3) in arena
+            emit-cmp-rr from ctx against ((0 * 256) + 14) in arena
+            emit-jcc from ctx against ((0x87 * 65536) + 3) in arena
+            emit-mov-rr from ctx against ((7 * 256) + 13) in arena
+            emit-mov-rr from ctx against ((8 * 256) + 7) in arena
+            emit-mov-rr from ctx against ((13 * 256) + 0) in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0xFF in arena; emit-u8 from ctx against 0xC1 in arena
+            emit-u8 from ctx against 0xFC in arena
+            emit-u8 from ctx against 0xF3 in arena
+            emit-u8 from ctx against 0xA4 in arena
+
+            sym-intern-opt from ctx against dat_b in arena f to vs
+            sym-pres from ctx against dat_b in arena f to ps
+            emit-store-slot from ctx against ((vs * 256) + 8) in arena
+            store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 1 in arena
+            emit-store-slot from ctx against ((ps * 256) + 0) in arena
+            emit-jmp from ctx against end_l in arena
+            def-lbl from ctx against miss_l in arena
+            emit-xor-rr from ctx against ((0 * 256) + 0) in arena
+            emit-store-slot from ctx against ((vs * 256) + 0) in arena
+            emit-store-slot from ctx against ((ps * 256) + 0) in arena
+            def-lbl from ctx against end_l in arena
+            set-val of 1 to done
+        }
+    }
+
+    // ext 2: sock-unix-connect of path via net to sock
+    if done == 0 {
+        load-u64 in arena of (ekb + (2 * 8)) to kp
+        str-eq from verb_b against kp in arena f to eq
+        if eq == 1 {
+            new-lbl from ctx in arena to ulen_l
+            new-lbl from ctx in arena to udone_l
+            load-u64 in arena of (ctx + 296) to hs
+            if hs == 1 {
+                load-u64 in arena of (ctx + 280) to roff
+                load-u64 in arena of (ctx + 288) to rlen
+                if rlen == 0 or rlen >= 108 {
+                    emit-jmp from ctx against 4 in arena
+                }
+                emit-mov-ro from ctx against ((8 * 16777216) + roff) in arena
+                store-u64 in arena from (ctx + 896) of 9; emit-mov-imm from ctx against rlen in arena
+            } else {
+                emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
+                emit-cstr-chk from ctx in arena f
+                emit-mov-rr from ctx against ((8 * 256) + 0) in arena
+                emit-xor-rr from ctx against ((9 * 256) + 9) in arena
+                def-lbl from ctx against ulen_l in arena
+                emit-u8 from ctx against 0x43 in arena; emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0xB6 in arena; emit-u8 from ctx against 0x04 in arena; emit-u8 from ctx against 0x08 in arena
+                emit-u8 from ctx against 0x84 in arena; emit-u8 from ctx against 0xC0 in arena
+                emit-jcc from ctx against ((0x84 * 65536) + udone_l) in arena
+                emit-u8 from ctx against 0x49 in arena; emit-u8 from ctx against 0xFF in arena; emit-u8 from ctx against 0xC1 in arena
+                store-u64 in arena from (ctx + 896) of 9; emit-cmp-r-imm from ctx against 108 in arena
+                emit-jcc from ctx against ((0x83 * 65536) + 4) in arena
+                emit-jmp from ctx against ulen_l in arena
+                def-lbl from ctx against udone_l in arena
+                emit-test-rr from ctx against ((9 * 256) + 9) in arena
+                emit-jcc from ctx against ((0x84 * 65536) + 4) in arena
+            }
+            // sub rsp, 128; zero; set AF_UNIX=1; copy path
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x81 in arena; emit-u8 from ctx against 0xEC in arena; emit-u32 from ctx against 128 in arena
+            emit-mov-rr from ctx against ((7 * 256) + 4) in arena
+            emit-xor-rr from ctx against ((0 * 256) + 0) in arena
+            store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against 16 in arena
+            emit-u8 from ctx against 0xFC in arena; emit-u8 from ctx against 0xF3 in arena; emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0xAB in arena
+            emit-u8 from ctx against 0x66 in arena; emit-u8 from ctx against 0xC7 in arena; emit-u8 from ctx against 0x04 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x01 in arena; emit-u8 from ctx against 0x00 in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x8D in arena; emit-u8 from ctx against 0x7C in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x02 in arena
+            emit-mov-rr from ctx against ((6 * 256) + 8) in arena
+            emit-mov-rr from ctx against ((1 * 256) + 9) in arena
+            emit-u8 from ctx against 0xFC in arena; emit-u8 from ctx against 0xF3 in arena; emit-u8 from ctx against 0xA4 in arena
+            // socket(AF_UNIX=1, SOCK_STREAM=1, 0)
+            store-u64 in arena from (ctx + 896) of 7; emit-mov-imm from ctx against 1 in arena
+            store-u64 in arena from (ctx + 896) of 6; emit-mov-imm from ctx against 1 in arena
+            emit-xor-rr from ctx against ((2 * 256) + 2) in arena
+            store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 41 in arena
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0x05 in arena
+            emit-test-rr from ctx against ((0 * 256) + 0) in arena
+            emit-jcc from ctx against ((0x88 * 65536) + 5) in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x89 in arena; emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x70 in arena
+            // connect(fd, rsp, r9+3)
+            emit-mov-rr from ctx against ((7 * 256) + 0) in arena
+            emit-mov-rr from ctx against ((6 * 256) + 4) in arena
+            emit-u8 from ctx against 0x49 in arena; emit-u8 from ctx against 0x8D in arena; emit-u8 from ctx against 0x51 in arena; emit-u8 from ctx against 0x03 in arena
+            store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 42 in arena
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0x05 in arena
+            emit-test-rr from ctx against ((0 * 256) + 0) in arena
+            emit-jcc from ctx against ((0x88 * 65536) + 5) in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x8B in arena; emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x70 in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x81 in arena; emit-u8 from ctx against 0xC4 in arena; emit-u32 from ctx against 128 in arena
+            sym-intern from ctx against dat_b in arena f to ds
+            emit-store-slot from ctx against ((ds * 256) + 0) in arena
+            set-val of 1 to done
+        }
+    }
+
+    // ext 3: memfd-create of "name"|ptr via fs to fd
+    if done == 0 {
+        load-u64 in arena of (ekb + (3 * 8)) to kp
+        str-eq from verb_b against kp in arena f to eq
+        if eq == 1 {
+            load-u64 in arena of (ctx + 296) to hs
+            if hs == 1 {
+                load-u64 in arena of (ctx + 280) to roff
+                emit-mov-ro from ctx against ((7 * 16777216) + roff) in arena
+            } else {
+                emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
+                emit-cstr-chk from ctx in arena f
+                emit-mov-rr from ctx against ((7 * 256) + 0) in arena
+            }
+            emit-xor-rr from ctx against ((6 * 256) + 6) in arena
+            store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 319 in arena
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0x05 in arena
+            emit-test-rr from ctx against ((0 * 256) + 0) in arena
+            emit-jcc from ctx against ((0x88 * 65536) + 5) in arena
+            sym-intern from ctx against dat_b in arena f to ds
+            emit-store-slot from ctx against ((ds * 256) + 0) in arena
+            set-val of 1 to done
+        }
+    }
+
+    // ext 4: ftruncate-fd !fd of size via fs
+    if done == 0 {
+        load-u64 in arena of (ekb + (4 * 8)) to kp
+        str-eq from verb_b against kp in arena f to eq
+        if eq == 1 {
+            sym-find from ctx against acc_b in arena f to sidx
+            if sidx == 0xFFFFFFFF { abort }
+            load-u64 in arena of (ctx + 88) to sb2
+            load-u64 in arena of (sb2 + (sidx * 64) + 8) to fds
+            emit-load-slot from ctx against ((6 * 65536) + 4100) in arena
+            emit-load-slot from ctx against ((7 * 65536) + fds) in arena
+            store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 77 in arena
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0x05 in arena
+            emit-test-rr from ctx against ((0 * 256) + 0) in arena
+            emit-jcc from ctx against ((0x88 * 65536) + 5) in arena
+            set-val of 1 to done
+        }
+    }
+
+    // ext 5: mmap-fd !fd of size via fs to ptr
+    if done == 0 {
+        load-u64 in arena of (ekb + (5 * 8)) to kp
+        str-eq from verb_b against kp in arena f to eq
+        if eq == 1 {
+            sym-find from ctx against acc_b in arena f to sidx
+            if sidx == 0xFFFFFFFF { abort }
+            load-u64 in arena of (ctx + 88) to sb2
+            load-u64 in arena of (sb2 + (sidx * 64) + 8) to fds
+            emit-load-slot from ctx against ((6 * 65536) + 4100) in arena
+            emit-u8 from ctx against 0x56 in arena // push rsi
+            emit-xor-rr from ctx against ((7 * 256) + 7) in arena
+            store-u64 in arena from (ctx + 896) of 2; emit-mov-imm from ctx against 3 in arena
+            store-u64 in arena from (ctx + 896) of 10; emit-mov-imm from ctx against 1 in arena
+            emit-load-slot from ctx against ((8 * 65536) + fds) in arena
+            emit-xor-rr from ctx against ((9 * 256) + 9) in arena
+            store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 9 in arena
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0x05 in arena
+            emit-u8 from ctx against 0x59 in arena // pop rcx
+            emit-test-rr from ctx against ((0 * 256) + 0) in arena
+            emit-jcc from ctx against ((0x88 * 65536) + 5) in arena
+            emit-mov-rr from ctx against ((2 * 256) + 0) in arena
+            emit-add-r-r from ctx against ((2 * 256) + 1) in arena
+            emit-jcc from ctx against ((0x82 * 65536) + 4) in arena
+            emit-store-slot from ctx against ((4097 * 256) + 0) in arena // FB_BASE_SLOT
+            emit-store-slot from ctx against ((4098 * 256) + 2) in arena // FB_END_SLOT
+            sym-intern from ctx against dat_b in arena f to ds
+            emit-store-slot from ctx against ((ds * 256) + 0) in arena
+            set-val of 1 to done
+        }
+    }
+
+    // ext 6: munmap-mem of|from ptr against size via fs
+    if done == 0 {
+        load-u64 in arena of (ekb + (6 * 8)) to kp
+        str-eq from verb_b against kp in arena f to eq
+        if eq == 1 {
+            load-u64 in arena of (ctx + 304) to hg
+            if hg == 1 {
+                emit-load-slot from ctx against ((7 * 65536) + 4100) in arena
+            } else {
+                emit-load-slot from ctx against ((7 * 65536) + 4101) in arena
+            }
+            emit-load-slot from ctx against ((6 * 65536) + 4102) in arena
+            store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 11 in arena
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0x05 in arena
+            emit-test-rr from ctx against ((0 * 256) + 0) in arena
+            emit-jcc from ctx against ((0x88 * 65536) + 5) in arena
+            emit-xor-rr from ctx against ((0 * 256) + 0) in arena
+            emit-store-slot from ctx against ((4097 * 256) + 0) in arena // FB_BASE_SLOT
+            emit-store-slot from ctx against ((4098 * 256) + 0) in arena // FB_END_SLOT
+            set-val of 1 to done
+        }
+    }
+
+    // ext 7: fb-store-u32 of|from ptr against val
+    if done == 0 {
+        load-u64 in arena of (ekb + (7 * 8)) to kp
+        str-eq from verb_b against kp in arena f to eq
+        if eq == 1 {
+            load-u64 in arena of (ctx + 304) to hg
+            if hg == 1 {
+                emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
+            } else {
+                emit-load-slot from ctx against ((0 * 65536) + 4101) in arena
+            }
+            emit-load-slot from ctx against ((8 * 65536) + 4102) in arena
+            // Check [rax, rax+4) inside [FB_BASE_SLOT, FB_END_SLOT) -> trap 4 (104)
+            emit-load-slot from ctx against ((1 * 65536) + 4097) in arena
+            emit-cmp-rr from ctx against ((0 * 256) + 1) in arena
+            emit-jcc from ctx against ((0x82 * 65536) + 4) in arena
+            emit-mov-rr from ctx against ((2 * 256) + 0) in arena
+            emit-add-r-i8 from ctx against ((2 * 256) + 4) in arena
+            emit-jcc from ctx against ((0x82 * 65536) + 4) in arena
+            emit-load-slot from ctx against ((1 * 65536) + 4098) in arena
+            emit-cmp-rr from ctx against ((2 * 256) + 1) in arena
+            emit-jcc from ctx against ((0x87 * 65536) + 4) in arena
+            emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x89 in arena; emit-u8 from ctx against 0x00 in arena
+            set-val of 1 to done
+        }
+    }
+
+    // ext 8: sock-send-fd !sock !fd in arena of|from buf against len via net
+    if done == 0 {
+        load-u64 in arena of (ekb + (8 * 8)) to kp
+        str-eq from verb_b against kp in arena f to eq
+        if eq == 1 {
+            sym-find from ctx against acc_b in arena f to sidx1
+            if sidx1 == 0xFFFFFFFF { abort }
+            sym-find from ctx against acc2_b in arena f to sidx2
+            if sidx2 == 0xFFFFFFFF { abort }
+            load-u64 in arena of (ctx + 88) to sb2
+            load-u64 in arena of (sb2 + (sidx1 * 64) + 8) to socks
+            load-u64 in arena of (sb2 + (sidx2 * 64) + 8) to fds
+            load-u64 in arena of (ctx + 304) to hg
+            if hg == 1 {
+                emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
+            } else {
+                emit-load-slot from ctx against ((0 * 65536) + 4101) in arena
+            }
+            emit-load-slot from ctx against ((1 * 65536) + 4102) in arena
+            emit-range-chk from ctx in arena
+            emit-mov-rr from ctx against ((8 * 256) + 0) in arena
+            emit-mov-rr from ctx against ((9 * 256) + 1) in arena
+            // sub rsp, 112; zero
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x83 in arena; emit-u8 from ctx against 0xEC in arena; emit-u8 from ctx against 0x70 in arena
+            emit-mov-rr from ctx against ((7 * 256) + 4) in arena
+            emit-xor-rr from ctx against ((0 * 256) + 0) in arena
+            store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against 14 in arena
+            emit-u8 from ctx against 0xFC in arena; emit-u8 from ctx against 0xF3 in arena; emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0xAB in arena
+            // iovec
+            emit-u8 from ctx against 0x4C in arena; emit-u8 from ctx against 0x89 in arena; emit-u8 from ctx against 0x04 in arena; emit-u8 from ctx against 0x24 in arena
+            emit-u8 from ctx against 0x4C in arena; emit-u8 from ctx against 0x89 in arena; emit-u8 from ctx against 0x4C in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x08 in arena
+            // cmsghdr
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0xC7 in arena; emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x10 in arena; emit-u32 from ctx against 20 in arena
+            emit-u8 from ctx against 0xC7 in arena; emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x18 in arena; emit-u32 from ctx against 1 in arena
+            emit-u8 from ctx against 0xC7 in arena; emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x1C in arena; emit-u32 from ctx against 1 in arena
+            emit-load-slot from ctx against ((0 * 65536) + fds) in arena
+            emit-u8 from ctx against 0x89 in arena; emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x20 in arena
+            // msghdr
+            emit-mov-rr from ctx against ((0 * 256) + 4) in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x89 in arena; emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x38 in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0xC7 in arena; emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x40 in arena; emit-u32 from ctx against 1 in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x8D in arena; emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x10 in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x89 in arena; emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x48 in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0xC7 in arena; emit-u8 from ctx against 0x44 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x50 in arena; emit-u32 from ctx against 24 in arena
+            // sendmsg(sock, &msghdr, 0)
+            emit-load-slot from ctx against ((7 * 65536) + socks) in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x8D in arena; emit-u8 from ctx against 0x74 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x28 in arena
+            emit-xor-rr from ctx against ((2 * 256) + 2) in arena
+            store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 46 in arena
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0x05 in arena
+            emit-test-rr from ctx against ((0 * 256) + 0) in arena
+            emit-jcc from ctx against ((0x88 * 65536) + 5) in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x83 in arena; emit-u8 from ctx against 0xC4 in arena; emit-u8 from ctx against 0x70 in arena
+            set-val of 1 to done
+        }
+    }
+
+    // ext 9: clock-ns via clock to ns
+    if done == 0 {
+        load-u64 in arena of (ekb + (9 * 8)) to kp
+        str-eq from verb_b against kp in arena f to eq
+        if eq == 1 {
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x83 in arena; emit-u8 from ctx against 0xEC in arena; emit-u8 from ctx against 0x10 in arena
+            store-u64 in arena from (ctx + 896) of 7; emit-mov-imm from ctx against 1 in arena
+            emit-mov-rr from ctx against ((6 * 256) + 4) in arena
+            store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 228 in arena
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0x05 in arena
+            emit-test-rr from ctx against ((0 * 256) + 0) in arena
+            emit-jcc from ctx against ((0x88 * 65536) + 5) in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x8B in arena; emit-u8 from ctx against 0x14 in arena; emit-u8 from ctx against 0x24 in arena
+            emit-imul-rdx-imm from ctx against 1000000000 in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x03 in arena; emit-u8 from ctx against 0x54 in arena; emit-u8 from ctx against 0x24 in arena; emit-u8 from ctx against 0x08 in arena
+            emit-u8 from ctx against 0x48 in arena; emit-u8 from ctx against 0x83 in arena; emit-u8 from ctx against 0xC4 in arena; emit-u8 from ctx against 0x10 in arena
+            sym-intern from ctx against dat_b in arena f to ds
+            emit-store-slot from ctx against ((ds * 256) + 2) in arena
+            set-val of 1 to done
+        }
+    }
+
+    // ext 10: sock-send, ext 11: sock-recv
+    if done == 0 {
+        load-u64 in arena of (ekb + (10 * 8)) to kp1
+        str-eq from verb_b against kp1 in arena f to is_sn
+        load-u64 in arena of (ekb + (11 * 8)) to kp2
+        str-eq from verb_b against kp2 in arena f to is_rc
+        if is_sn == 1 or is_rc == 1 {
+            sym-find from ctx against acc_b in arena f to sidx
+            if sidx == 0xFFFFFFFF { abort }
+            load-u64 in arena of (ctx + 88) to sb2
+            load-u64 in arena of (sb2 + (sidx * 64) + 8) to socks
+            load-u64 in arena of (ctx + 304) to hg
+            if hg == 1 {
+                emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
+            } else {
+                emit-load-slot from ctx against ((0 * 65536) + 4101) in arena
+            }
+            emit-load-slot from ctx against ((1 * 65536) + 4102) in arena
+            emit-range-chk from ctx in arena
+            emit-mov-rr from ctx against ((6 * 256) + 0) in arena
+            emit-mov-rr from ctx against ((2 * 256) + 1) in arena
+            emit-load-slot from ctx against ((7 * 65536) + socks) in arena
+            if is_rc == 1 {
+                store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 0 in arena
+            } else {
+                store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 1 in arena
+            }
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0x05 in arena
+            emit-test-rr from ctx against ((0 * 256) + 0) in arena
+            emit-jcc from ctx against ((0x88 * 65536) + 5) in arena
+            load-u64 in arena of (ctx + 336) to hd
+            if hd == 1 {
+                sym-intern from ctx against dat_b in arena f to ds
+                emit-store-slot from ctx against ((ds * 256) + 0) in arena
+            }
+            set-val of 1 to done
+        }
+    }
+
+    // ext 12: close-sock !sock via net
+    if done == 0 {
+        load-u64 in arena of (ekb + (12 * 8)) to kp
+        str-eq from verb_b against kp in arena f to eq
+        if eq == 1 {
+            sym-find from ctx against acc_b in arena f to sidx
+            if sidx == 0xFFFFFFFF { abort }
+            load-u64 in arena of (ctx + 88) to sb2
+            load-u64 in arena of (sb2 + (sidx * 64) + 8) to socks
+            emit-load-slot from ctx against ((7 * 65536) + socks) in arena
+            emit-xor-rr from ctx against ((0 * 256) + 0) in arena
+            emit-store-slot from ctx against ((socks * 256) + 0) in arena
+            store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 3 in arena
+            emit-u8 from ctx against 0x0F in arena; emit-u8 from ctx against 0x05 in arena
+            emit-test-rr from ctx against ((0 * 256) + 0) in arena
+            emit-jcc from ctx against ((0x88 * 65536) + 5) in arena
+            set-val of 1 to done
+        }
     }
 }
 
@@ -2617,6 +3089,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
     store-u64 in arena from (ctx + 312) of 0 // has_from
     store-u64 in arena from (ctx + 320) of 0 // has_against
     store-u64 in arena from (ctx + 328) of 0 // has_acc
+    store-u64 in arena from (ctx + 1504) of 0 // has_acc2
     store-u64 in arena from (ctx + 336) of 0 // has_dat
     store-u64 in arena from (ctx + 344) of 0 // has_nom
     store-u8 in arena from verb_b of 0
@@ -2629,10 +3102,17 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         if tk == 0 or tk == 1 or tk == 16 or tk == 15 { break }
 
         if tk == 10 {
-            // !target
+            // !target (or second !fd for sock-send-fd)
             next-tok from ctx in arena f
-            str-cpy from acc_b against tb in arena f
-            store-u64 in arena from (ctx + 328) of 1
+            load-u64 in arena of (ctx + 328) to ha_cur
+            if ha_cur == 0 {
+                str-cpy from acc_b against tb in arena f
+                store-u64 in arena from (ctx + 328) of 1
+            } else {
+                load-u64 in arena of (ctx + 1496) to acc2_b
+                str-cpy from acc2_b against tb in arena f
+                store-u64 in arena from (ctx + 1504) of 1
+            }
             next-tok from ctx in arena f
         } else {
             kw-eq from ctx against 18 in arena f to is_of
@@ -2654,20 +3134,20 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
                     next-tok from ctx in arena f
                 } else {
                     emit-expr from ctx in arena f
-                    emit-store-slot from ctx against ((4097 * 256) + 0) in arena
+                    emit-store-slot from ctx against ((4100 * 256) + 0) in arena
                     store-u64 in arena from (ctx + 304) of 1
                 }
             } else {
                 if is_from == 1 {
                     next-tok from ctx in arena f
                     emit-expr from ctx in arena f
-                    emit-store-slot from ctx against ((4098 * 256) + 0) in arena
+                    emit-store-slot from ctx against ((4101 * 256) + 0) in arena
                     store-u64 in arena from (ctx + 312) of 1
                 } else {
                     if is_against == 1 {
                         next-tok from ctx in arena f
                         emit-expr from ctx in arena f
-                        emit-store-slot from ctx against ((4099 * 256) + 0) in arena
+                        emit-store-slot from ctx against ((4102 * 256) + 0) in arena
                         store-u64 in arena from (ctx + 320) of 1
                     } else {
                         if is_to == 1 {
@@ -2715,6 +3195,20 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
                                         str-eq from tb against kp3 in arena f to keq3
                                         if keq3 == 1 { set-val of 1 to is_bv }
                                     }
+                                    // also check ext_kw 1..12 (Wayland/socket/clock builtins)
+                                    if is_bv == 0 {
+                                        load-u64 in arena of (ctx + 1488) to ekb_c
+                                        set-val of 1 to ek_c
+                                        looping f of 12 {
+                                            load-u64 in arena of (ekb_c + (ek_c * 8)) to ekp_c
+                                            str-eq from tb against ekp_c in arena f to ekeq_c
+                                            if ekeq_c == 1 {
+                                                set-val of 1 to is_bv
+                                                break
+                                            }
+                                            add-val !ek_c of 1
+                                        }
+                                    }
                                 }
                                 if is_bv == 1 {
                                     str-cpy from verb_b against tb in arena f
@@ -2752,7 +3246,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         load-u64 in arena of (ctx + 384 + (0 * 8)) to kp
         str-eq from verb_b against kp in arena f to eq
         if eq == 1 {
-            emit-load-slot from ctx against ((12 * 65536) + 4097) in arena
+            emit-load-slot from ctx against ((12 * 65536) + 4100) in arena
             set-val of 1 to done
         }
     }
@@ -2762,7 +3256,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         str-eq from verb_b against kp in arena f to eq
         if eq == 1 {
             sym-intern from ctx against dat_b in arena f to ds
-            emit-load-slot from ctx against ((0 * 65536) + 4097) in arena
+            emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
             emit-store-var from ctx against ((ds * 256) + 0) in arena f
             set-val of 1 to done
         }
@@ -2782,7 +3276,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
             if sidx == 0xFFFFFFFF { abort }
             load-u64 in arena of (ctx + 88) to sb2
             load-u64 in arena of (sb2 + (sidx * 64) + 8) to ts
-            emit-load-slot from ctx against ((1 * 65536) + 4097) in arena
+            emit-load-slot from ctx against ((1 * 65536) + 4100) in arena
             emit-load-var from ctx against ((0 * 65536) + ts) in arena f
             if is_add == 1 { emit-binop from ctx against 40 in arena }
             if is_sub == 1 { emit-binop from ctx against 41 in arena }
@@ -2797,7 +3291,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         load-u64 in arena of (ctx + 384 + (4 * 8)) to kp
         str-eq from verb_b against kp in arena f to eq
         if eq == 1 {
-            emit-load-slot from ctx against ((1 * 65536) + 4097) in arena
+            emit-load-slot from ctx against ((1 * 65536) + 4100) in arena
             emit-mov-rr from ctx against ((0 * 256) + 13) in arena
             emit-add-r-r from ctx against ((0 * 256) + 1) in arena
             emit-jcc from ctx against ((0x82 * 65536) + 3) in arena
@@ -2821,7 +3315,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
             sym-pres from ctx against dat_b in arena f to ps
             new-lbl from ctx in arena to fail_l
             new-lbl from ctx in arena to done_l
-            emit-load-slot from ctx against ((1 * 65536) + 4097) in arena
+            emit-load-slot from ctx against ((1 * 65536) + 4100) in arena
             emit-mov-rr from ctx against ((0 * 256) + 13) in arena
             emit-add-r-r from ctx against ((0 * 256) + 1) in arena
             emit-jcc from ctx against ((0x82 * 65536) + fail_l) in arena
@@ -2849,7 +3343,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         load-u64 in arena of (ctx + 384 + (6 * 8)) to kp3
         str-eq from verb_b against kp3 in arena f to is_l64
         if is_l8 == 1 or is_l32 == 1 or is_l64 == 1 {
-            emit-load-slot from ctx against ((0 * 65536) + 4097) in arena
+            emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
             if is_l8 == 1 {
                 emit-bounds-chk from ctx against 1 in arena
                 emit-u8 from ctx against 0x48 in arena
@@ -2882,8 +3376,8 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         load-u64 in arena of (ctx + 384 + (8 * 8)) to kp3
         str-eq from verb_b against kp3 in arena f to is_s64
         if is_s8 == 1 or is_s32 == 1 or is_s64 == 1 {
-            emit-load-slot from ctx against ((8 * 65536) + 4097) in arena // val -> r8
-            emit-load-slot from ctx against ((0 * 65536) + 4098) in arena // addr -> rax
+            emit-load-slot from ctx against ((8 * 65536) + 4100) in arena // val -> r8
+            emit-load-slot from ctx against ((0 * 65536) + 4101) in arena // addr -> rax
             if is_s8 == 1 {
                 emit-bounds-chk from ctx against 1 in arena
                 emit-u8 from ctx against 0x44 in arena
@@ -2951,7 +3445,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         if eq == 1 {
             new-lbl from ctx in arena to scan_l
             new-lbl from ctx in arena to done_l
-            emit-load-slot from ctx against ((0 * 65536) + 4097) in arena
+            emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
             emit-load-slot from ctx against ((6 * 65536) + 4096) in arena
             emit-u8 from ctx against 0x48 in arena
             emit-u8 from ctx against 0x8B in arena
@@ -3085,11 +3579,11 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
             load-u64 in arena of (sb2 + (sidx * 64) + 8) to fds
             load-u64 in arena of (ctx + 304) to hg
             if hg == 1 {
-                emit-load-slot from ctx against ((0 * 65536) + 4097) in arena
+                emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
             } else {
-                emit-load-slot from ctx against ((0 * 65536) + 4098) in arena
+                emit-load-slot from ctx against ((0 * 65536) + 4101) in arena
             }
-            emit-load-slot from ctx against ((1 * 65536) + 4099) in arena
+            emit-load-slot from ctx against ((1 * 65536) + 4102) in arena
             emit-range-chk from ctx in arena
             emit-mov-rr from ctx against ((6 * 256) + 0) in arena
             emit-mov-rr from ctx against ((2 * 256) + 1) in arena
@@ -3120,7 +3614,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
             if sidx == 0xFFFFFFFF { abort }
             load-u64 in arena of (ctx + 88) to sb2
             load-u64 in arena of (sb2 + (sidx * 64) + 8) to fds
-            emit-load-slot from ctx against ((6 * 65536) + 4097) in arena
+            emit-load-slot from ctx against ((6 * 65536) + 4100) in arena
             emit-load-slot from ctx against ((7 * 65536) + fds) in arena
             store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 91 in arena
             emit-u8 from ctx against 0x0F in arena
@@ -3171,7 +3665,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         load-u64 in arena of (ctx + 384 + (30 * 8)) to kp
         str-eq from verb_b against kp in arena f to eq
         if eq == 1 {
-            emit-load-slot from ctx against ((7 * 65536) + 4097) in arena
+            emit-load-slot from ctx against ((7 * 65536) + 4100) in arena
             emit-call from ctx against 0 in arena
             set-val of 1 to done
         }
@@ -3181,7 +3675,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         load-u64 in arena of (ctx + 384 + (31 * 8)) to kp
         str-eq from verb_b against kp in arena f to eq
         if eq == 1 {
-            emit-load-slot from ctx against ((7 * 65536) + 4097) in arena
+            emit-load-slot from ctx against ((7 * 65536) + 4100) in arena
             store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against 231 in arena
             emit-u8 from ctx against 0x0F in arena
             emit-u8 from ctx against 0x05 in arena
@@ -3215,7 +3709,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
                 load-u64 in arena of (ctx + 1016) to lrc
 
                 // Load iteration count into dedicated counter register r15
-                emit-load-slot from ctx against ((15 * 65536) + 4097) in arena
+                emit-load-slot from ctx against ((15 * 65536) + 4100) in arena
                 emit-test-rr from ctx against ((15 * 256) + 15) in arena
                 emit-jcc from ctx against ((0x84 * 65536) + skip_l) in arena
 
@@ -3289,7 +3783,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
                 load-u64 in arena of (ctx + 104) to ctr_slot
                 if ctr_slot >= 4096 { abort }
                 store-u64 in arena from (ctx + 104) of (ctr_slot + 1)
-                emit-load-slot from ctx against ((0 * 65536) + 4097) in arena
+                emit-load-slot from ctx against ((0 * 65536) + 4100) in arena
                 emit-store-slot from ctx against ((ctr_slot * 256) + 0) in arena
                 def-lbl from ctx against head_l in arena
                 emit-load-slot from ctx against ((0 * 65536) + ctr_slot) in arena
@@ -3318,6 +3812,10 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
             set-val of 1 to done
         }
     }
+    // Extended bare-metal Wayland / socket / clock built-ins
+    if done == 0 {
+        emit-ext-verb from ctx in arena f to done
+    }
     // User `def-fn` call
     if done == 0 {
         fn-find from ctx against verb_b in arena f to fi
@@ -3342,14 +3840,14 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         load-u64 in arena of (ctx + 328) to hm
         load-u64 in arena of (ctx + 336) to hd
         if hg == 1 {
-            emit-load-slot from ctx against ((7 * 65536) + 4097) in arena
+            emit-load-slot from ctx against ((7 * 65536) + 4100) in arena
         } else {
             if hf == 1 {
-                emit-load-slot from ctx against ((7 * 65536) + 4098) in arena
+                emit-load-slot from ctx against ((7 * 65536) + 4101) in arena
             }
         }
         if ha == 1 {
-            emit-load-slot from ctx against ((8 * 65536) + 4099) in arena
+            emit-load-slot from ctx against ((8 * 65536) + 4102) in arena
         }
         set-val of 0xFFFFFFFF to ms
         if hm == 1 {
@@ -3824,6 +4322,8 @@ alloc-slab in arena of 288     to hdr_buf
 alloc-slab in arena of 4096    to pad_buf
 alloc-slab in arena of 6144    to ring_buf
 alloc-slab in arena of 65536   to edge_buf
+alloc-slab in arena of 128     to ext_kw_buf
+alloc-slab in arena of 64      to acc2_buf
 
 // Initialize context
 store-u64 in arena from (ctx + 0)   of src_buf
@@ -3877,6 +4377,9 @@ store-u64 in arena from (ctx + 1360) of 0
 store-u64 in arena from (ctx + 1368) of loop_inc_buf
 store-u64 in arena from (ctx + 1376) of 0
 store-u64 in arena from (ctx + 1384) of 0
+store-u64 in arena from (ctx + 1488) of ext_kw_buf
+store-u64 in arena from (ctx + 1496) of acc2_buf
+store-u64 in arena from (ctx + 1504) of 0
 set-val of 0 to rzi
 looping fuel of 768 {
     store-u64 in arena from (ring_buf + (rzi * 8)) of 0
@@ -3943,6 +4446,19 @@ str-copy in arena of "Transport"      to k55; store-u64 in arena from (ctx + 384
 str-copy in arena of "BlockStore"     to k56; store-u64 in arena from (ctx + 384 + (56 * 8)) of k56
 str-copy in arena of "Logger"         to k57; store-u64 in arena from (ctx + 384 + (57 * 8)) of k57
 str-copy in arena of "Controller"     to k58; store-u64 in arena from (ctx + 384 + (58 * 8)) of k58
+str-copy in arena of "Clock"             to ek0;  store-u64 in arena from (ext_kw_buf + (0  * 8)) of ek0
+str-copy in arena of "env-copy"          to ek1;  store-u64 in arena from (ext_kw_buf + (1  * 8)) of ek1
+str-copy in arena of "sock-unix-connect" to ek2;  store-u64 in arena from (ext_kw_buf + (2  * 8)) of ek2
+str-copy in arena of "memfd-create"      to ek3;  store-u64 in arena from (ext_kw_buf + (3  * 8)) of ek3
+str-copy in arena of "ftruncate-fd"      to ek4;  store-u64 in arena from (ext_kw_buf + (4  * 8)) of ek4
+str-copy in arena of "mmap-fd"           to ek5;  store-u64 in arena from (ext_kw_buf + (5  * 8)) of ek5
+str-copy in arena of "munmap-mem"        to ek6;  store-u64 in arena from (ext_kw_buf + (6  * 8)) of ek6
+str-copy in arena of "fb-store-u32"      to ek7;  store-u64 in arena from (ext_kw_buf + (7  * 8)) of ek7
+str-copy in arena of "sock-send-fd"      to ek8;  store-u64 in arena from (ext_kw_buf + (8  * 8)) of ek8
+str-copy in arena of "clock-ns"          to ek9;  store-u64 in arena from (ext_kw_buf + (9  * 8)) of ek9
+str-copy in arena of "sock-send"         to ek10; store-u64 in arena from (ext_kw_buf + (10 * 8)) of ek10
+str-copy in arena of "sock-recv"         to ek11; store-u64 in arena from (ext_kw_buf + (11 * 8)) of ek11
+str-copy in arena of "close-sock"        to ek12; store-u64 in arena from (ext_kw_buf + (12 * 8)) of ek12
 
 // Read input source file (recoverable `if no`)
 try-open-read of in_path via fs to opt_in

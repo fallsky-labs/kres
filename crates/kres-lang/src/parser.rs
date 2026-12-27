@@ -59,6 +59,7 @@ pub const BUILTIN_VERBS: &[&str] = &[
     "arg-count",
     "arg-len",
     "arg-copy",
+    "env-copy",
     "open-read",
     "open-create",
     "try-open-read",
@@ -68,11 +69,19 @@ pub const BUILTIN_VERBS: &[&str] = &[
     "write-fd",
     "chmod-fd",
     "close-fd",
+    "memfd-create",
+    "ftruncate-fd",
+    "mmap-fd",
+    "munmap-mem",
+    "fb-store-u32",
     "sock-pair",
     "sock-tcp",
+    "sock-unix-connect",
     "sock-send",
+    "sock-send-fd",
     "sock-recv",
     "close-sock",
+    "clock-ns",
     "wipe-live",
     "out-write",
     "out-num",
@@ -488,13 +497,11 @@ impl Parser {
                         line: ty_line,
                         ty: ty_name,
                     })?;
-                    if params.via_cap.is_some() {
-                        return Err(CompileError::DuplicateCase {
-                            line: l,
-                            case: Case::Instrumental,
-                        });
+                    if params.via_cap.is_none() {
+                        params.via_cap = Some((p, ty, l));
+                    } else {
+                        params.extra_via_caps.push((p, ty, l));
                     }
-                    params.via_cap = Some((p, ty, l));
                 }
                 TokenKind::Ident(ref w) if w == "in" => {
                     self.bump();
@@ -723,17 +730,20 @@ impl Parser {
                 TokenKind::Bang => {
                     self.bump();
                     let (id, l) = self.expect_ident(tok.line)?;
-                    if cases.accusative.is_some() {
+                    if cases.accusative.is_none() {
+                        cases.accusative = Some(id);
+                        if matches!(self.peek(), Some(Token { kind: TokenKind::Dot, .. })) {
+                            self.bump();
+                            let (fld, _) = self.expect_ident(l)?;
+                            cases.accusative_field = Some(fld);
+                        }
+                    } else if cases.accusative2.is_none() {
+                        cases.accusative2 = Some(id);
+                    } else {
                         return Err(CompileError::DuplicateCase {
                             line: l,
                             case: Case::Accusative,
                         });
-                    }
-                    cases.accusative = Some(id);
-                    if matches!(self.peek(), Some(Token { kind: TokenKind::Dot, .. })) {
-                        self.bump();
-                        let (fld, _) = self.expect_ident(l)?;
-                        cases.accusative_field = Some(fld);
                     }
                 }
                 TokenKind::At => {
@@ -798,14 +808,12 @@ impl Parser {
                 }
                 TokenKind::Ident(ref w) if w == "via" => {
                     self.bump();
-                    let (id, l) = self.expect_ident(tok.line)?;
-                    if cases.instrumental.is_some() {
-                        return Err(CompileError::DuplicateCase {
-                            line: l,
-                            case: Case::Instrumental,
-                        });
+                    let (id, _l) = self.expect_ident(tok.line)?;
+                    if cases.instrumental.is_none() {
+                        cases.instrumental = Some(id);
+                    } else {
+                        cases.extra_instrumentals.push(id);
                     }
-                    cases.instrumental = Some(id);
                 }
                 TokenKind::Ident(ref w) if w == "in" => {
                     self.bump();
@@ -892,17 +900,20 @@ impl Parser {
                         TokenKind::Bang => {
                             self.bump();
                             let (id, l) = self.expect_ident(tok.line)?;
-                            if cases.accusative.is_some() {
+                            if cases.accusative.is_none() {
+                                cases.accusative = Some(id);
+                                if matches!(self.peek(), Some(Token { kind: TokenKind::Dot, .. })) {
+                                    self.bump();
+                                    let (fld, _) = self.expect_ident(l)?;
+                                    cases.accusative_field = Some(fld);
+                                }
+                            } else if cases.accusative2.is_none() {
+                                cases.accusative2 = Some(id);
+                            } else {
                                 return Err(CompileError::DuplicateCase {
                                     line: l,
                                     case: Case::Accusative,
                                 });
-                            }
-                            cases.accusative = Some(id);
-                            if matches!(self.peek(), Some(Token { kind: TokenKind::Dot, .. })) {
-                                self.bump();
-                                let (fld, _) = self.expect_ident(l)?;
-                                cases.accusative_field = Some(fld);
                             }
                         }
                         TokenKind::At => {

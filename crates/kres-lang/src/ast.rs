@@ -63,6 +63,7 @@ pub enum ValueType {
     Net,
     Sock,
     Ptr,
+    Clock,
 }
 
 impl ValueType {
@@ -96,6 +97,7 @@ impl ValueType {
             "Net" => Some(Self::Net),
             "Sock" => Some(Self::Sock),
             "Ptr" => Some(Self::Ptr),
+            "Clock" => Some(Self::Clock),
             _ => None,
         }
     }
@@ -232,6 +234,7 @@ pub struct RoleArg {
 pub struct CaseSlots {
     pub nominative: Option<String>,
     pub accusative: Option<String>,
+    pub accusative2: Option<String>,
     pub accusative_field: Option<String>,
     pub genitive: Option<Expr>,
     pub from: Option<Expr>,
@@ -239,6 +242,7 @@ pub struct CaseSlots {
     pub dative: Option<String>,
     pub dative2: Option<String>,
     pub instrumental: Option<String>,
+    pub extra_instrumentals: Vec<String>,
     pub locative: Option<String>,
     pub vocative: Option<String>,
 }
@@ -263,6 +267,8 @@ pub struct FnParams {
     pub out_param: Option<(String, usize)>,
     /// Capability parameter (`via cap: Stdout | Process | Logger | ...`)
     pub via_cap: Option<(String, ValueType, usize)>,
+    /// Additional capability parameters (`via s : Stdout via p : Process ...`)
+    pub extra_via_caps: Vec<(String, ValueType, usize)>,
     /// Arena capability (`in arena: Arena | PingPongArena`)
     pub arena_cap: Option<(String, ValueType, usize)>,
     /// Fuel capability (`fuel: Fuel`)

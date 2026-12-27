@@ -239,6 +239,12 @@ pub enum IrStmt {
         idx: IrExpr,
         out: String,
     },
+    EnvCopy {
+        args: String,
+        arena: String,
+        key: IrExpr,
+        out: String,
+    },
     OpenRead {
         fs: String,
         path: IrExpr,
@@ -288,6 +294,31 @@ pub enum IrStmt {
         fs: String,
         fd: String,
     },
+    MemfdCreate {
+        fs: String,
+        name: IrExpr,
+        out: String,
+    },
+    FtruncateFd {
+        fs: String,
+        fd: String,
+        size: IrExpr,
+    },
+    MmapFd {
+        fs: String,
+        fd: String,
+        size: IrExpr,
+        out: String,
+    },
+    MunmapMem {
+        fs: String,
+        ptr: IrExpr,
+        size: IrExpr,
+    },
+    FbStoreU32 {
+        ptr: IrExpr,
+        val: IrExpr,
+    },
     SockPair {
         net: String,
         out_a: String,
@@ -297,6 +328,11 @@ pub enum IrStmt {
         net: String,
         out: String,
     },
+    SockUnixConnect {
+        net: String,
+        path: IrExpr,
+        out: String,
+    },
     SockSend {
         net: String,
         sock: String,
@@ -304,6 +340,14 @@ pub enum IrStmt {
         ptr: IrExpr,
         len: IrExpr,
         out: Option<String>,
+    },
+    SockSendFd {
+        net: String,
+        sock: String,
+        fd: String,
+        arena: String,
+        ptr: IrExpr,
+        len: IrExpr,
     },
     SockRecv {
         net: String,
@@ -316,6 +360,10 @@ pub enum IrStmt {
     CloseSock {
         net: String,
         sock: String,
+    },
+    ClockNs {
+        clock: String,
+        out: String,
     },
     WipeLive {
         target: String,

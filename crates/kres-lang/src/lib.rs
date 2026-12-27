@@ -6,6 +6,7 @@ pub mod emit_rust;
 pub mod emit_x64;
 pub mod ir;
 pub mod lexer;
+pub mod manifest;
 pub mod parser;
 pub mod runtime;
 
@@ -15,6 +16,10 @@ pub use ast::{
 };
 pub use emit_x64::CompileArtifact;
 pub use ir::{ArenaState, CallGraphStats, IrExpr, IrFn, IrProgram, IrStmt, MemWidth};
+pub use manifest::{
+    build_manifest, format_compile_error_json, format_compile_ok_json, manifest_from_ir,
+    manifest_to_json, ProgramManifest,
+};
 pub use runtime::{BufferLogger, Logger, RoutineError};
 
 /// Single unified front-end pipeline: Source -> AST -> Typed/Checked IR.
@@ -2020,5 +2025,356 @@ seal-exit of 42 via proc
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- 10. Agent UX: --manifest Certificate & --json Structured Diagnostics ----
+
+    #[test]
+    fn manifest_pure_ring0_scan_vault_and_raycaster() {
+        let pure_src = r#"
+            def-fn add2 ring 0 from a against b to out {
+                set-val of (a + b) to out
+            }
+            add2 from 20 against 22 to ans
+        "#;
+        let m0 = build_manifest(pure_src).unwrap();
+        assert_eq!(m0.max_ring, 0);
+        assert!(m0.capabilities.is_empty());
+        assert_eq!(m0.syscalls_emitted, vec!["exit_group"]);
+        assert_eq!(m0.fn_count, 1);
+        assert_eq!(m0.max_call_depth, 1);
+        assert_eq!(m0.max_ram_bytes, 4_231_168);
+        assert!(m0.recursion_free);
+        assert_eq!(m0.linear_leaks, 0);
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scan_src = std::fs::read_to_string(root.join("bench/scan.kres")).unwrap();
+        let ms = build_manifest(&scan_src).unwrap();
+        assert_eq!(ms.max_ring, 2);
+        assert_eq!(
+            ms.capabilities,
+            vec!["Arena", "Args", "Fs", "Fuel", "Process", "Stdout"]
+        );
+        assert_eq!(
+            ms.syscalls_emitted,
+            vec!["close", "exit_group", "openat", "read", "write"]
+        );
+        assert!(ms.recursion_free);
+        assert_eq!(ms.linear_leaks, 0);
+
+        let vault_src = std::fs::read_to_string(root.join("tools/kres_vault.kres")).unwrap();
+        let mv = build_manifest(&vault_src).unwrap();
+        assert_eq!(mv.max_ring, 2);
+        assert_eq!(
+            mv.capabilities,
+            vec!["Arena", "Args", "Fs", "Fuel", "Process", "Stdout"]
+        );
+        assert_eq!(
+            mv.syscalls_emitted,
+            vec!["close", "exit_group", "openat", "read", "write"]
+        );
+        assert!(mv.recursion_free);
+        assert_eq!(mv.linear_leaks, 0);
+
+        let ray_src = std::fs::read_to_string(root.join("tools/kres_raycaster.kres")).unwrap();
+        let mr = build_manifest(&ray_src).unwrap();
+        assert_eq!(mr.max_ring, 3);
+        assert_eq!(
+            mr.capabilities,
+            vec!["Arena", "Args", "Clock", "Fs", "Fuel", "Net", "Process", "Stdout"]
+        );
+        assert_eq!(
+            mr.syscalls_emitted,
+            vec![
+                "clock_gettime",
+                "close",
+                "connect",
+                "exit_group",
+                "ftruncate",
+                "memfd_create",
+                "mmap",
+                "munmap",
+                "read",
+                "sendmsg",
+                "socket",
+                "write",
+            ]
+        );
+        assert!(mr.recursion_free);
+        assert_eq!(mr.linear_leaks, 0);
+    }
+
+    #[test]
+    fn json_diagnostics_cover_success_and_invariant_errors() {
+        let ok_src = "set-val of 42 to x\n";
+        let m = build_manifest(ok_src).unwrap();
+        let ok_json = format_compile_ok_json("/tmp/out", 4096, &m);
+        assert!(ok_json.starts_with("{\"ok\": true, \"output\": \"/tmp/out\", \"bytes\": 4096, \"manifest\": {"));
+        assert!(ok_json.contains("\"max_ring\": 0"));
+        assert!(ok_json.contains("\"recursion_free\": true"));
+        assert!(ok_json.contains("\"linear_leaks\": 0"));
+
+        // OrphanedLiveResource -> I-3
+        let orphan = "cap fs : Fs\nopen-read of \"/dev/null\" via fs to fd\n";
+        let j = format_compile_error_json(&compile_to_ir(orphan).unwrap_err());
+        assert!(j.contains("\"ok\": false"));
+        assert!(j.contains("\"invariant\": \"I-3\""));
+        assert!(j.contains("\"kind\": \"OrphanedLiveResource\""));
+        assert!(j.contains("\"symbol\": \"fd\""));
+        assert!(j.contains("close-fd !fd via fs"));
+
+        // RingViolation -> Ring
+        let ring_bad = "def-fn pure ring 0 via fs : Fs { }\n";
+        let j = format_compile_error_json(&compile_to_ir(ring_bad).unwrap_err());
+        assert!(j.contains("\"invariant\": \"Ring\""));
+        assert!(j.contains("\"kind\": \"RingViolation\""));
+        assert!(j.contains("\"suggested_fix\":"));
+
+        // RecursionCycle -> I-7
+        let rec_bad = "def-fn loop_fn { loop_fn }\n";
+        let j = format_compile_error_json(&compile_to_ir(rec_bad).unwrap_err());
+        assert!(j.contains("\"invariant\": \"I-7\""));
+        assert!(j.contains("\"kind\": \"RecursionCycle\""));
+
+        // MissingCase -> Syntax
+        let miss_bad = "set-val to x\n";
+        let j = format_compile_error_json(&compile_to_ir(miss_bad).unwrap_err());
+        assert!(j.contains("\"invariant\": \"Syntax\""));
+        assert!(j.contains("\"kind\": \"MissingCase\""));
+        assert!(j.contains("\"suggested_fix\":"));
+    }
+
+    // ---- 11. Bare-Metal Wayland Syscalls & Headless 3D Raycaster ----
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn wayland_syscalls_env_memfd_mmap_fb_oob_and_clock_on_silicon() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let ok_src = r#"
+            cap args   : Args
+            cap fs     : Fs
+            cap arena  : Arena
+            cap stdout : Stdout
+            cap clock  : Clock
+            cap proc   : Process
+
+            env-copy of "KRES_TEST_VAL" in arena via args to opt_v
+            if no opt_v {
+                out-write of "MISS\n" via stdout
+                seal-exit of 1 via proc
+            } else {
+                set-val of opt_v to vptr
+                load-u8 in arena of (vptr + 0) to c0
+                load-u8 in arena of (vptr + 1) to c1
+                if c0 == 79 and c1 == 75 {
+                    out-write of "ENV_OK\n" via stdout
+                }
+            }
+
+            env-copy of "KRES_DEFINITELY_UNSET_99" in arena via args to opt_u
+            if no opt_u {
+                out-write of "UNSET_OK\n" via stdout
+            }
+
+            // Ensure prefix-only env name never falsely matches
+            env-copy of "KRES_TEST" in arena via args to opt_p
+            if no opt_p {
+                out-write of "PREFIX_OK\n" via stdout
+            }
+
+            memfd-create of "kres-test-fb" via fs to fd
+            ftruncate-fd !fd of 4096 via fs
+            mmap-fd !fd of 4096 via fs to fb
+            fb-store-u32 from fb against 0xFFF12743
+            fb-store-u32 from (fb + 4092) against 0xFF9E172C
+            munmap-mem of fb against 4096 via fs
+            close-fd !fd via fs
+            out-write of "FB_OK\n" via stdout
+
+            clock-ns via clock to t1
+            clock-ns via clock to t2
+            if t1 > 0 and t2 >= t1 {
+                out-write of "CLK_OK\n" via stdout
+            }
+        "#;
+
+        let bin = std::env::temp_dir().join(format!("kres_wl_sys_{}", std::process::id()));
+        std::fs::write(&bin, compile_to_elf64(ok_src).unwrap()).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(&bin)
+            .env("KRES_TEST_VAL", "OK")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&bin);
+        assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "ENV_OK\nUNSET_OK\nPREFIX_OK\nFB_OK\nCLK_OK\n"
+        );
+
+        // fb-store-u32 before mmap must trap 104
+        let unmapped_src = r#"
+            fb-store-u32 of 0x00609000 against 0xFFF12743
+        "#;
+        let (code, _, _) = run_elf("fb_unmapped", &compile_to_elf64(unmapped_src).unwrap());
+        assert_eq!(code, 104);
+
+        // fb-store-u32 past fb_end must trap 104
+        let oob_src = r#"
+            cap fs : Fs
+            memfd-create of "kres-oob-fb" via fs to fd
+            ftruncate-fd !fd of 4096 via fs
+            mmap-fd !fd of 4096 via fs to fb
+            fb-store-u32 from (fb + 4093) against 0xFFF12743
+            munmap-mem of fb against 4096 via fs
+            close-fd !fd via fs
+        "#;
+        let (code, _, _) = run_elf("fb_oob", &compile_to_elf64(oob_src).unwrap());
+        assert_eq!(code, 104);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn stage3_compiles_kres_raycaster_and_speaks_wayland_wire_protocol() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let selfhost_path = root.join("selfhost/kresc.kres");
+        let ray_path = root.join("tools/kres_raycaster.kres");
+        let selfhost_src = std::fs::read_to_string(&selfhost_path).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("kres_ray_e2e_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s1 = dir.join("stage1");
+        let s2 = dir.join("stage2");
+        let s3 = dir.join("stage3");
+        let ray_bin = dir.join("kres-raycaster");
+        let sock_path = dir.join("wayland-0");
+
+        std::fs::write(&s1, compile_to_elf64(&selfhost_src).unwrap()).unwrap();
+        std::fs::set_permissions(&s1, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Command::new(&s1).arg(&selfhost_path).arg(&s2).status().unwrap().success());
+        assert!(Command::new(&s2).arg(&selfhost_path).arg(&s3).status().unwrap().success());
+        assert_eq!(std::fs::read(&s2).unwrap(), std::fs::read(&s3).unwrap());
+        assert!(
+            Command::new(&s3).arg(&ray_path).arg(&ray_bin).status().unwrap().success(),
+            "stage3 failed to compile tools/kres_raycaster.kres"
+        );
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+
+            fn pack_str(s: &str) -> Vec<u8> {
+                let mut v = Vec::new();
+                let slen = s.len() + 1;
+                v.extend_from_slice(&(slen as u32).to_le_bytes());
+                v.extend_from_slice(s.as_bytes());
+                v.push(0);
+                while v.len() % 4 != 0 {
+                    v.push(0);
+                }
+                v
+            }
+
+            fn pack_msg(obj: u32, op: u16, payload: &[u8]) -> Vec<u8> {
+                let sz = (8 + payload.len()) as u32;
+                let mut v = Vec::with_capacity(sz as usize);
+                v.extend_from_slice(&obj.to_le_bytes());
+                v.extend_from_slice(&((sz << 16) | u32::from(op)).to_le_bytes());
+                v.extend_from_slice(payload);
+                v
+            }
+
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut seen = Vec::new();
+            let mut title = String::new();
+            while let Ok(n) = stream.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                while buf.len() >= 8 {
+                    let obj = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+                    let hdr = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                    let sz = (hdr >> 16) as usize;
+                    let op = (hdr & 0xFFFF) as u16;
+                    if sz < 8 || buf.len() < sz {
+                        break;
+                    }
+                    let payload = buf[8..sz].to_vec();
+                    buf.drain(..sz);
+                    seen.push((obj, op));
+
+                    if (obj, op) == (1, 0) {
+                        let cb_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                        let mut reply = Vec::new();
+                        let mut p1 = 1u32.to_le_bytes().to_vec();
+                        p1.extend_from_slice(&pack_str("wl_compositor"));
+                        p1.extend_from_slice(&5u32.to_le_bytes());
+                        reply.extend_from_slice(&pack_msg(2, 0, &p1));
+                        let mut p2 = 2u32.to_le_bytes().to_vec();
+                        p2.extend_from_slice(&pack_str("wl_shm"));
+                        p2.extend_from_slice(&1u32.to_le_bytes());
+                        reply.extend_from_slice(&pack_msg(2, 0, &p2));
+                        let mut p3 = 3u32.to_le_bytes().to_vec();
+                        p3.extend_from_slice(&pack_str("xdg_wm_base"));
+                        p3.extend_from_slice(&2u32.to_le_bytes());
+                        reply.extend_from_slice(&pack_msg(2, 0, &p3));
+                        reply.extend_from_slice(&pack_msg(cb_id, 0, &99u32.to_le_bytes()));
+                        stream.write_all(&reply).unwrap();
+                    } else if (obj, op) == (9, 2) {
+                        let tlen = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                        title = String::from_utf8_lossy(&payload[4..4 + tlen - 1]).into_owned();
+                    } else if (obj, op) == (8, 1) {
+                        let mut reply = Vec::new();
+                        reply.extend_from_slice(&pack_msg(6, 0, &777u32.to_le_bytes()));
+                        reply.extend_from_slice(&pack_msg(8, 0, &1234u32.to_le_bytes()));
+                        stream.write_all(&reply).unwrap();
+                    }
+                }
+            }
+            (seen, title)
+        });
+
+        let out = Command::new(&ray_bin)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .env("KRES_MAX_FRAMES", "1")
+            .output()
+            .unwrap();
+        let (seen, title) = server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(title, "Kres Raycaster");
+        for needed in [
+            (1, 1),  // wl_display.get_registry
+            (1, 0),  // wl_display.sync
+            (2, 0),  // wl_registry.bind
+            (4, 0),  // wl_compositor.create_surface
+            (6, 2),  // xdg_wm_base.get_xdg_surface
+            (8, 1),  // xdg_surface.get_toplevel
+            (9, 2),  // xdg_toplevel.set_title
+            (5, 0),  // wl_shm.create_pool
+            (10, 0), // wl_shm_pool.create_buffer
+            (6, 3),  // xdg_wm_base.pong
+            (8, 4),  // xdg_surface.ack_configure
+            (7, 1),  // wl_surface.attach
+            (7, 2),  // wl_surface.damage
+            (7, 3),  // wl_surface.frame (vsync callback)
+            (7, 6),  // wl_surface.commit
+        ] {
+            assert!(seen.contains(&needed), "missing request {needed:?} in {seen:?}");
+        }
     }
 }

@@ -1,0 +1,760 @@
+// tools/kres_raycaster.kres — Zero-libc Bare-Metal Wayland 3D Fixed-Point Raycaster
+//
+// Compiled directly by `stage3_kresc` (Kres compiling Kres with zero Rust, zero libc, zero libwayland).
+//
+// Features:
+//   - Connects directly to `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` (defaults to `wayland-0`).
+//   - Speaks real Wayland wire protocol (wl_display, wl_registry, wl_compositor, wl_shm,
+//     wl_shm_pool, wl_buffer, wl_surface, xdg_wm_base, xdg_surface, xdg_toplevel).
+//   - Allocates a 640x480 XRGB8888 (1,228,800-byte) shared-memory framebuffer via
+//     `memfd-create` + `ftruncate-fd` + `mmap-fd`, transfers FD via `SCM_RIGHTS` (`sock-send-fd`).
+//   - Writes every pixel through bounds-checked `fb-store-u32` (trap 104 on OOB).
+//   - Renders an 8x8 Wolfenstein-style 3D scene in Kres Redline palette using pure integer
+//     Bhaskara I trigonometry (ring 0) and fixed-point raymarching with fisheye correction.
+//   - Optional `KRES_MAX_FRAMES=N` env var exits cleanly after N frames (useful for headless tests).
+//
+// Trust Stratification:
+//   ring 0  pure integer math (Bhaskara sin/cos, map lookup, color shading, u32 LE helpers)
+//   ring 1  arena Wayland packet builder, event parser, raycaster renderer
+//   ring 2  env vars, memfd/mmap/munmap, clock-ns
+//   ring 3  AF_UNIX Wayland socket I/O + SCM_RIGHTS FD passing
+
+cap args   : Args
+cap fs     : Fs
+cap arena  : Arena
+cap stdout : Stdout
+cap proc   : Process
+cap clock  : Clock
+cap net    : Net
+cap fuel   : Fuel
+
+// ============================================================================
+// Context layout (ctx = 256 bytes):
+//   0   tx_buf        (4096 B: outbound Wayland packets)
+//   8   rx_buf        (16384 B: inbound Wayland events)
+//   16  rx_len        (u64 buffered inbound bytes)
+//   24  map_buf       (64 B: 8x8 grid map)
+//   32  path_buf      (256 B: $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY)
+//   40  fb_ptr        (u64 mmap'd 640x480 XRGB8888 framebuffer)
+//   48  comp_bound    (u64 0/1 wl_compositor bound as id 4)
+//   56  shm_bound     (u64 0/1 wl_shm bound as id 5)
+//   64  wm_bound      (u64 0/1 xdg_wm_base bound as id 6)
+//   72  sync_done     (u64 0/1 initial wl_callback.done received)
+//   80  configured    (u64 0/1 xdg_surface.configure received)
+//   88  running       (u64 0/1 event loop flag)
+//   96  cam_x         (u64 camera X in Q12, 1.0 = 4096)
+//   104 cam_y         (u64 camera Y in Q12, 1.0 = 4096)
+//   112 cam_deg       (u64 camera angle 0..359 degrees)
+//   120 frame_cnt     (u64 frames rendered)
+//   128 max_frames    (u64 from KRES_MAX_FRAMES; 0 = unlimited)
+//   136 last_ns       (u64 monotonic timestamp of last frame)
+//   144 sin_sign      (u64 scratch output from trig-sin: 0=+, 1=-)
+//   152 sin_mag       (u64 scratch output from trig-sin: Q12 magnitude 0..4096)
+//   160 s_comp        ("wl_compositor\0")
+//   168 s_shm         ("wl_shm\0")
+//   176 s_wm          ("xdg_wm_base\0")
+//   184 s_title       ("Kres Raycaster\0")
+//   192 col_idx       (u64 current screen column)
+//   200 top_y         (u64 wall top pixel row)
+//   208 bot_y         (u64 wall bottom pixel row)
+//   216 wall_col      (u64 shaded XRGB8888 wall color)
+//   224 fb_ok         (u64 0/1 shm pool + buffer created)
+//   232 cur_frame_cb  (u64 active wl_callback id for vsync pacing; 0 = none)
+//   240 next_cb_id    (u64 next Wayland object id for wl_surface.frame, starts at 12)
+//   248 frame_ready   (u64 0/1 ready to render next vsync frame)
+// ============================================================================
+
+// ============================================================================
+// Ring 0: Pure Integer Math & Color Palette (zero capabilities)
+// ============================================================================
+
+def-fn mod360 ring 0 of deg to out {
+    set-val of (deg % 360) to out
+}
+
+// Bhaskara I sine approximation in Q12 (1.0 = 4096), accuracy < 0.2%
+// Returns sign (0=+, 1=-) in [ctx+144] and mag (0..4096) in [ctx+152].
+def-fn wall-color ring 0 from cell against ew to color {
+    // Kres Redline palette (XRGB8888)
+    // Cell 1: Redline (#F12743) N/S, darker crimson (#9E172C) E/W
+    // Cell 2: Hot Orange (#F07835) N/S, shaded orange (#A84E1D) E/W
+    // Cell 3: Chalk (#F4F1E9) N/S, shaded chalk (#B5B0A4) E/W
+    set-val of 0xFFF12743 to color
+    if ew == 1 { set-val of 0xFF9E172C to color }
+    if cell == 2 {
+        set-val of 0xFFF07835 to color
+        if ew == 1 { set-val of 0xFFA84E1D to color }
+    }
+    if cell == 3 {
+        set-val of 0xFFF4F1E9 to color
+        if ew == 1 { set-val of 0xFFB5B0A4 to color }
+    }
+}
+
+def-fn sin-q12-mag ring 0 of deg to mag {
+    set-val of (deg % 360) to q
+    set-val of q to d
+    if d >= 180 { sub-val !d of 180 }
+    set-val of (d * (180 - d)) to u
+    set-val of ((u * 16384) / (40500 - u)) to mag
+}
+
+def-fn sin-q12-sign ring 0 of deg to sign {
+    set-val of (deg % 360) to q
+    set-val of 0 to sign
+    if q >= 180 { set-val of 1 to sign }
+}
+
+def-fn abs-diff ring 0 from a against b to d {
+    if a >= b {
+        set-val of (a - b) to d
+    } else {
+        set-val of (b - a) to d
+    }
+}
+
+// ============================================================================
+// Ring 1: Arena Helpers, String Ops, Wayland Wire Encoding & Raycaster
+// ============================================================================
+
+def-fn cstr-len ring 1 from ptr in arena : Arena f : Fuel to len {
+    set-val of 0 to len
+    looping f of 256 {
+        load-u8 in arena of (ptr + len) to b
+        if b == 0 { break }
+        add-val !len of 1
+    }
+}
+
+def-fn cstr-eq ring 1 from a against b in arena : Arena f : Fuel to eq {
+    set-val of 1 to eq
+    set-val of 0 to i
+    looping f of 64 {
+        load-u8 in arena of (a + i) to ca
+        load-u8 in arena of (b + i) to cb
+        if ca != cb {
+            set-val of 0 to eq
+            break
+        }
+        if ca == 0 { break }
+        add-val !i of 1
+    }
+}
+
+def-fn write-cstr-pad4 ring 1 from dst against src in arena : Arena f : Fuel to padded {
+    cstr-len from src in arena f to slen
+    set-val of (slen + 1) to nlen
+    set-val of ((nlen + 3) & 0xFFFFFFFC) to padded
+    store-u32 in arena from dst of nlen
+    set-val of 0 to i
+    looping f of padded {
+        if i < slen {
+            load-u8 in arena of (src + i) to ch
+            store-u8 in arena from (dst + 4 + i) of ch
+        } else {
+            store-u8 in arena from (dst + 4 + i) of 0
+        }
+        add-val !i of 1
+    }
+}
+
+def-fn build-unix-path ring 1 from ctx against dir_ptr in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 32) to dst
+    cstr-len from dir_ptr in arena f to dlen
+    set-val of 0 to i
+    looping f of dlen {
+        load-u8 in arena of (dir_ptr + i) to ch
+        store-u8 in arena from (dst + i) of ch
+        add-val !i of 1
+    }
+    store-u8 in arena from (dst + dlen) of 47 // '/'
+    store-u8 in arena from (dst + dlen + 1) of 0
+}
+
+def-fn append-unix-disp ring 1 from ctx against disp_ptr in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 32) to dst
+    cstr-len from dst in arena f to base_len
+    cstr-len from disp_ptr in arena f to slen
+    set-val of 0 to i
+    looping f of slen {
+        load-u8 in arena of (disp_ptr + i) to ch
+        store-u8 in arena from (dst + base_len + i) of ch
+        add-val !i of 1
+    }
+    store-u8 in arena from (dst + base_len + slen) of 0
+}
+
+def-fn parse-u64 ring 1 from ptr in arena : Arena f : Fuel to val {
+    set-val of 0 to val
+    set-val of 0 to i
+    looping f of 16 {
+        load-u8 in arena of (ptr + i) to ch
+        if ch == 0 { break }
+        if ch < 48 or ch > 57 { break }
+        set-val of ((val * 10) + (ch - 48)) to val
+        add-val !i of 1
+    }
+}
+
+def-fn init-map ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 24) to mb
+    set-val of 0 to i
+    looping f of 64 {
+        store-u8 in arena from (mb + i) of 0
+        add-val !i of 1
+    }
+    // Outer Redline border (value 1)
+    set-val of 0 to k
+    looping f of 8 {
+        store-u8 in arena from (mb + k) of 1
+        store-u8 in arena from (mb + 56 + k) of 1
+        store-u8 in arena from (mb + (k * 8)) of 1
+        store-u8 in arena from (mb + (k * 8) + 7) of 1
+        add-val !k of 1
+    }
+    // Interior gallery layout (value 1 = Redline, 2 = Hot Orange, 3 = Chalk pillar)
+    store-u8 in arena from (mb + (2 * 8) + 4) of 2
+    store-u8 in arena from (mb + (2 * 8) + 5) of 2
+    store-u8 in arena from (mb + (3 * 8) + 5) of 3
+    store-u8 in arena from (mb + (4 * 8) + 4) of 1
+    store-u8 in arena from (mb + (5 * 8) + 5) of 2
+    store-u8 in arena from (mb + (5 * 8) + 2) of 3
+    store-u8 in arena from (mb + (1 * 8) + 3) of 1
+}
+
+def-fn map-at ring 1 from mb against packed in arena : Arena to cell {
+    set-val of (packed / 256) to my
+    set-val of (packed & 255) to mx
+    set-val of 1 to cell
+    if mx < 8 and my < 8 {
+        load-u8 in arena of (mb + (my * 8) + mx) to cell
+    }
+}
+
+// Signed position advance: cur + (sign ? -delta : +delta), clamped >= 0
+def-fn add-signed ring 0 from cur against packed to out {
+    set-val of (packed / 1048576) to sgn
+    set-val of (packed & 1048575) to delta
+    if sgn == 0 {
+        set-val of (cur + delta) to out
+    } else {
+        if cur >= delta {
+            set-val of (cur - delta) to out
+        } else {
+            set-val of 0 to out
+        }
+    }
+}
+
+// Cast a single ray for column `col` (0..639), storing top_y, bot_y, wall_col in ctx.
+def-fn cast-column ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 24) to mb
+    load-u64 in arena of (ctx + 96) to cx
+    load-u64 in arena of (ctx + 104) to cy
+    load-u64 in arena of (ctx + 112) to cdeg
+    load-u64 in arena of (ctx + 192) to col
+
+    // 60-degree FOV across 640 pixels
+    set-val of ((col * 60) / 640) to fov_off
+    set-val of ((cdeg + 360 + fov_off - 30) % 360) to rdeg
+
+    // Direction vector in Q12
+    set-val of ((rdeg + 90) % 360) to c_arg
+    sin-q12-mag of c_arg to dx_mag
+    sin-q12-sign of c_arg to dx_sgn
+    sin-q12-mag of rdeg to dy_mag
+    sin-q12-sign of rdeg to dy_sgn
+
+    // Raymarch step = 1/16 tile (256 in Q12 -> shift down by 4: mag / 16)
+    set-val of (dx_mag / 16) to sx
+    set-val of (dy_mag / 16) to sy
+    set-val of cx to rx
+    set-val of cy to ry
+    set-val of cx to prx
+    set-val of cy to pry
+    set-val of 0 to dist
+    set-val of 1 to hit_c
+    set-val of 0 to hit_ew
+
+    looping f of 160 {
+        set-val of rx to prx
+        set-val of ry to pry
+        add-signed from rx against ((dx_sgn * 1048576) + sx) to rx
+        add-signed from ry against ((dy_sgn * 1048576) + sy) to ry
+        add-val !dist of 256
+        set-val of (rx / 4096) to gx
+        set-val of (ry / 4096) to gy
+        map-at from mb against ((gy * 256) + gx) in arena to cell
+        if cell != 0 {
+            set-val of cell to hit_c
+            set-val of (prx / 4096) to pgx
+            if gx != pgx {
+                set-val of 1 to hit_ew
+            } else {
+                set-val of 0 to hit_ew
+            }
+            break
+        }
+    }
+
+    // Binary-search refinement (3 steps) between (prx, pry) and (rx, ry) for crisp edges
+    set-val of 128 to rstep
+    looping f of 3 {
+        set-val of ((prx + rx) / 2) to mx
+        set-val of ((pry + ry) / 2) to my
+        set-val of (mx / 4096) to mgx
+        set-val of (my / 4096) to mgy
+        map-at from mb against ((mgy * 256) + mgx) in arena to mc
+        if mc != 0 {
+            set-val of mx to rx
+            set-val of my to ry
+            set-val of mc to hit_c
+            sub-val !dist of rstep
+        } else {
+            set-val of mx to prx
+            set-val of my to pry
+        }
+        set-val of (rstep / 2) to rstep
+    }
+
+    // Fisheye correction: perp = dist * cos(ray_deg - cam_deg) / 4096
+    set-val of 0 to adiff
+    if fov_off >= 30 {
+        set-val of (fov_off - 30) to adiff
+    } else {
+        set-val of (30 - fov_off) to adiff
+    }
+    sin-q12-mag of (adiff + 90) to cos_f
+    set-val of ((dist * cos_f) / 4096) to perp
+    if perp < 512 { set-val of 512 to perp }
+
+    // Wall slice height (clamp to 480)
+    set-val of ((480 * 4096) / perp) to wh
+    if wh > 480 { set-val of 480 to wh }
+    set-val of ((480 - wh) / 2) to top
+    set-val of (top + wh) to bot
+
+    wall-color from hit_c against hit_ew to wcol
+    store-u64 in arena from (ctx + 200) of top
+    store-u64 in arena from (ctx + 208) of bot
+    store-u64 in arena from (ctx + 216) of wcol
+}
+
+def-fn render-frame ring 1 from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 40) to fb
+    set-val of 0 to col
+    looping f of 640 {
+        store-u64 in arena from (ctx + 192) of col
+        cast-column from ctx in arena f
+        load-u64 in arena of (ctx + 200) to top
+        load-u64 in arena of (ctx + 208) to bot
+        load-u64 in arena of (ctx + 216) to wcol
+        set-val of (col * 4) to xoff
+        set-val of 0 to y
+        // Ceiling (pitch #050505)
+        looping f of top {
+            fb-store-u32 from (fb + (y * 2560) + xoff) against 0xFF050505
+            add-val !y of 1
+        }
+        // Wall slice (Kres Redline / Hot Orange / Chalk)
+        set-val of (bot - top) to wlen
+        looping f of wlen {
+            fb-store-u32 from (fb + (y * 2560) + xoff) against wcol
+            add-val !y of 1
+        }
+        // Floor (dark concrete #181A1E)
+        set-val of (480 - bot) to flen
+        looping f of flen {
+            fb-store-u32 from (fb + (y * 2560) + xoff) against 0xFF181A1E
+            add-val !y of 1
+        }
+        add-val !col of 1
+    }
+}
+
+// ============================================================================
+// Ring 1: Wayland Wire Protocol Packet Builders
+// ============================================================================
+
+def-fn wl-build-registry-sync ring 1 from ctx in arena : Arena to pkt_len {
+    load-u64 in arena of (ctx + 0) to tx
+    // wl_display(1)::get_registry(opcode=1, size=12, new_id=2)
+    store-u32 in arena from (tx + 0)  of 1
+    store-u32 in arena from (tx + 4)  of ((12 * 65536) + 1)
+    store-u32 in arena from (tx + 8)  of 2
+    // wl_display(1)::sync(opcode=0, size=12, new_id=3)
+    store-u32 in arena from (tx + 12) of 1
+    store-u32 in arena from (tx + 16) of ((12 * 65536) + 0)
+    store-u32 in arena from (tx + 20) of 3
+    set-val of 24 to pkt_len
+}
+
+def-fn wl-build-bind-global ring 1 from ctx in arena : Arena f : Fuel to pkt_len {
+    load-u64 in arena of (ctx + 0) to tx
+    load-u64 in arena of (tx + 256) to gname
+    load-u64 in arena of (tx + 264) to giface
+    load-u64 in arena of (tx + 272) to gver
+    load-u64 in arena of (tx + 280) to gnewid
+    write-cstr-pad4 from (tx + 12) against giface in arena f to padded
+    set-val of (24 + padded) to pkt_len
+    store-u32 in arena from (tx + 0) of 2
+    store-u32 in arena from (tx + 4) of ((pkt_len * 65536) + 0)
+    store-u32 in arena from (tx + 8) of gname
+    store-u32 in arena from (tx + 16 + padded) of gver
+    store-u32 in arena from (tx + 20 + padded) of gnewid
+}
+
+def-fn wl-build-create-surface ring 1 from ctx in arena : Arena f : Fuel to pkt_len {
+    load-u64 in arena of (ctx + 0) to tx
+    load-u64 in arena of (ctx + 184) to s_title
+    // wl_compositor(4)::create_surface(opcode=0, size=12, new_id=7)
+    store-u32 in arena from (tx + 0)  of 4
+    store-u32 in arena from (tx + 4)  of ((12 * 65536) + 0)
+    store-u32 in arena from (tx + 8)  of 7
+    // xdg_wm_base(6)::get_xdg_surface(opcode=2, size=16, new_id=8, wl_surface=7)
+    store-u32 in arena from (tx + 12) of 6
+    store-u32 in arena from (tx + 16) of ((16 * 65536) + 2)
+    store-u32 in arena from (tx + 20) of 8
+    store-u32 in arena from (tx + 24) of 7
+    // xdg_surface(8)::get_toplevel(opcode=1, size=12, new_id=9)
+    store-u32 in arena from (tx + 28) of 8
+    store-u32 in arena from (tx + 32) of ((12 * 65536) + 1)
+    store-u32 in arena from (tx + 36) of 9
+    // xdg_toplevel(9)::set_title(opcode=2, size=12+tpad, title="Kres Raycaster")
+    write-cstr-pad4 from (tx + 48) against s_title in arena f to tpad
+    set-val of (12 + tpad) to tsize
+    store-u32 in arena from (tx + 40) of 9
+    store-u32 in arena from (tx + 44) of ((tsize * 65536) + 2)
+    // wl_surface(7)::commit(opcode=6, size=8)
+    store-u32 in arena from (tx + 40 + tsize) of 7
+    store-u32 in arena from (tx + 44 + tsize) of ((8 * 65536) + 6)
+    set-val of (48 + tsize) to pkt_len
+}
+
+def-fn wl-build-pong ring 1 from ctx in arena : Arena to pkt_len {
+    load-u64 in arena of (ctx + 0) to tx
+    load-u64 in arena of (tx + 288) to serial
+    store-u32 in arena from (tx + 0) of 6
+    store-u32 in arena from (tx + 4) of ((12 * 65536) + 3)
+    store-u32 in arena from (tx + 8) of serial
+    set-val of 12 to pkt_len
+}
+
+def-fn wl-build-ack-configure ring 1 from ctx in arena : Arena to pkt_len {
+    load-u64 in arena of (ctx + 0) to tx
+    load-u64 in arena of (tx + 288) to serial
+    store-u32 in arena from (tx + 0) of 8
+    store-u32 in arena from (tx + 4) of ((12 * 65536) + 4)
+    store-u32 in arena from (tx + 8) of serial
+    set-val of 12 to pkt_len
+}
+
+def-fn wl-build-present-frame ring 1 from ctx in arena : Arena to pkt_len {
+    load-u64 in arena of (ctx + 0) to tx
+    load-u64 in arena of (ctx + 240) to cb_id
+    store-u64 in arena from (ctx + 232) of cb_id
+    store-u64 in arena from (ctx + 240) of (cb_id + 1)
+    // wl_surface(7)::attach(opcode=1, size=20, buffer=11, x=0, y=0)
+    store-u32 in arena from (tx + 0)  of 7
+    store-u32 in arena from (tx + 4)  of ((20 * 65536) + 1)
+    store-u32 in arena from (tx + 8)  of 11
+    store-u32 in arena from (tx + 12) of 0
+    store-u32 in arena from (tx + 16) of 0
+    // wl_surface(7)::damage(opcode=2, size=24, x=0, y=0, w=640, h=480)
+    store-u32 in arena from (tx + 20) of 7
+    store-u32 in arena from (tx + 24) of ((24 * 65536) + 2)
+    store-u32 in arena from (tx + 28) of 0
+    store-u32 in arena from (tx + 32) of 0
+    store-u32 in arena from (tx + 36) of 640
+    store-u32 in arena from (tx + 40) of 480
+    // wl_surface(7)::frame(opcode=3, size=12, callback=cb_id) for vsync pacing
+    store-u32 in arena from (tx + 44) of 7
+    store-u32 in arena from (tx + 48) of ((12 * 65536) + 3)
+    store-u32 in arena from (tx + 52) of cb_id
+    // wl_surface(7)::commit(opcode=6, size=8)
+    store-u32 in arena from (tx + 56) of 7
+    store-u32 in arena from (tx + 60) of ((8 * 65536) + 6)
+    set-val of 64 to pkt_len
+}
+
+// ============================================================================
+// Main Entrypoint
+// ============================================================================
+
+set-fuel !fuel of 100000000
+
+alloc-slab in arena of 256   to ctx
+alloc-slab in arena of 4096  to tx_buf
+alloc-slab in arena of 16384 to rx_buf
+alloc-slab in arena of 64    to map_buf
+alloc-slab in arena of 256   to path_buf
+
+str-copy in arena of "wl_compositor"  to s_comp
+str-copy in arena of "wl_shm"         to s_shm
+str-copy in arena of "xdg_wm_base"    to s_wm
+str-copy in arena of "Kres Raycaster" to s_title
+
+store-u64 in arena from (ctx + 0)   of tx_buf
+store-u64 in arena from (ctx + 8)   of rx_buf
+store-u64 in arena from (ctx + 16)  of 0
+store-u64 in arena from (ctx + 24)  of map_buf
+store-u64 in arena from (ctx + 32)  of path_buf
+store-u64 in arena from (ctx + 48)  of 0
+store-u64 in arena from (ctx + 56)  of 0
+store-u64 in arena from (ctx + 64)  of 0
+store-u64 in arena from (ctx + 72)  of 0
+store-u64 in arena from (ctx + 80)  of 0
+store-u64 in arena from (ctx + 88)  of 1
+store-u64 in arena from (ctx + 96)  of 6144   // cam_x = 1.5
+store-u64 in arena from (ctx + 104) of 14336  // cam_y = 3.5
+store-u64 in arena from (ctx + 112) of 10     // cam_deg = 10 (frames Redline walls, Orange accents & Chalk pillar!)
+store-u64 in arena from (ctx + 120) of 0
+store-u64 in arena from (ctx + 128) of 0
+store-u64 in arena from (ctx + 160) of s_comp
+store-u64 in arena from (ctx + 168) of s_shm
+store-u64 in arena from (ctx + 176) of s_wm
+store-u64 in arena from (ctx + 184) of s_title
+store-u64 in arena from (ctx + 224) of 0
+store-u64 in arena from (ctx + 232) of 0
+store-u64 in arena from (ctx + 240) of 12
+store-u64 in arena from (ctx + 248) of 0
+
+init-map from ctx in arena fuel
+
+// Read optional KRES_MAX_FRAMES env var
+set-val of 0 to mf_ptr
+env-copy of "KRES_MAX_FRAMES" in arena via args to opt_mf
+if no opt_mf {
+    store-u64 in arena from (ctx + 128) of 0
+} else {
+    set-val of opt_mf to mf_ptr
+    parse-u64 from mf_ptr in arena fuel to mf_val
+    store-u64 in arena from (ctx + 128) of mf_val
+}
+
+// Read XDG_RUNTIME_DIR (required) and WAYLAND_DISPLAY (default "wayland-0")
+set-val of 0 to xrd_ptr
+env-copy of "XDG_RUNTIME_DIR" in arena via args to opt_xrd
+if no opt_xrd {
+    out-write of "kres-raycaster: XDG_RUNTIME_DIR is not set\n" via stdout
+    seal-exit of 1 via proc
+} else {
+    set-val of opt_xrd to xrd_ptr
+}
+build-unix-path from ctx against xrd_ptr in arena fuel
+
+str-copy in arena of "wayland-0" to def_wld
+set-val of def_wld to wld_ptr
+env-copy of "WAYLAND_DISPLAY" in arena via args to opt_wld
+if no opt_wld {
+    set-val of def_wld to wld_ptr
+} else {
+    set-val of opt_wld to wld_ptr
+}
+append-unix-disp from ctx against wld_ptr in arena fuel
+
+// Connect to Wayland compositor AF_UNIX socket
+sock-unix-connect of path_buf via net to wl_sock
+
+// Create 640x480 XRGB8888 (1,228,800 B) shared-memory framebuffer
+memfd-create of "kres-raycaster-fb" via fs to fb_fd
+ftruncate-fd !fb_fd of 1228800 via fs
+mmap-fd !fb_fd of 1228800 via fs to fb_ptr
+store-u64 in arena from (ctx + 40) of fb_ptr
+
+// Send wl_display::get_registry + wl_display::sync
+wl-build-registry-sync from ctx in arena to pkt_len
+sock-send !wl_sock in arena of tx_buf against pkt_len via net
+
+// Main Wayland event + render loop
+clock-ns via clock to t_start
+store-u64 in arena from (ctx + 136) of t_start
+
+looping fuel of 100000 {
+    set-fuel !fuel of 100000000
+    load-u64 in arena of (ctx + 88) to is_run
+    if is_run == 0 { break }
+
+    // Read inbound Wayland events
+    load-u64 in arena of (ctx + 16) to cur_rx
+    set-val of (16384 - cur_rx) to rx_space
+    if rx_space == 0 { abort }
+    sock-recv !wl_sock in arena of (rx_buf + cur_rx) against rx_space via net to got
+    if got == 0 { break }
+    set-val of (cur_rx + got) to total_rx
+
+    // Parse all complete messages in rx_buf
+    set-val of 0 to rpos
+    looping fuel of 256 {
+        if (rpos + 8) > total_rx { break }
+        load-u32 in arena of (rx_buf + rpos) to obj_id
+        load-u32 in arena of (rx_buf + rpos + 4) to hdr_w
+        set-val of (hdr_w / 65536) to msz
+        set-val of (hdr_w & 65535) to opcode
+        if msz < 8 { break }
+        if (rpos + msz) > total_rx { break }
+
+        // wl_display(1)::error(0)
+        if obj_id == 1 and opcode == 0 {
+            out-write of "kres-raycaster: wayland protocol error\n" via stdout
+            store-u64 in arena from (ctx + 88) of 0
+            break
+        }
+
+        // wl_registry(2)::global(0): (name: u32, interface: str, version: u32)
+        if obj_id == 2 and opcode == 0 {
+            load-u32 in arena of (rx_buf + rpos + 8) to gname
+            load-u32 in arena of (rx_buf + rpos + 12) to slen
+            set-val of (rx_buf + rpos + 16) to iface_p
+            set-val of ((slen + 3) & 0xFFFFFFFC) to ipad
+            load-u32 in arena of (rx_buf + rpos + 16 + ipad) to gver
+
+            cstr-eq from iface_p against s_comp in arena fuel to eq_c
+            if eq_c == 1 {
+                set-val of gver to bver
+                if bver > 4 { set-val of 4 to bver }
+                store-u64 in arena from (tx_buf + 256) of gname
+                store-u64 in arena from (tx_buf + 264) of s_comp
+                store-u64 in arena from (tx_buf + 272) of bver
+                store-u64 in arena from (tx_buf + 280) of 4
+                wl-build-bind-global from ctx in arena fuel to pkt_len
+                sock-send !wl_sock in arena of tx_buf against pkt_len via net
+                store-u64 in arena from (ctx + 48) of 1
+            }
+            cstr-eq from iface_p against s_shm in arena fuel to eq_s
+            if eq_s == 1 {
+                store-u64 in arena from (tx_buf + 256) of gname
+                store-u64 in arena from (tx_buf + 264) of s_shm
+                store-u64 in arena from (tx_buf + 272) of 1
+                store-u64 in arena from (tx_buf + 280) of 5
+                wl-build-bind-global from ctx in arena fuel to pkt_len
+                sock-send !wl_sock in arena of tx_buf against pkt_len via net
+                store-u64 in arena from (ctx + 56) of 1
+            }
+            cstr-eq from iface_p against s_wm in arena fuel to eq_w
+            if eq_w == 1 {
+                set-val of gver to wver
+                if wver > 2 { set-val of 2 to wver }
+                store-u64 in arena from (tx_buf + 256) of gname
+                store-u64 in arena from (tx_buf + 264) of s_wm
+                store-u64 in arena from (tx_buf + 272) of wver
+                store-u64 in arena from (tx_buf + 280) of 6
+                wl-build-bind-global from ctx in arena fuel to pkt_len
+                sock-send !wl_sock in arena of tx_buf against pkt_len via net
+                store-u64 in arena from (ctx + 64) of 1
+            }
+        }
+
+        // wl_callback(3)::done(0): all globals discovered -> create surface + shm pool + buffer
+        if obj_id == 3 and opcode == 0 {
+            store-u64 in arena from (ctx + 72) of 1
+            load-u64 in arena of (ctx + 48) to cb
+            load-u64 in arena of (ctx + 56) to sb
+            load-u64 in arena of (ctx + 64) to wb
+            if cb == 1 and sb == 1 and wb == 1 {
+                wl-build-create-surface from ctx in arena fuel to pkt_len
+                sock-send !wl_sock in arena of tx_buf against pkt_len via net
+                // wl_shm(5)::create_pool(opcode=0, size=16, new_id=10, size=1228800) with SCM_RIGHTS fb_fd
+                store-u32 in arena from (tx_buf + 0)  of 5
+                store-u32 in arena from (tx_buf + 4)  of ((16 * 65536) + 0)
+                store-u32 in arena from (tx_buf + 8)  of 10
+                store-u32 in arena from (tx_buf + 12) of 1228800
+                sock-send-fd !wl_sock !fb_fd in arena of tx_buf against 16 via net
+                // wl_shm_pool(10)::create_buffer(opcode=0, size=32, new_id=11, offset=0, w=640, h=480, stride=2560, format=1)
+                store-u32 in arena from (tx_buf + 0)  of 10
+                store-u32 in arena from (tx_buf + 4)  of ((32 * 65536) + 0)
+                store-u32 in arena from (tx_buf + 8)  of 11
+                store-u32 in arena from (tx_buf + 12) of 0
+                store-u32 in arena from (tx_buf + 16) of 640
+                store-u32 in arena from (tx_buf + 20) of 480
+                store-u32 in arena from (tx_buf + 24) of 2560
+                store-u32 in arena from (tx_buf + 28) of 1
+                sock-send !wl_sock in arena of tx_buf against 32 via net
+                store-u64 in arena from (ctx + 224) of 1
+            } else {
+                out-write of "kres-raycaster: missing required wayland globals\n" via stdout
+                store-u64 in arena from (ctx + 88) of 0
+                break
+            }
+        }
+
+        // xdg_wm_base(6)::ping(0) -> pong
+        if obj_id == 6 and opcode == 0 {
+            load-u32 in arena of (rx_buf + rpos + 8) to pser
+            store-u64 in arena from (tx_buf + 288) of pser
+            wl-build-pong from ctx in arena to pkt_len
+            sock-send !wl_sock in arena of tx_buf against pkt_len via net
+        }
+
+        // xdg_surface(8)::configure(0) -> ack_configure + mark configured & initial frame ready
+        if obj_id == 8 and opcode == 0 {
+            load-u32 in arena of (rx_buf + rpos + 8) to cser
+            store-u64 in arena from (tx_buf + 288) of cser
+            wl-build-ack-configure from ctx in arena to pkt_len
+            sock-send !wl_sock in arena of tx_buf against pkt_len via net
+            store-u64 in arena from (ctx + 80) of 1
+            load-u64 in arena of (ctx + 232) to pending_cb
+            if pending_cb == 0 {
+                store-u64 in arena from (ctx + 248) of 1
+            }
+        }
+
+        // wl_callback(cur_frame_cb)::done(0) -> compositor ready for next vsync frame
+        load-u64 in arena of (ctx + 232) to active_cb
+        if active_cb != 0 and obj_id == active_cb and opcode == 0 {
+            store-u64 in arena from (ctx + 248) of 1
+        }
+
+        // xdg_toplevel(9)::close(1) -> clean exit
+        if obj_id == 9 and opcode == 1 {
+            store-u64 in arena from (ctx + 88) of 0
+        }
+
+        add-val !rpos of msz
+    }
+
+    // Shift remaining partial bytes to start of rx_buf
+    set-val of (total_rx - rpos) to rem
+    set-val of 0 to si
+    looping fuel of rem {
+        load-u8 in arena of (rx_buf + rpos + si) to sb_byte
+        store-u8 in arena from (rx_buf + si) of sb_byte
+        add-val !si of 1
+    }
+    store-u64 in arena from (ctx + 16) of rem
+
+    // Render and commit a frame once configured, buffer created & vsync callback ready
+    load-u64 in arena of (ctx + 88) to still_run
+    load-u64 in arena of (ctx + 80) to is_cfg
+    load-u64 in arena of (ctx + 224) to has_fb
+    load-u64 in arena of (ctx + 248) to f_ready
+    if still_run == 1 and is_cfg == 1 and has_fb == 1 and f_ready == 1 {
+        store-u64 in arena from (ctx + 248) of 0
+        render-frame from ctx in arena fuel
+        wl-build-present-frame from ctx in arena to pkt_len
+        sock-send !wl_sock in arena of tx_buf against pkt_len via net
+
+        load-u64 in arena of (ctx + 120) to fcnt
+        add-val !fcnt of 1
+        store-u64 in arena from (ctx + 120) of fcnt
+
+        // Rotate camera smoothly for next frame
+        load-u64 in arena of (ctx + 112) to cdeg
+        set-val of ((cdeg + 2) % 360) to next_deg
+        store-u64 in arena from (ctx + 112) of next_deg
+
+        clock-ns via clock to t_now
+        store-u64 in arena from (ctx + 136) of t_now
+
+        load-u64 in arena of (ctx + 128) to mf
+        if mf > 0 and fcnt >= mf {
+            store-u64 in arena from (ctx + 88) of 0
+        }
+    }
+}
+
+// Clean linear resource shutdown
+munmap-mem of fb_ptr against 1228800 via fs
+close-fd !fb_fd via fs
+close-sock !wl_sock via net
+seal-exit of 0 via proc
