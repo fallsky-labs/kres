@@ -4,8 +4,12 @@ version = "0.1.0"
 edition = "2021"
 
 [[bin]]
+name = "kres"
+path = "src/bin/kres.rs"
+
+[[bin]]
 name = "kresc"
-path = "src/main.rs"
+path = "src/bin/kresc.rs"
 
 [dependencies]
 kres-arena = { path = "../kres-arena" }

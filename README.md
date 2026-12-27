@@ -78,13 +78,15 @@ sha256sum /tmp/stage2_kresc /tmp/stage3_kresc
 ## Tooling & Ecosystem
 
 ```bash
-kresc [--target x64|arm64|win64|macos-arm64|rust] [--arena-mb N] [--json] <in.kres> <out>
-kresc --manifest [--arena-mb N] <in.kres>     # pre-execution capability/syscall proof
-kresc test <file.kres>                        # native inline test runner
-kresc fmt [--check] <file.kres>...            # canonical formatter
-kresc pkg init|add|lock [--verify]|list       # serverless kres.toml + SHA-256 kres.lock
-kresc lsp                                     # zero-dep JSON-RPC 2.0 Language Server
+kres [--target x64|arm64|win64|macos-arm64|rust] [--arena-mb N] [--json] <in.kres> <out>
+kres --manifest [--arena-mb N] <in.kres>     # pre-execution capability/syscall proof
+kres test <file.kres>                        # native inline test runner
+kres fmt [--check] <file.kres>...            # canonical formatter
+kres pkg init|add|lock [--verify]|list       # serverless kres.toml + SHA-256 kres.lock
+kres lsp                                     # zero-dep JSON-RPC 2.0 Language Server
 ```
+
+*(Also installed as `kresc`.)*
 
 ## Workspace Map (`#![forbid(unsafe_code)]`, 0 external deps)
 

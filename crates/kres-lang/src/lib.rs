@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod checker;
+pub mod cli;
 pub mod emit_arm64;
 pub mod emit_macos_arm64;
 pub mod emit_rust;

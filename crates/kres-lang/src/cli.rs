@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -8,7 +6,7 @@ use std::process::Command;
 
 fn run_tests_cli(in_path: &str) {
     let path = Path::new(in_path);
-    let prog = match kres_lang::parse_file_with_imports(path) {
+    let prog = match crate::parse_file_with_imports(path) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("compile error: {e:?}");
@@ -23,7 +21,7 @@ fn run_tests_cli(in_path: &str) {
     let mut passed = 0usize;
     let mut failed = 0usize;
     for (idx, test) in prog.tests.iter().enumerate() {
-        let ir = match kres_lang::checker::check_test_def(&prog, test) {
+        let ir = match crate::checker::check_test_def(&prog, test) {
             Ok(ir) => ir,
             Err(e) => {
                 println!("FAIL {} (compile error: {e:?})", test.name);
@@ -31,7 +29,7 @@ fn run_tests_cli(in_path: &str) {
                 continue;
             }
         };
-        let artifact = match kres_lang::emit_x64::emit_elf64(&ir) {
+        let artifact = match crate::emit_x64::emit_elf64(&ir) {
             Ok(a) => a,
             Err(e) => {
                 println!("FAIL {} (emit error: {e:?})", test.name);
@@ -107,7 +105,7 @@ fn run_fmt_cli(args: &[String]) {
             eprintln!("failed to read `{f}`: {e}");
             process::exit(1);
         });
-        let formatted = kres_lang::format_kres(&src);
+        let formatted = crate::format_kres(&src);
         if src != formatted {
             if check_only {
                 eprintln!("needs formatting: {f}");
@@ -144,15 +142,15 @@ fn run_pkg_cli(args: &[String]) {
                 eprintln!("Usage: kresc pkg init <name>");
                 process::exit(2);
             }
-            if let Err(e) = kres_lang::pkg::init_package(&cwd, &args[3]) {
+            if let Err(e) = crate::pkg::init_package(&cwd, &args[3]) {
                 eprintln!("pkg error: {e}");
                 process::exit(1);
             }
             println!(
                 "initialized `{}` ({} + {})",
                 args[3],
-                kres_lang::pkg::MANIFEST_FILE,
-                kres_lang::pkg::DEFAULT_ENTRY
+                crate::pkg::MANIFEST_FILE,
+                crate::pkg::DEFAULT_ENTRY
             );
         }
         "add" => {
@@ -187,8 +185,8 @@ fn run_pkg_cli(args: &[String]) {
                 }
             }
             let res = match (dep_path, git_url) {
-                (Some(p), None) => kres_lang::pkg::add_path_dependency(&cwd, dep_name, p),
-                (None, Some(u)) => kres_lang::pkg::add_git_dependency(&cwd, dep_name, u, git_rev),
+                (Some(p), None) => crate::pkg::add_path_dependency(&cwd, dep_name, p),
+                (None, Some(u)) => crate::pkg::add_git_dependency(&cwd, dep_name, u, git_rev),
                 _ => {
                     eprintln!("specify exactly one of --path <dir> or --git <url>");
                     process::exit(2);
@@ -209,9 +207,9 @@ fn run_pkg_cli(args: &[String]) {
                 process::exit(2);
             }
             let res = if verify_only {
-                kres_lang::pkg::verify_lock(&cwd)
+                crate::pkg::verify_lock(&cwd)
             } else {
-                kres_lang::pkg::generate_lock(&cwd)
+                crate::pkg::generate_lock(&cwd)
             };
             match res {
                 Ok(lock) => {
@@ -224,7 +222,7 @@ fn run_pkg_cli(args: &[String]) {
                 }
             }
         }
-        "list" => match kres_lang::pkg::format_dependency_list(&cwd) {
+        "list" => match crate::pkg::format_dependency_list(&cwd) {
             Ok(out) => print!("{out}"),
             Err(e) => {
                 eprintln!("pkg error: {e}");
@@ -238,7 +236,7 @@ fn run_pkg_cli(args: &[String]) {
     }
 }
 
-fn main() {
+pub fn run() {
     let args: Vec<String> = env::args().collect();
     if args.len() >= 2 && args[1] == "test" {
         if args.len() != 3 {
@@ -257,7 +255,7 @@ fn main() {
         return;
     }
     if args.len() >= 2 && args[1] == "lsp" {
-        if let Err(e) = kres_lang::lsp::LspServer::run_stdio() {
+        if let Err(e) = crate::lsp::LspServer::run_stdio() {
             eprintln!("lsp error: {e}");
             process::exit(1);
         }
@@ -294,7 +292,7 @@ fn main() {
                     eprintln!("--arena-mb overflows u64: {mb}");
                     process::exit(2);
                 });
-                if let Err(msg) = kres_lang::emit_x64::validate_arena_size(bytes) {
+                if let Err(msg) = crate::emit_x64::validate_arena_size(bytes) {
                     eprintln!("invalid --arena-mb {mb}: {msg}");
                     process::exit(2);
                 }
@@ -322,11 +320,11 @@ fn main() {
             process::exit(2);
         }
         let in_path = positional[0];
-        let mut ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+        let mut ir = match crate::compile_file_to_ir(Path::new(in_path)) {
             Ok(ir) => ir,
             Err(e) => {
                 if json_mode {
-                    println!("{}", kres_lang::format_compile_error_json(&e));
+                    println!("{}", crate::format_compile_error_json(&e));
                 } else {
                     eprintln!("compile error: {e:?}");
                 }
@@ -336,8 +334,8 @@ fn main() {
         if let Some(sz) = arena_mb_override {
             ir.arena_size = sz;
         }
-        let m = kres_lang::manifest_from_ir(&ir);
-        println!("{}", kres_lang::manifest_to_json(&m));
+        let m = crate::manifest_from_ir(&ir);
+        println!("{}", crate::manifest_to_json(&m));
         return;
     }
 
@@ -357,11 +355,11 @@ fn main() {
 
     match target {
         "x64" => {
-            let mut ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+            let mut ir = match crate::compile_file_to_ir(Path::new(in_path)) {
                 Ok(ir) => ir,
                 Err(e) => {
                     if json_mode {
-                        println!("{}", kres_lang::format_compile_error_json(&e));
+                        println!("{}", crate::format_compile_error_json(&e));
                     } else {
                         eprintln!("compile error: {e:?}");
                     }
@@ -371,12 +369,12 @@ fn main() {
             if let Some(sz) = arena_mb_override {
                 ir.arena_size = sz;
             }
-            let manifest = kres_lang::manifest_from_ir(&ir);
-            let artifact = match kres_lang::emit_x64::emit_elf64(&ir) {
+            let manifest = crate::manifest_from_ir(&ir);
+            let artifact = match crate::emit_x64::emit_elf64(&ir) {
                 Ok(a) => a,
                 Err(e) => {
                     if json_mode {
-                        println!("{}", kres_lang::format_compile_error_json(&e));
+                        println!("{}", crate::format_compile_error_json(&e));
                     } else {
                         eprintln!("compile error: {e:?}");
                     }
@@ -400,7 +398,7 @@ fn main() {
             if json_mode {
                 println!(
                     "{}",
-                    kres_lang::format_compile_ok_json(out_path, artifact.elf.len(), &manifest)
+                    crate::format_compile_ok_json(out_path, artifact.elf.len(), &manifest)
                 );
             } else {
                 eprintln!(
@@ -413,11 +411,11 @@ fn main() {
             }
         }
         "arm64" => {
-            let mut ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+            let mut ir = match crate::compile_file_to_ir(Path::new(in_path)) {
                 Ok(ir) => ir,
                 Err(e) => {
                     if json_mode {
-                        println!("{}", kres_lang::format_compile_error_json(&e));
+                        println!("{}", crate::format_compile_error_json(&e));
                     } else {
                         eprintln!("compile error: {e:?}");
                     }
@@ -427,12 +425,12 @@ fn main() {
             if let Some(sz) = arena_mb_override {
                 ir.arena_size = sz;
             }
-            let manifest = kres_lang::manifest_from_ir(&ir);
-            let artifact = match kres_lang::emit_arm64::emit_arm64_elf64(&ir) {
+            let manifest = crate::manifest_from_ir(&ir);
+            let artifact = match crate::emit_arm64::emit_arm64_elf64(&ir) {
                 Ok(a) => a,
                 Err(e) => {
                     if json_mode {
-                        println!("{}", kres_lang::format_compile_error_json(&e));
+                        println!("{}", crate::format_compile_error_json(&e));
                     } else {
                         eprintln!("compile error: {e:?}");
                     }
@@ -456,7 +454,7 @@ fn main() {
             if json_mode {
                 println!(
                     "{}",
-                    kres_lang::format_compile_ok_json(out_path, artifact.elf.len(), &manifest)
+                    crate::format_compile_ok_json(out_path, artifact.elf.len(), &manifest)
                 );
             } else {
                 eprintln!(
@@ -469,11 +467,11 @@ fn main() {
             }
         }
         "win64" => {
-            let mut ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+            let mut ir = match crate::compile_file_to_ir(Path::new(in_path)) {
                 Ok(ir) => ir,
                 Err(e) => {
                     if json_mode {
-                        println!("{}", kres_lang::format_compile_error_json(&e));
+                        println!("{}", crate::format_compile_error_json(&e));
                     } else {
                         eprintln!("compile error: {e:?}");
                     }
@@ -483,12 +481,12 @@ fn main() {
             if let Some(sz) = arena_mb_override {
                 ir.arena_size = sz;
             }
-            let manifest = kres_lang::manifest_from_ir(&ir);
-            let pe = match kres_lang::emit_win64::emit_win64(&ir) {
+            let manifest = crate::manifest_from_ir(&ir);
+            let pe = match crate::emit_win64::emit_win64(&ir) {
                 Ok(b) => b,
                 Err(e) => {
                     if json_mode {
-                        println!("{}", kres_lang::format_compile_error_json(&e));
+                        println!("{}", crate::format_compile_error_json(&e));
                     } else {
                         eprintln!("compile error: {e:?}");
                     }
@@ -502,7 +500,7 @@ fn main() {
             if json_mode {
                 println!(
                     "{}",
-                    kres_lang::format_compile_ok_json(out_path, pe.len(), &manifest)
+                    crate::format_compile_ok_json(out_path, pe.len(), &manifest)
                 );
             } else {
                 eprintln!(
@@ -515,11 +513,11 @@ fn main() {
             }
         }
         "macos-arm64" => {
-            let mut ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+            let mut ir = match crate::compile_file_to_ir(Path::new(in_path)) {
                 Ok(ir) => ir,
                 Err(e) => {
                     if json_mode {
-                        println!("{}", kres_lang::format_compile_error_json(&e));
+                        println!("{}", crate::format_compile_error_json(&e));
                     } else {
                         eprintln!("compile error: {e:?}");
                     }
@@ -529,12 +527,12 @@ fn main() {
             if let Some(sz) = arena_mb_override {
                 ir.arena_size = sz;
             }
-            let manifest = kres_lang::manifest_from_ir(&ir);
-            let macho = match kres_lang::emit_macos_arm64::emit_macos_arm64(&ir) {
+            let manifest = crate::manifest_from_ir(&ir);
+            let macho = match crate::emit_macos_arm64::emit_macos_arm64(&ir) {
                 Ok(b) => b,
                 Err(e) => {
                     if json_mode {
-                        println!("{}", kres_lang::format_compile_error_json(&e));
+                        println!("{}", crate::format_compile_error_json(&e));
                     } else {
                         eprintln!("compile error: {e:?}");
                     }
@@ -558,7 +556,7 @@ fn main() {
             if json_mode {
                 println!(
                     "{}",
-                    kres_lang::format_compile_ok_json(out_path, macho.len(), &manifest)
+                    crate::format_compile_ok_json(out_path, macho.len(), &manifest)
                 );
             } else {
                 eprintln!(
@@ -571,23 +569,23 @@ fn main() {
             }
         }
         "rust" => {
-            let ir = match kres_lang::compile_file_to_ir(Path::new(in_path)) {
+            let ir = match crate::compile_file_to_ir(Path::new(in_path)) {
                 Ok(ir) => ir,
                 Err(e) => {
                     if json_mode {
-                        println!("{}", kres_lang::format_compile_error_json(&e));
+                        println!("{}", crate::format_compile_error_json(&e));
                     } else {
                         eprintln!("compile error: {e:?}");
                     }
                     process::exit(1);
                 }
             };
-            let manifest = kres_lang::manifest_from_ir(&ir);
-            let rs = match kres_lang::emit_rust::emit_rust_with_runtime("kres_entry", &ir) {
+            let manifest = crate::manifest_from_ir(&ir);
+            let rs = match crate::emit_rust::emit_rust_with_runtime("kres_entry", &ir) {
                 Ok(rs) => rs,
                 Err(e) => {
                     if json_mode {
-                        println!("{}", kres_lang::format_compile_error_json(&e));
+                        println!("{}", crate::format_compile_error_json(&e));
                     } else {
                         eprintln!("compile error: {e:?}");
                     }
@@ -602,7 +600,7 @@ fn main() {
             if json_mode {
                 println!(
                     "{}",
-                    kres_lang::format_compile_ok_json(out_path, byte_len, &manifest)
+                    crate::format_compile_ok_json(out_path, byte_len, &manifest)
                 );
             } else {
                 eprintln!("emitted Rust source -> {out_path}");
