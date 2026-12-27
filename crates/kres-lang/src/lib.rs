@@ -1875,4 +1875,150 @@ seal-exit of 42 via proc
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn hoisted_leaf_loops_preserve_exact_traps_101_102_104_and_break_fuel() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        // 1. OOB hoisted loop triggers trap 104 (buf has 8 bytes, loop reads 9 bytes)
+        let oob_src = r#"
+            cap arena  : Arena
+            cap stdout : Stdout
+            cap fuel   : Fuel
+            set-fuel !fuel of 1000
+            alloc-slab in arena of 8 to buf
+            set-val of 0 to i
+            set-val of 0 to acc
+            looping fuel of 9 {
+                load-u8 in arena of (buf + i) to ch
+                add-val !acc of ch
+                add-val !i of 1
+            }
+            out-num of acc via stdout
+        "#;
+        let (code, _, stderr) = run_elf("hoist_oob", &compile_to_elf64(oob_src).unwrap());
+        assert_eq!(code, 104, "expected trap 104, stderr={stderr}");
+
+        // 2. Under-fueled hoisted loop triggers trap 102 (count=10, fuel=9)
+        let fuel_src = r#"
+            cap arena  : Arena
+            cap stdout : Stdout
+            cap fuel   : Fuel
+            set-fuel !fuel of 9
+            alloc-slab in arena of 16 to buf
+            set-val of 0 to i
+            set-val of 0 to acc
+            looping fuel of 10 {
+                load-u8 in arena of (buf + i) to ch
+                add-val !acc of ch
+                add-val !i of 1
+            }
+            out-num of acc via stdout
+        "#;
+        let (code, _, stderr) = run_elf("hoist_fuel", &compile_to_elf64(fuel_src).unwrap());
+        assert_eq!(code, 102, "expected trap 102, stderr={stderr}");
+
+        // 3. Zero-iteration hoisted loop does NOT trap even with OOB base
+        let zero_src = r#"
+            cap arena  : Arena
+            cap stdout : Stdout
+            cap fuel   : Fuel
+            set-fuel !fuel of 0
+            set-val of 0 to buf
+            set-val of 0 to i
+            set-val of 42 to acc
+            looping fuel of 0 {
+                load-u8 in arena of (buf + i) to ch
+                add-val !acc of ch
+                add-val !i of 1
+            }
+            out-num of acc via stdout
+        "#;
+        let (code, stdout, stderr) = run_elf("hoist_zero", &compile_to_elf64(zero_src).unwrap());
+        assert_eq!(code, 0, "stderr={stderr}");
+        assert_eq!(stdout, "42\n");
+
+        // 4. Loop with `break` keeps exact `fuel-left` accounting
+        let brk_src = r#"
+            cap stdout : Stdout
+            cap fuel   : Fuel
+            set-fuel !fuel of 100
+            set-val of 0 to i
+            looping fuel of 50 {
+                add-val !i of 1
+                if i == 7 {
+                    break
+                }
+            }
+            fuel-left of fuel to rem
+            out-num of i via stdout
+            out-num of rem via stdout
+        "#;
+        let (code, stdout, stderr) = run_elf("hoist_brk_fuel", &compile_to_elf64(brk_src).unwrap());
+        assert_eq!(code, 0, "stderr={stderr}");
+        assert_eq!(stdout, "7\n93\n");
+
+        // 5. Checked shift-sub mul by 31 boundary: exact max safe succeeds, +1 traps 101
+        let mul_ok_src = r#"
+            cap stdout : Stdout
+            set-val of 595056260442243600 to x
+            set-val of (x * 31) to y
+            out-num of y via stdout
+        "#;
+        let (code, stdout, stderr) = run_elf("mul31_ok", &compile_to_elf64(mul_ok_src).unwrap());
+        assert_eq!(code, 0, "stderr={stderr}");
+        assert_eq!(stdout, format!("{}\n", 595_056_260_442_243_600u64 * 31));
+
+        let mul_ovf_src = r#"
+            cap stdout : Stdout
+            set-val of 595056260442243601 to x
+            set-val of (x * 31) to y
+            out-num of y via stdout
+        "#;
+        let (code, _, stderr) = run_elf("mul31_ovf", &compile_to_elf64(mul_ovf_src).unwrap());
+        assert_eq!(code, 101, "expected trap 101, stderr={stderr}");
+
+        // 6. Verify stage3_kresc ALSO enforces traps 104, 102, 101 identically!
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let selfhost_path = manifest_dir.join("../../selfhost/kresc.kres");
+        let selfhost_src = std::fs::read_to_string(&selfhost_path).unwrap();
+        let dir = std::env::temp_dir().join(format!("kres_hoist_s3_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s1 = dir.join("stage1");
+        let s2 = dir.join("stage2");
+        let s3 = dir.join("stage3");
+        std::fs::write(&s1, compile_to_elf64(&selfhost_src).unwrap()).unwrap();
+        std::fs::set_permissions(&s1, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Command::new(&s1).arg(&selfhost_path).arg(&s2).status().unwrap().success());
+        assert!(Command::new(&s2).arg(&selfhost_path).arg(&s3).status().unwrap().success());
+        assert_eq!(std::fs::read(&s2).unwrap(), std::fs::read(&s3).unwrap());
+
+        for (name, src, want_code) in [
+            ("s3_oob", oob_src, 104),
+            ("s3_fuel", fuel_src, 102),
+            ("s3_mul_ovf", mul_ovf_src, 101),
+            ("s3_zero", zero_src, 0),
+        ] {
+            let sp = dir.join(format!("{name}.kres"));
+            let bp = dir.join(name);
+            std::fs::write(&sp, src).unwrap();
+            assert!(
+                Command::new(&s3).arg(&sp).arg(&bp).status().unwrap().success(),
+                "stage3 failed to compile {name}"
+            );
+            let out = Command::new(&bp).output().unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(want_code),
+                "{name}: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if want_code == 0 {
+                assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

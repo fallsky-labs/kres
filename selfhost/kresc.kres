@@ -84,6 +84,35 @@ cap fuel   : Fuel
 //   976 edge_buf     (4096 * 16 B = 65536 B: [caller_fi, callee_fi])
 //   984 edge_cnt
 //   992 ring_err     (0=ok, 1=bad ring syntax, 2=cap ring violation, 3=callee ring violation)
+//   1000 loop_active (0=normal, 1=inside hot leaf loop)
+//   1008 loop_has_break
+//   1016 loop_reg_cnt (0..5 cached scalar slots)
+//   1024 loop_skip_lbl
+//   1032 loop_end_lbl
+//   1040..1160 loop_map_buf (5 * 24 B: [slot, reg, dirty])
+//   1160 loop_hoist_cnt (0..4)
+//   1168 loop_hoist_idx_slot (or 0xFFFFFFFF)
+//   1176 loop_hoist_idx_pos  (or 0xFFFFFFFF)
+//   1200..1328 loop_hoist_buf (4 * 32 B: [stmt_pos, base_slot, idx_slot, width])
+//   1336 loop_var_buf  (64 * 32 B = 2048 B: [slot, ref_cnt, write_cnt, is_opt])
+//   1344 loop_var_cnt
+//   1352 loop_load_buf (16 * 32 B = 512 B: [stmt_pos, base_slot, idx_slot, width])
+//   1360 loop_load_cnt
+//   1368 loop_inc_buf  (16 * 16 B = 256 B: [stmt_pos, idx_slot])
+//   1376 loop_inc_cnt
+//   1384 loop_ok
+//   1392 loop_save_pos
+//   1400 loop_save_line
+//   1408 loop_save_tok_kind
+//   1416 loop_save_tok_val
+//   1424 loop_save_tok_line
+//   1432 loop_save_tok_len
+//   1440 loop_cur_stmt_pos
+//   1448 loop_cur_tok_pos
+//   1456 loop_tmp_dst
+//   1464 loop_tmp_base
+//   1472 loop_tmp_idx
+//   1480 loop_tmp_width
 //
 // Reserved Target .bss Slots:
 //   0..4095    program variables
@@ -191,11 +220,321 @@ def-fn add-ro-fix from ctx against ro_off in arena : Arena {
 
 def-fn emit-mov-imm from ctx against imm in arena : Arena {
     load-u64 in arena of (ctx + 896) to reg
-    set-val of 0x48 to rex
-    if reg >= 8 { set-val of 0x49 to rex }
-    emit-u8 from ctx against rex in arena
-    emit-u8 from ctx against (0xB8 + (reg & 7)) in arena
-    emit-u64 from ctx against imm in arena
+    if imm <= 0xFFFFFFFF {
+        // 32-bit MOV zero-extends bits 32..63 and preserves all flags (5-6 bytes vs 10).
+        if reg >= 8 {
+            emit-u8 from ctx against 0x41 in arena
+        }
+        emit-u8 from ctx against (0xB8 + (reg & 7)) in arena
+        emit-u32 from ctx against imm in arena
+    } else {
+        set-val of 0x48 to rex
+        if reg >= 8 { set-val of 0x49 to rex }
+        emit-u8 from ctx against rex in arena
+        emit-u8 from ctx against (0xB8 + (reg & 7)) in arena
+        emit-u64 from ctx against imm in arena
+    }
+}
+
+def-fn emit-add-r-imm-chk from ctx against imm in arena : Arena {
+    // Expects dst reg in ctx+896. Preserves exact unsigned CF trap 101.
+    load-u64 in arena of (ctx + 896) to reg
+    if imm != 0 {
+        if imm <= 127 {
+            emit-add-r-i8 from ctx against ((reg * 256) + imm) in arena
+        } else {
+            if imm <= 0x7FFFFFFF {
+                if reg == 0 {
+                    emit-u8 from ctx against 0x48 in arena
+                    emit-u8 from ctx against 0x05 in arena
+                } else {
+                    set-val of 0x48 to rex
+                    if reg >= 8 { set-val of 0x49 to rex }
+                    emit-u8 from ctx against rex in arena
+                    emit-u8 from ctx against 0x81 in arena
+                    emit-u8 from ctx against (0xC0 | (reg & 7)) in arena
+                }
+                emit-u32 from ctx against imm in arena
+            } else {
+                store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against imm in arena
+                emit-add-r-r from ctx against ((reg * 256) + 1) in arena
+            }
+        }
+        emit-jcc from ctx against ((0x82 * 65536) + 1) in arena
+    }
+}
+
+def-fn emit-sub-r-imm-chk from ctx against imm in arena : Arena {
+    // Expects dst reg in ctx+896. Preserves exact unsigned CF trap 101.
+    load-u64 in arena of (ctx + 896) to reg
+    if imm != 0 {
+        if imm <= 127 {
+            emit-sub-r-i8 from ctx against ((reg * 256) + imm) in arena
+        } else {
+            if imm <= 0x7FFFFFFF {
+                if reg == 0 {
+                    emit-u8 from ctx against 0x48 in arena
+                    emit-u8 from ctx against 0x2D in arena
+                } else {
+                    set-val of 0x48 to rex
+                    if reg >= 8 { set-val of 0x49 to rex }
+                    emit-u8 from ctx against rex in arena
+                    emit-u8 from ctx against 0x81 in arena
+                    emit-u8 from ctx against (0xE8 | (reg & 7)) in arena
+                }
+                emit-u32 from ctx against imm in arena
+            } else {
+                store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against imm in arena
+                emit-sub-r-r from ctx against ((reg * 256) + 1) in arena
+            }
+        }
+        emit-jcc from ctx against ((0x82 * 65536) + 1) in arena
+    }
+}
+
+def-fn emit-cmp-r-imm from ctx against imm in arena : Arena {
+    // Expects reg in ctx+896 (must not be rcx when imm > i32::MAX).
+    load-u64 in arena of (ctx + 896) to reg
+    if imm <= 127 {
+        set-val of 0x48 to rex
+        if reg >= 8 { set-val of 0x49 to rex }
+        emit-u8 from ctx against rex in arena
+        emit-u8 from ctx against 0x83 in arena
+        emit-u8 from ctx against (0xF8 | (reg & 7)) in arena
+        emit-u8 from ctx against imm in arena
+    } else {
+        if imm <= 0x7FFFFFFF {
+            if reg == 0 {
+                emit-u8 from ctx against 0x48 in arena
+                emit-u8 from ctx against 0x3D in arena
+            } else {
+                set-val of 0x48 to rex
+                if reg >= 8 { set-val of 0x49 to rex }
+                emit-u8 from ctx against rex in arena
+                emit-u8 from ctx against 0x81 in arena
+                emit-u8 from ctx against (0xF8 | (reg & 7)) in arena
+            }
+            emit-u32 from ctx against imm in arena
+        } else {
+            store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against imm in arena
+            emit-cmp-rr from ctx against ((reg * 256) + 1) in arena
+        }
+    }
+}
+
+def-fn emit-and-rax-imm from ctx against mask in arena : Arena {
+    if mask <= 127 {
+        emit-u8 from ctx against 0x48 in arena
+        emit-u8 from ctx against 0x83 in arena
+        emit-u8 from ctx against 0xE0 in arena
+        emit-u8 from ctx against mask in arena
+    } else {
+        if mask <= 0x7FFFFFFF {
+            emit-u8 from ctx against 0x48 in arena
+            emit-u8 from ctx against 0x25 in arena
+            emit-u32 from ctx against mask in arena
+        } else {
+            store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against mask in arena
+            emit-u8 from ctx against 0x48 in arena
+            emit-u8 from ctx against 0x21 in arena
+            emit-u8 from ctx against 0xC8 in arena
+        }
+    }
+}
+
+def-fn emit-or-rax-imm from ctx against imm in arena : Arena {
+    if imm != 0 {
+        if imm <= 127 {
+            emit-u8 from ctx against 0x48 in arena
+            emit-u8 from ctx against 0x83 in arena
+            emit-u8 from ctx against 0xC8 in arena
+            emit-u8 from ctx against imm in arena
+        } else {
+            if imm <= 0x7FFFFFFF {
+                emit-u8 from ctx against 0x48 in arena
+                emit-u8 from ctx against 0x0D in arena
+                emit-u32 from ctx against imm in arena
+            } else {
+                store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against imm in arena
+                emit-u8 from ctx against 0x48 in arena
+                emit-u8 from ctx against 0x09 in arena
+                emit-u8 from ctx against 0xC8 in arena
+            }
+        }
+    }
+}
+
+def-fn emit-xor-rax-imm from ctx against imm in arena : Arena {
+    if imm != 0 {
+        if imm <= 127 {
+            emit-u8 from ctx against 0x48 in arena
+            emit-u8 from ctx against 0x83 in arena
+            emit-u8 from ctx against 0xF0 in arena
+            emit-u8 from ctx against imm in arena
+        } else {
+            if imm <= 0x7FFFFFFF {
+                emit-u8 from ctx against 0x48 in arena
+                emit-u8 from ctx against 0x35 in arena
+                emit-u32 from ctx against imm in arena
+            } else {
+                store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against imm in arena
+                emit-xor-rr from ctx against ((0 * 256) + 1) in arena
+            }
+        }
+    }
+}
+
+def-fn emit-imul-rdx-imm from ctx against imm in arena : Arena {
+    if imm <= 127 {
+        emit-u8 from ctx against 0x48 in arena
+        emit-u8 from ctx against 0x6B in arena
+        emit-u8 from ctx against 0xD2 in arena
+        emit-u8 from ctx against imm in arena
+    } else {
+        if imm <= 0x7FFFFFFF {
+            emit-u8 from ctx against 0x48 in arena
+            emit-u8 from ctx against 0x69 in arena
+            emit-u8 from ctx against 0xD2 in arena
+            emit-u32 from ctx against imm in arena
+        } else {
+            store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against imm in arena
+            emit-u8 from ctx against 0x48 in arena
+            emit-u8 from ctx against 0x0F in arena
+            emit-u8 from ctx against 0xAF in arena
+            emit-u8 from ctx against 0xD1 in arena
+        }
+    }
+}
+
+def-fn emit-mul-const from ctx against d in arena : Arena f : Fuel {
+    // Exact checked unsigned multiply `rax * d` (traps 101 on overflow past 64 bits).
+    set-val of 0 to done
+    if d == 0 {
+        emit-xor-rr from ctx against 0 in arena
+        set-val of 1 to done
+    }
+    if done == 0 and d == 1 {
+        set-val of 1 to done
+    }
+    if done == 0 and (d & (d - 1)) == 0 {
+        set-val of d to tmp
+        set-val of 0 to k
+        looping f of 64 {
+            if tmp == 1 { break }
+            set-val of (tmp / 2) to tmp
+            add-val !k of 1
+        }
+        store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against (0xFFFFFFFFFFFFFFFF / d) in arena
+        emit-cmp-rr from ctx against ((0 * 256) + 1) in arena
+        emit-jcc from ctx against ((0x87 * 65536) + 1) in arena
+        emit-u8 from ctx against 0x48 in arena
+        emit-u8 from ctx against 0xC1 in arena
+        emit-u8 from ctx against 0xE0 in arena
+        emit-u8 from ctx against k in arena
+        set-val of 1 to done
+    }
+    if done == 0 and d < 0xFFFFFFFFFFFFFFFF {
+        set-val of (d + 1) to dp1
+        if (dp1 & (dp1 - 1)) == 0 {
+            set-val of dp1 to tmp2
+            set-val of 0 to k2
+            looping f of 64 {
+                if tmp2 == 1 { break }
+                set-val of (tmp2 / 2) to tmp2
+                add-val !k2 of 1
+            }
+            emit-mov-rr from ctx against ((8 * 256) + 0) in arena
+            store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against (0xFFFFFFFFFFFFFFFF / d) in arena
+            emit-cmp-rr from ctx against ((0 * 256) + 1) in arena
+            emit-jcc from ctx against ((0x87 * 65536) + 1) in arena
+            emit-u8 from ctx against 0x48 in arena
+            emit-u8 from ctx against 0xC1 in arena
+            emit-u8 from ctx against 0xE0 in arena
+            emit-u8 from ctx against k2 in arena
+            emit-sub-r-r from ctx against ((0 * 256) + 8) in arena
+            set-val of 1 to done
+        }
+    }
+    if done == 0 {
+        store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against d in arena
+        emit-u8 from ctx against 0x48 in arena
+        emit-u8 from ctx against 0xF7 in arena
+        emit-u8 from ctx against 0xE1 in arena
+        emit-jcc from ctx against ((0x82 * 65536) + 1) in arena
+    }
+}
+
+def-fn emit-load-indexed from ctx in arena : Arena {
+    // Args in ctx+1456..1480: dst, base, idx, width (1/4/8).
+    load-u64 in arena of (ctx + 1456) to dst
+    load-u64 in arena of (ctx + 1464) to base
+    load-u64 in arena of (ctx + 1472) to idx
+    load-u64 in arena of (ctx + 1480) to width
+    set-val of 0x40 to rex
+    if width == 8 { set-val of (rex | 8) to rex }
+    if dst >= 8 { set-val of (rex | 4) to rex }
+    if idx >= 8 { set-val of (rex | 2) to rex }
+    if base >= 8 { set-val of (rex | 1) to rex }
+    if rex != 0x40 {
+        emit-u8 from ctx against rex in arena
+    }
+    if width == 1 {
+        emit-u8 from ctx against 0x0F in arena
+        emit-u8 from ctx against 0xB6 in arena
+    } else {
+        emit-u8 from ctx against 0x8B in arena
+    }
+    set-val of 0 to mod_b
+    if (base & 7) == 5 { set-val of 0x40 to mod_b }
+    emit-u8 from ctx against (mod_b | ((dst & 7) * 8) | 4) in arena
+    emit-u8 from ctx against (((idx & 7) * 8) | (base & 7)) in arena
+    if (base & 7) == 5 {
+        emit-u8 from ctx against 0 in arena
+    }
+}
+
+def-fn loop-reg-of from ctx against slot in arena : Arena f : Fuel to reg {
+    set-val of 0xFFFFFFFF to reg
+    load-u64 in arena of (ctx + 1000) to act
+    if act == 1 {
+        load-u64 in arena of (ctx + 1016) to cnt
+        set-val of 0 to i
+        looping f of cnt {
+            set-val of (ctx + 1040 + (i * 24)) to ent
+            load-u64 in arena of ent to eslot
+            if eslot == slot {
+                load-u64 in arena of (ent + 8) to reg
+                break
+            }
+            add-val !i of 1
+        }
+    }
+}
+
+def-fn emit-load-var from ctx against packed in arena : Arena f : Fuel {
+    set-val of (packed / 65536) to dst
+    set-val of (packed & 65535) to slot
+    loop-reg-of from ctx against slot in arena f to reg
+    if reg != 0xFFFFFFFF {
+        if dst != reg {
+            emit-mov-rr from ctx against ((dst * 256) + reg) in arena
+        }
+    } else {
+        emit-load-slot from ctx against packed in arena
+    }
+}
+
+def-fn emit-store-var from ctx against packed in arena : Arena f : Fuel {
+    set-val of (packed / 256) to slot
+    set-val of (packed & 255) to src
+    loop-reg-of from ctx against slot in arena f to reg
+    if reg != 0xFFFFFFFF {
+        if reg != src {
+            emit-mov-rr from ctx against ((reg * 256) + src) in arena
+        }
+    } else {
+        emit-store-slot from ctx against packed in arena
+    }
 }
 
 def-fn emit-mov-ro from ctx against packed in arena : Arena {
@@ -501,23 +840,14 @@ def-fn emit-div-const from ctx against d in arena : Arena f : Fuel {
                             emit-shr-r-i8 from ctx against (sh - 1) in arena
                         }
                         if is_rem == 1 {
-                            store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against d in arena
-                            emit-mov-rr from ctx against ((2 * 256) + 0) in arena
-                            emit-u8 from ctx against 0x48 in arena
-                            emit-u8 from ctx against 0x0F in arena
-                            emit-u8 from ctx against 0xAF in arena
-                            emit-u8 from ctx against 0xD1 in arena
+                            emit-imul-rdx-imm from ctx against d in arena
                             emit-mov-rr from ctx against ((0 * 256) + 8) in arena
                             emit-sub-r-r from ctx against ((0 * 256) + 2) in arena
                         }
                     } else {
                         emit-shr-r-i8 from ctx against ((2 * 256) + sh) in arena
                         if is_rem == 1 {
-                            store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against d in arena
-                            emit-u8 from ctx against 0x48 in arena
-                            emit-u8 from ctx against 0x0F in arena
-                            emit-u8 from ctx against 0xAF in arena
-                            emit-u8 from ctx against 0xD1 in arena
+                            emit-imul-rdx-imm from ctx against d in arena
                             emit-mov-rr from ctx against ((0 * 256) + 8) in arena
                             emit-sub-r-r from ctx against ((0 * 256) + 2) in arena
                         } else {
@@ -853,6 +1183,7 @@ def-fn next-tok from ctx in arena : Arena f : Fuel {
     }
 
     store-u64 in arena from (ctx + 208) of ln
+    store-u64 in arena from (ctx + 1448) of pos
 
     if pos >= slen {
         store-u64 in arena from (ctx + 16) of pos
@@ -1100,7 +1431,7 @@ def-fn reduce-op from ctx against op in arena : Arena f : Fuel {
             store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against lv in arena
         }
         if lk == 2 {
-            emit-load-slot from ctx against ((0 * 65536) + lv) in arena
+            emit-load-var from ctx against ((0 * 65536) + lv) in arena f
         }
         emit-binop from ctx against op in arena
     } else {
@@ -1116,7 +1447,7 @@ def-fn reduce-op from ctx against op in arena : Arena f : Fuel {
         }
         if lk == 2 {
             if rk == 0 { emit-u8 from ctx against 0x59 in arena }
-            emit-load-slot from ctx against ((0 * 65536) + lv) in arena
+            emit-load-var from ctx against ((0 * 65536) + lv) in arena f
         }
         if (op == 51 or op == 52) and rk == 1 {
             if op == 51 {
@@ -1126,13 +1457,87 @@ def-fn reduce-op from ctx against op in arena : Arena f : Fuel {
             }
             emit-div-const from ctx against rv in arena f
         } else {
+            set-val of 0 to ro_done
             if rk == 1 {
-                store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against rv in arena
+                if op == 50 {
+                    emit-mul-const from ctx against rv in arena f
+                    set-val of 1 to ro_done
+                }
+                if ro_done == 0 and op == 40 {
+                    store-u64 in arena from (ctx + 896) of 0; emit-add-r-imm-chk from ctx against rv in arena
+                    set-val of 1 to ro_done
+                }
+                if ro_done == 0 and op == 41 {
+                    store-u64 in arena from (ctx + 896) of 0; emit-sub-r-imm-chk from ctx against rv in arena
+                    set-val of 1 to ro_done
+                }
+                if ro_done == 0 and op == 32 {
+                    emit-and-rax-imm from ctx against rv in arena
+                    set-val of 1 to ro_done
+                }
+                if ro_done == 0 and op == 30 {
+                    emit-or-rax-imm from ctx against rv in arena
+                    set-val of 1 to ro_done
+                }
+                if ro_done == 0 and op == 31 {
+                    emit-xor-rax-imm from ctx against rv in arena
+                    set-val of 1 to ro_done
+                }
+                if ro_done == 0 and op >= 20 and op <= 25 {
+                    store-u64 in arena from (ctx + 896) of 0; emit-cmp-r-imm from ctx against rv in arena
+                    if op == 20 { emit-setcc-rax from ctx against 0x94 in arena }
+                    if op == 21 { emit-setcc-rax from ctx against 0x95 in arena }
+                    if op == 22 { emit-setcc-rax from ctx against 0x92 in arena }
+                    if op == 23 { emit-setcc-rax from ctx against 0x96 in arena }
+                    if op == 24 { emit-setcc-rax from ctx against 0x97 in arena }
+                    if op == 25 { emit-setcc-rax from ctx against 0x93 in arena }
+                    set-val of 1 to ro_done
+                }
+                if ro_done == 0 {
+                    store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against rv in arena
+                    emit-binop from ctx against op in arena
+                    set-val of 1 to ro_done
+                }
             }
-            if rk == 2 {
-                emit-load-slot from ctx against ((1 * 65536) + rv) in arena
+            if ro_done == 0 and rk == 2 {
+                loop-reg-of from ctx against rv in arena f to rreg
+                if rreg != 0xFFFFFFFF and (op == 40 or op == 41 or op == 32 or op == 30 or op == 31) {
+                    if op == 40 {
+                        emit-add-r-r from ctx against ((0 * 256) + rreg) in arena
+                        emit-jcc from ctx against ((0x82 * 65536) + 1) in arena
+                    }
+                    if op == 41 {
+                        emit-sub-r-r from ctx against ((0 * 256) + rreg) in arena
+                        emit-jcc from ctx against ((0x82 * 65536) + 1) in arena
+                    }
+                    if op == 32 {
+                        set-val of 0x48 to rex2
+                        if rreg >= 8 { set-val of 0x4C to rex2 }
+                        emit-u8 from ctx against rex2 in arena
+                        emit-u8 from ctx against 0x21 in arena
+                        emit-u8 from ctx against (0xC0 | ((rreg & 7) * 8)) in arena
+                    }
+                    if op == 30 {
+                        set-val of 0x48 to rex2
+                        if rreg >= 8 { set-val of 0x4C to rex2 }
+                        emit-u8 from ctx against rex2 in arena
+                        emit-u8 from ctx against 0x09 in arena
+                        emit-u8 from ctx against (0xC0 | ((rreg & 7) * 8)) in arena
+                    }
+                    if op == 31 {
+                        emit-xor-rr from ctx against ((0 * 256) + rreg) in arena
+                    }
+                    set-val of 1 to ro_done
+                }
+                if ro_done == 0 {
+                    emit-load-var from ctx against ((1 * 65536) + rv) in arena f
+                    emit-binop from ctx against op in arena
+                    set-val of 1 to ro_done
+                }
             }
-            emit-binop from ctx against op in arena
+            if ro_done == 0 {
+                emit-binop from ctx against op in arena
+            }
         }
     }
 
@@ -1282,7 +1687,7 @@ def-fn emit-expr from ctx in arena : Arena f : Fuel {
         store-u64 in arena from (ctx + 896) of 0; emit-mov-imm from ctx against fv in arena
     }
     if fk == 2 {
-        emit-load-slot from ctx against ((0 * 65536) + fv) in arena
+        emit-load-var from ctx against ((0 * 65536) + fv) in arena f
     }
 }
 
@@ -1570,6 +1975,466 @@ def-fn parse-fn-header from ctx in arena : Arena f : Fuel {
     next-tok from ctx in arena f
 }
 
+// ---- Hot Leaf-Loop Analysis & Register Caching ----
+
+def-fn save-lex from ctx in arena : Arena {
+    load-u64 in arena of (ctx + 16)   to v1; store-u64 in arena from (ctx + 1392) of v1
+    load-u64 in arena of (ctx + 200)  to v2; store-u64 in arena from (ctx + 1400) of v2
+    load-u64 in arena of (ctx + 24)   to v3; store-u64 in arena from (ctx + 1408) of v3
+    load-u64 in arena of (ctx + 32)   to v4; store-u64 in arena from (ctx + 1416) of v4
+    load-u64 in arena of (ctx + 208)  to v5; store-u64 in arena from (ctx + 1424) of v5
+    load-u64 in arena of (ctx + 48)   to v6; store-u64 in arena from (ctx + 1432) of v6
+}
+
+def-fn restore-lex from ctx in arena : Arena {
+    load-u64 in arena of (ctx + 1392) to v1; store-u64 in arena from (ctx + 16)   of v1
+    load-u64 in arena of (ctx + 1400) to v2; store-u64 in arena from (ctx + 200)  of v2
+    load-u64 in arena of (ctx + 1408) to v3; store-u64 in arena from (ctx + 24)   of v3
+    load-u64 in arena of (ctx + 1416) to v4; store-u64 in arena from (ctx + 32)   of v4
+    load-u64 in arena of (ctx + 1424) to v5; store-u64 in arena from (ctx + 208)  of v5
+    load-u64 in arena of (ctx + 1432) to v6; store-u64 in arena from (ctx + 48)   of v6
+}
+
+def-fn loop-var-touch from ctx against packed in arena : Arena f : Fuel {
+    // packed = (is_write * 65536) + slot
+    set-val of (packed / 65536) to is_wr
+    set-val of (packed & 65535) to slot
+    load-u64 in arena of (ctx + 1336) to vb
+    load-u64 in arena of (ctx + 1344) to vc
+    set-val of 0 to found
+    set-val of 0 to i
+    looping f of vc {
+        set-val of (vb + (i * 32)) to ent
+        load-u64 in arena of ent to es
+        if es == slot {
+            load-u64 in arena of (ent + 8) to rc
+            store-u64 in arena from (ent + 8) of (rc + 1)
+            if is_wr == 1 {
+                load-u64 in arena of (ent + 16) to wc
+                store-u64 in arena from (ent + 16) of (wc + 1)
+            }
+            set-val of 1 to found
+            break
+        }
+        add-val !i of 1
+    }
+    if found == 0 {
+        if vc >= 64 {
+            store-u64 in arena from (ctx + 1384) of 0
+        } else {
+            // Determine if slot is OptRaw (has present_slot != 0xFFFFFFFF)
+            load-u64 in arena of (ctx + 88) to sb
+            load-u64 in arena of (ctx + 96) to sc
+            load-u64 in arena of (ctx + 192) to cfn
+            set-val of 0 to is_opt
+            set-val of 0 to si
+            looping f of sc {
+                set-val of (sb + (si * 64)) to sent
+                load-u64 in arena of sent to sfn
+                load-u64 in arena of (sent + 8) to sslot
+                if sfn == cfn and sslot == slot {
+                    load-u64 in arena of (sent + 16) to sps
+                    if sps != 0xFFFFFFFF { set-val of 1 to is_opt }
+                    break
+                }
+                add-val !si of 1
+            }
+            set-val of (vb + (vc * 32)) to nent
+            store-u64 in arena from nent of slot
+            store-u64 in arena from (nent + 8) of 1
+            store-u64 in arena from (nent + 16) of is_wr
+            store-u64 in arena from (nent + 24) of is_opt
+            store-u64 in arena from (ctx + 1344) of (vc + 1)
+        }
+    }
+}
+
+def-fn loop-is-leaf-kw from ctx in arena : Arena f : Fuel to kind {
+    // Returns: 0=not-kw, 1=leaf-verb, 2=prep/logic, 3=break, 4=if/else/no, 9=forbidden
+    // Sub-codes for load-u*: 11=load-u8, 14=load-u32, 18=load-u64; 21=add-val
+    set-val of 0 to kind
+    load-u64 in arena of (ctx + 40) to tb
+    kw-eq from ctx against 1 in arena f to e1; if e1 == 1 { set-val of 1 to kind }
+    if kind == 0 { kw-eq from ctx against 2 in arena f to e2; if e2 == 1 { set-val of 21 to kind } }
+    if kind == 0 { kw-eq from ctx against 3 in arena f to e3; if e3 == 1 { set-val of 1 to kind } }
+    if kind == 0 { kw-eq from ctx against 36 in arena f to e36; if e36 == 1 { set-val of 1 to kind } }
+    if kind == 0 { kw-eq from ctx against 37 in arena f to e37; if e37 == 1 { set-val of 1 to kind } }
+    if kind == 0 { kw-eq from ctx against 5 in arena f to e5; if e5 == 1 { set-val of 11 to kind } }
+    if kind == 0 { kw-eq from ctx against 34 in arena f to e34; if e34 == 1 { set-val of 14 to kind } }
+    if kind == 0 { kw-eq from ctx against 6 in arena f to e6; if e6 == 1 { set-val of 18 to kind } }
+    if kind == 0 { kw-eq from ctx against 7 in arena f to e7; if e7 == 1 { set-val of 1 to kind } }
+    if kind == 0 { kw-eq from ctx against 35 in arena f to e35; if e35 == 1 { set-val of 1 to kind } }
+    if kind == 0 { kw-eq from ctx against 8 in arena f to e8; if e8 == 1 { set-val of 1 to kind } }
+    if kind == 0 { kw-eq from ctx against 18 in arena f to e18; if e18 == 1 { set-val of 2 to kind } }
+    if kind == 0 { kw-eq from ctx against 19 in arena f to e19; if e19 == 1 { set-val of 2 to kind } }
+    if kind == 0 { kw-eq from ctx against 20 in arena f to e20; if e20 == 1 { set-val of 2 to kind } }
+    if kind == 0 { kw-eq from ctx against 21 in arena f to e21; if e21 == 1 { set-val of 2 to kind } }
+    if kind == 0 { kw-eq from ctx against 22 in arena f to e22; if e22 == 1 { set-val of 2 to kind } }
+    if kind == 0 { kw-eq from ctx against 23 in arena f to e23; if e23 == 1 { set-val of 2 to kind } }
+    if kind == 0 { kw-eq from ctx against 27 in arena f to e27; if e27 == 1 { set-val of 2 to kind } }
+    if kind == 0 { kw-eq from ctx against 28 in arena f to e28; if e28 == 1 { set-val of 2 to kind } }
+    if kind == 0 { kw-eq from ctx against 43 in arena f to e43; if e43 == 1 { set-val of 3 to kind } }
+    if kind == 0 { kw-eq from ctx against 39 in arena f to e39; if e39 == 1 { set-val of 4 to kind } }
+    if kind == 0 { kw-eq from ctx against 41 in arena f to e41; if e41 == 1 { set-val of 4 to kind } }
+    if kind == 0 { kw-eq from ctx against 40 in arena f to e40; if e40 == 1 { set-val of 4 to kind } }
+    // Check forbidden built-ins / control / calls
+    if kind == 0 {
+        fn-find from ctx against tb in arena f to fi
+        if fi != 0xFFFFFFFF { set-val of 9 to kind }
+    }
+    if kind == 0 { kw-eq from ctx against 0 in arena f to f0; if f0 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 4 in arena f to f4; if f4 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 9 in arena f to f9; if f9 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 10 in arena f to f10; if f10 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 11 in arena f to f11; if f11 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 12 in arena f to f12; if f12 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 13 in arena f to f13; if f13 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 14 in arena f to f14; if f14 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 15 in arena f to f15; if f15 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 16 in arena f to f16; if f16 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 17 in arena f to f17; if f17 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 24 in arena f to f24; if f24 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 25 in arena f to f25; if f25 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 29 in arena f to f29; if f29 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 30 in arena f to f30; if f30 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 31 in arena f to f31; if f31 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 32 in arena f to f32; if f32 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 38 in arena f to f38; if f38 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 42 in arena f to f42; if f42 == 1 { set-val of 9 to kind } }
+    if kind == 0 { kw-eq from ctx against 44 in arena f to f44; if f44 == 1 { set-val of 9 to kind } }
+}
+
+def-fn scan-leaf-loop from ctx in arena : Arena f : Fuel {
+    // Current token must be '{' (15). Analyzes loop body for leaf-loop register caching & hoisting.
+    // Sets ctx+1384 (loop_ok=0/1), ctx+1008 (has_break), ctx+1016 (reg_cnt), ctx+1040.. (reg map),
+    // ctx+1160.. (hoisted loads), ctx+1168/1176 (hoisted inc slot/pos).
+    save-lex from ctx in arena
+    store-u64 in arena from (ctx + 1384) of 1
+    store-u64 in arena from (ctx + 1008) of 0
+    store-u64 in arena from (ctx + 1016) of 0
+    store-u64 in arena from (ctx + 1344) of 0
+    store-u64 in arena from (ctx + 1360) of 0
+    store-u64 in arena from (ctx + 1376) of 0
+    store-u64 in arena from (ctx + 1160) of 0
+    store-u64 in arena from (ctx + 1168) of 0xFFFFFFFF
+    store-u64 in arena from (ctx + 1176) of 0xFFFFFFFF
+
+    load-u64 in arena of (ctx + 40) to tb
+    load-u64 in arena of (ctx + 88) to sb
+    set-val of 1 to depth
+    set-val of 0 to at_stmt
+    set-val of 0 to expect_wr   // 1 after 'to' or '!'
+    set-val of 0 to skip_cap    // 1 after 'in'
+    set-val of 0 to pat_state   // 1..6 for load-u* (a + b), 10..14 for add-val !i of 1
+    set-val of 0 to pat_pos
+    set-val of 0 to pat_w
+    set-val of 0 to pat_a
+    set-val of 0 to pat_b
+    set-val of 1 to at_stmt
+
+    next-tok from ctx in arena f
+    looping f of 4096 {
+        load-u64 in arena of (ctx + 1384) to ok_now
+        if ok_now == 0 { break }
+        load-u64 in arena of (ctx + 24) to tk
+        if tk == 0 {
+            store-u64 in arena from (ctx + 1384) of 0
+            break
+        }
+        if tk == 15 {
+            add-val !depth of 1
+            set-val of 1 to at_stmt
+            set-val of 0 to pat_state
+            next-tok from ctx in arena f
+        } else {
+            if tk == 16 {
+                sub-val !depth of 1
+                if depth == 0 { break }
+                set-val of 1 to at_stmt
+                set-val of 0 to pat_state
+                next-tok from ctx in arena f
+            } else {
+                if tk == 1 {
+                    set-val of 1 to at_stmt
+                    set-val of 0 to expect_wr
+                    set-val of 0 to skip_cap
+                    // If pat_state == 14 (matched add-val !i of 1), commit inc entry
+                    if pat_state == 14 {
+                        load-u64 in arena of (ctx + 1368) to ib
+                        load-u64 in arena of (ctx + 1376) to ic
+                        if ic < 16 {
+                            set-val of (ib + (ic * 16)) to ient
+                            store-u64 in arena from ient of pat_pos
+                            store-u64 in arena from (ient + 8) of pat_a
+                            store-u64 in arena from (ctx + 1376) of (ic + 1)
+                        }
+                    }
+                    set-val of 0 to pat_state
+                    next-tok from ctx in arena f
+                } else {
+                    if tk == 4 {
+                        store-u64 in arena from (ctx + 1384) of 0
+                        break
+                    }
+                    if skip_cap == 1 {
+                        set-val of 0 to skip_cap
+                        next-tok from ctx in arena f
+                    } else {
+                        if tk == 10 {
+                            set-val of 1 to expect_wr
+                            if pat_state == 10 { set-val of 11 to pat_state }
+                            next-tok from ctx in arena f
+                        } else {
+                            if tk == 2 {
+                                loop-is-leaf-kw from ctx in arena f to kk
+                                if kk == 9 {
+                                    store-u64 in arena from (ctx + 1384) of 0
+                                    break
+                                }
+                                if kk == 3 {
+                                    store-u64 in arena from (ctx + 1008) of 1
+                                    set-val of 0 to pat_state
+                                } else {
+                                    if kk == 11 or kk == 14 or kk == 18 {
+                                        if depth == 1 and at_stmt == 1 {
+                                            load-u64 in arena of (ctx + 1448) to pat_pos
+                                            set-val of (kk - 10) to pat_w
+                                            set-val of 1 to pat_state
+                                        }
+                                        set-val of 0 to at_stmt
+                                    } else {
+                                        if kk == 21 {
+                                            if depth == 1 and at_stmt == 1 {
+                                                load-u64 in arena of (ctx + 1448) to pat_pos
+                                                set-val of 10 to pat_state
+                                            }
+                                            set-val of 0 to at_stmt
+                                        } else {
+                                            if kk == 2 {
+                                                kw-eq from ctx against 21 in arena f to is_to
+                                                kw-eq from ctx against 23 in arena f to is_in
+                                                kw-eq from ctx against 18 in arena f to is_of
+                                                if is_to == 1 {
+                                                    set-val of 1 to expect_wr
+                                                    if pat_state == 7 { set-val of 0 to pat_state }
+                                                }
+                                                if is_in == 1 { set-val of 1 to skip_cap }
+                                                if is_of == 1 {
+                                                    if pat_state == 1 { set-val of 2 to pat_state }
+                                                    if pat_state == 12 { set-val of 13 to pat_state }
+                                                }
+                                                set-val of 0 to at_stmt
+                                            } else {
+                                                if kk == 0 {
+                                                    if expect_wr == 1 {
+                                                        sym-intern from ctx against tb in arena f to ws
+                                                        loop-var-touch from ctx against ((1 * 65536) + ws) in arena f
+                                                        if pat_state == 11 {
+                                                            set-val of ws to pat_a
+                                                            set-val of 12 to pat_state
+                                                        }
+                                                        set-val of 0 to expect_wr
+                                                    } else {
+                                                        sym-find from ctx against tb in arena f to sidx
+                                                        if sidx == 0xFFFFFFFF {
+                                                            store-u64 in arena from (ctx + 1384) of 0
+                                                            break
+                                                        }
+                                                        load-u64 in arena of (sb + (sidx * 64) + 8) to rs
+                                                        loop-var-touch from ctx against rs in arena f
+                                                        if pat_state == 3 {
+                                                            set-val of rs to pat_a
+                                                            set-val of 4 to pat_state
+                                                        } else {
+                                                            if pat_state == 5 {
+                                                                set-val of rs to pat_b
+                                                                set-val of 6 to pat_state
+                                                            } else {
+                                                                set-val of 0 to pat_state
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                set-val of 0 to at_stmt
+                                            }
+                                        }
+                                    }
+                                }
+                                next-tok from ctx in arena f
+                            } else {
+                                // Punctuation / operators / ints (strictly reset pat_state on mismatch)
+                                set-val of 0 to next_ps
+                                if pat_state == 2 and tk == 13 { set-val of 3 to next_ps }
+                                if pat_state == 4 and tk == 20 { set-val of 5 to next_ps }
+                                if pat_state == 6 and tk == 14 {
+                                    load-u64 in arena of (ctx + 1352) to lb2
+                                    load-u64 in arena of (ctx + 1360) to lc2
+                                    if lc2 < 16 {
+                                        set-val of (lb2 + (lc2 * 32)) to lent
+                                        store-u64 in arena from lent of pat_pos
+                                        store-u64 in arena from (lent + 8) of pat_a
+                                        store-u64 in arena from (lent + 16) of pat_b
+                                        store-u64 in arena from (lent + 24) of pat_w
+                                        store-u64 in arena from (ctx + 1360) of (lc2 + 1)
+                                    }
+                                    set-val of 7 to next_ps
+                                }
+                                if pat_state == 13 and tk == 3 {
+                                    load-u64 in arena of (ctx + 32) to iv
+                                    if iv == 1 { set-val of 14 to next_ps }
+                                }
+                                set-val of next_ps to pat_state
+                                set-val of 0 to at_stmt
+                                next-tok from ctx in arena f
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Post-pass: verify hoisted load/inc candidates (ONLY when loop_ok==1 && has_break==0)
+    load-u64 in arena of (ctx + 1384) to ok_final
+    load-u64 in arena of (ctx + 1008) to hb_final
+    if ok_final == 1 and hb_final == 0 {
+        load-u64 in arena of (ctx + 1352) to lb3
+        load-u64 in arena of (ctx + 1360) to lc3
+        load-u64 in arena of (ctx + 1368) to ib3
+        load-u64 in arena of (ctx + 1376) to ic3
+        load-u64 in arena of (ctx + 1336) to vb3
+        load-u64 in arena of (ctx + 1344) to vc3
+        set-val of 0 to li
+        looping f of lc3 {
+            set-val of (lb3 + (li * 32)) to lent
+            load-u64 in arena of lent to lpos
+            load-u64 in arena of (lent + 8) to la
+            load-u64 in arena of (lent + 16) to lb
+            load-u64 in arena of (lent + 24) to lw
+            // Find write counts & is_opt for la and lb
+            set-val of 99 to wc_a; set-val of 1 to opt_a
+            set-val of 99 to wc_b; set-val of 1 to opt_b
+            set-val of 0 to vi
+            looping f of vc3 {
+                set-val of (vb3 + (vi * 32)) to vent
+                load-u64 in arena of vent to vs
+                if vs == la { load-u64 in arena of (vent + 16) to wc_a; load-u64 in arena of (vent + 24) to opt_a }
+                if vs == lb { load-u64 in arena of (vent + 16) to wc_b; load-u64 in arena of (vent + 24) to opt_b }
+                add-val !vi of 1
+            }
+            // Check (base=la, idx=lb) or (base=lb, idx=la)
+            set-val of 0xFFFFFFFF to matched_base
+            set-val of 0xFFFFFFFF to matched_idx
+            set-val of 0xFFFFFFFF to matched_inc_pos
+            if wc_a == 0 and opt_a == 0 and wc_b == 1 and opt_b == 0 {
+                set-val of 0 to ii
+                looping f of ic3 {
+                    set-val of (ib3 + (ii * 16)) to ient
+                    load-u64 in arena of ient to ipos
+                    load-u64 in arena of (ient + 8) to islot
+                    if islot == lb and ipos > lpos {
+                        set-val of la to matched_base
+                        set-val of lb to matched_idx
+                        set-val of ipos to matched_inc_pos
+                        break
+                    }
+                    add-val !ii of 1
+                }
+            } else {
+                if wc_b == 0 and opt_b == 0 and wc_a == 1 and opt_a == 0 {
+                    set-val of 0 to ii
+                    looping f of ic3 {
+                        set-val of (ib3 + (ii * 16)) to ient
+                        load-u64 in arena of ient to ipos
+                        load-u64 in arena of (ient + 8) to islot
+                        if islot == la and ipos > lpos {
+                            set-val of lb to matched_base
+                            set-val of la to matched_idx
+                            set-val of ipos to matched_inc_pos
+                            break
+                        }
+                        add-val !ii of 1
+                    }
+                }
+            }
+            if matched_base != 0xFFFFFFFF {
+                load-u64 in arena of (ctx + 1160) to hc
+                if hc < 4 {
+                    set-val of (ctx + 1200 + (hc * 32)) to hent
+                    store-u64 in arena from hent of lpos
+                    store-u64 in arena from (hent + 8) of matched_base
+                    store-u64 in arena from (hent + 16) of matched_idx
+                    store-u64 in arena from (hent + 24) of lw
+                    store-u64 in arena from (ctx + 1160) of (hc + 1)
+                    store-u64 in arena from (ctx + 1168) of matched_idx
+                    store-u64 in arena from (ctx + 1176) of matched_inc_pos
+                }
+            }
+            add-val !li of 1
+        }
+    }
+
+    // Select top 5 scalar U64 slots into ctx+1040..1160 using regs [10, 11, 5, 6, 7]
+    if ok_final == 1 {
+        load-u64 in arena of (ctx + 1336) to vb4
+        load-u64 in arena of (ctx + 1344) to vc4
+        load-u64 in arena of (ctx + 1160) to hc4
+        set-val of 0 to rpicked
+        looping f of 5 {
+            set-val of 0 to best_score
+            set-val of 0xFFFFFFFF to best_idx
+            set-val of 0 to vi
+            looping f of vc4 {
+                set-val of (vb4 + (vi * 32)) to vent
+                load-u64 in arena of vent to vs
+                load-u64 in arena of (vent + 8) to vrc
+                load-u64 in arena of (vent + 24) to vopt
+                if vopt == 0 and vrc > 0 {
+                    set-val of vrc to score
+                    // Boost hoisted base/idx slots
+                    set-val of 0 to hi
+                    looping f of hc4 {
+                        set-val of (ctx + 1200 + (hi * 32)) to hent
+                        load-u64 in arena of (hent + 8) to hb
+                        load-u64 in arena of (hent + 16) to hx
+                        if vs == hb or vs == hx {
+                            add-val !score of 1000000
+                            break
+                        }
+                        add-val !hi of 1
+                    }
+                    if score > best_score {
+                        set-val of score to best_score
+                        set-val of vi to best_idx
+                    }
+                }
+                add-val !vi of 1
+            }
+            if best_idx == 0xFFFFFFFF { break }
+            set-val of (vb4 + (best_idx * 32)) to bent
+            load-u64 in arena of bent to bslot
+            load-u64 in arena of (bent + 16) to bwc
+            // Mark picked so it won't be picked again
+            store-u64 in arena from (bent + 8) of 0
+            set-val of 10 to reg_id
+            if rpicked == 1 { set-val of 11 to reg_id }
+            if rpicked == 2 { set-val of 5 to reg_id }
+            if rpicked == 3 { set-val of 6 to reg_id }
+            if rpicked == 4 { set-val of 7 to reg_id }
+            set-val of (ctx + 1040 + (rpicked * 24)) to ment
+            store-u64 in arena from ment of bslot
+            store-u64 in arena from (ment + 8) of reg_id
+            set-val of 0 to is_dirty
+            if bwc > 0 { set-val of 1 to is_dirty }
+            store-u64 in arena from (ment + 16) of is_dirty
+            add-val !rpicked of 1
+        }
+        store-u64 in arena from (ctx + 1016) of rpicked
+    }
+
+    restore-lex from ctx in arena
+}
+
 // ---- Parse & Emit One Statement (built-in verb or user def-fn call) ----
 
 def-fn emit-open-path from ctx in arena : Arena f : Fuel {
@@ -1586,12 +2451,166 @@ def-fn emit-open-path from ctx in arena : Arena f : Fuel {
 }
 
 def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
+    load-u64 in arena of (ctx + 1448) to cur_spos
+    store-u64 in arena from (ctx + 1440) of cur_spos
     load-u64 in arena of (ctx + 40) to tb
     load-u64 in arena of (ctx + 248) to acc_b
     load-u64 in arena of (ctx + 256) to dat_b
     load-u64 in arena of (ctx + 264) to verb_b
     load-u64 in arena of (ctx + 272) to nom_b
 
+    // Leaf-loop fast paths (bypass SCR_GEN memory traffic for hot statements)
+    set-val of 0 to fast_done
+    load-u64 in arena of (ctx + 1000) to lactive
+    if lactive == 1 {
+        // Fast path 1: hoisted `load-u{8,32,64} in arena of (base + idx) to out`
+        load-u64 in arena of (ctx + 1160) to lhc
+        set-val of 0 to h_found
+        set-val of 0 to hi
+        looping f of lhc {
+            set-val of (ctx + 1200 + (hi * 32)) to hent
+            load-u64 in arena of hent to hpos
+            if hpos == cur_spos {
+                load-u64 in arena of (hent + 8) to hb_slot
+                load-u64 in arena of (hent + 16) to hx_slot
+                load-u64 in arena of (hent + 24) to hw
+                // Consume: load-u* in arena of ( a + b ) to out
+                next-tok from ctx in arena f // in
+                next-tok from ctx in arena f // arena
+                next-tok from ctx in arena f // of
+                next-tok from ctx in arena f // (
+                next-tok from ctx in arena f // a
+                next-tok from ctx in arena f // +
+                next-tok from ctx in arena f // b
+                next-tok from ctx in arena f // )
+                next-tok from ctx in arena f // to
+                next-tok from ctx in arena f // out
+                sym-intern from ctx against tb in arena f to ds
+                next-tok from ctx in arena f
+                load-u64 in arena of (ctx + 24) to etk_h
+                if etk_h == 1 { next-tok from ctx in arena f }
+                loop-reg-of from ctx against hb_slot in arena f to hb_reg
+                if hb_reg == 0xFFFFFFFF {
+                    emit-load-slot from ctx against ((1 * 65536) + hb_slot) in arena
+                    set-val of 1 to hb_reg
+                }
+                loop-reg-of from ctx against hx_slot in arena f to hx_reg
+                if hx_reg == 0xFFFFFFFF {
+                    emit-load-slot from ctx against ((2 * 65536) + hx_slot) in arena
+                    set-val of 2 to hx_reg
+                }
+                loop-reg-of from ctx against ds in arena f to hd_reg
+                set-val of 0 to dst_use
+                if hd_reg != 0xFFFFFFFF { set-val of hd_reg to dst_use }
+                store-u64 in arena from (ctx + 1456) of dst_use
+                store-u64 in arena from (ctx + 1464) of hb_reg
+                store-u64 in arena from (ctx + 1472) of hx_reg
+                store-u64 in arena from (ctx + 1480) of hw
+                emit-load-indexed from ctx in arena
+                if hd_reg == 0xFFFFFFFF {
+                    emit-store-slot from ctx against ((ds * 256) + 0) in arena
+                }
+                set-val of 1 to h_found
+                break
+            }
+            add-val !hi of 1
+        }
+        if h_found == 1 {
+            // Done — skip general statement parser
+            store-u64 in arena from (ctx + 328) of 0
+            set-val of 1 to fast_done
+        }
+        // Fast path 2: `add-val !var of <int>` / `sub-val !var of <int>`
+        if fast_done == 0 {
+            kw-eq from ctx against 2 in arena f to fp_add
+            kw-eq from ctx against 3 in arena f to fp_sub
+            if fp_add == 1 or fp_sub == 1 {
+                str-cpy from nom_b against tb in arena f
+                save-lex from ctx in arena
+                next-tok from ctx in arena f
+                load-u64 in arena of (ctx + 24) to t1
+                if t1 == 10 {
+                    next-tok from ctx in arena f
+                    sym-find from ctx against tb in arena f to sidx_f
+                    if sidx_f != 0xFFFFFFFF {
+                        load-u64 in arena of (ctx + 88) to sbf
+                        load-u64 in arena of (sbf + (sidx_f * 64) + 8) to tslot
+                        next-tok from ctx in arena f
+                        kw-eq from ctx against 18 in arena f to t2_of
+                        if t2_of == 1 {
+                            next-tok from ctx in arena f
+                            load-u64 in arena of (ctx + 24) to t3
+                            load-u64 in arena of (ctx + 32) to imm_f
+                            if t3 == 3 {
+                                next-tok from ctx in arena f
+                                load-u64 in arena of (ctx + 24) to t4
+                                if t4 == 0 or t4 == 1 or t4 == 16 {
+                                    if t4 == 1 { next-tok from ctx in arena f }
+                                    loop-reg-of from ctx against tslot in arena f to treg
+                                    load-u64 in arena of (ctx + 1176) to hinc_pos
+                                    if treg != 0xFFFFFFFF {
+                                        if fp_add == 1 and cur_spos == hinc_pos and imm_f == 1 {
+                                            emit-add-r-i8 from ctx against ((treg * 256) + 1) in arena
+                                        } else {
+                                            store-u64 in arena from (ctx + 896) of treg
+                                            if fp_add == 1 { emit-add-r-imm-chk from ctx against imm_f in arena } else { emit-sub-r-imm-chk from ctx against imm_f in arena }
+                                        }
+                                    } else {
+                                        emit-load-slot from ctx against ((0 * 65536) + tslot) in arena
+                                        if fp_add == 1 and cur_spos == hinc_pos and imm_f == 1 {
+                                            emit-add-r-i8 from ctx against ((0 * 256) + 1) in arena
+                                        } else {
+                                            store-u64 in arena from (ctx + 896) of 0
+                                            if fp_add == 1 { emit-add-r-imm-chk from ctx against imm_f in arena } else { emit-sub-r-imm-chk from ctx against imm_f in arena }
+                                        }
+                                        emit-store-slot from ctx against ((tslot * 256) + 0) in arena
+                                    }
+                                    set-val of 1 to fast_done
+                                }
+                            }
+                        }
+                    }
+                }
+                if fast_done == 0 {
+                    restore-lex from ctx in arena
+                    str-cpy from tb against nom_b in arena f
+                }
+            }
+        }
+        // Fast path 3: `set-val of <expr> to <var>` (falls back if order-free)
+        if fast_done == 0 {
+            kw-eq from ctx against 1 in arena f to fp_set
+            if fp_set == 1 {
+                str-cpy from nom_b against tb in arena f
+                save-lex from ctx in arena
+                next-tok from ctx in arena f
+                kw-eq from ctx against 18 in arena f to is_of_f
+                if is_of_f == 1 {
+                    next-tok from ctx in arena f
+                    load-u64 in arena of (ctx + 24) to chk_s
+                    if chk_s != 4 {
+                        emit-expr from ctx in arena f
+                        kw-eq from ctx against 21 in arena f to is_to_f
+                        if is_to_f == 1 {
+                            next-tok from ctx in arena f
+                            sym-intern from ctx against tb in arena f to ds_f
+                            emit-store-var from ctx against ((ds_f * 256) + 0) in arena f
+                            next-tok from ctx in arena f
+                            load-u64 in arena of (ctx + 24) to etk_s
+                            if etk_s == 1 { next-tok from ctx in arena f }
+                            set-val of 1 to fast_done
+                        } else { abort }
+                    }
+                }
+                if fast_done == 0 {
+                    restore-lex from ctx in arena
+                    str-cpy from tb against nom_b in arena f
+                }
+            }
+        }
+    }
+
+    if fast_done == 0 {
     // Reset per-statement case flags
     store-u64 in arena from (ctx + 296) of 0 // has_str
     store-u64 in arena from (ctx + 304) of 0 // has_gen
@@ -1744,7 +2763,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         if eq == 1 {
             sym-intern from ctx against dat_b in arena f to ds
             emit-load-slot from ctx against ((0 * 65536) + 4097) in arena
-            emit-store-slot from ctx against ((ds * 256) + 0) in arena
+            emit-store-var from ctx against ((ds * 256) + 0) in arena f
             set-val of 1 to done
         }
     }
@@ -1764,12 +2783,12 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
             load-u64 in arena of (ctx + 88) to sb2
             load-u64 in arena of (sb2 + (sidx * 64) + 8) to ts
             emit-load-slot from ctx against ((1 * 65536) + 4097) in arena
-            emit-load-slot from ctx against ((0 * 65536) + ts) in arena
+            emit-load-var from ctx against ((0 * 65536) + ts) in arena f
             if is_add == 1 { emit-binop from ctx against 40 in arena }
             if is_sub == 1 { emit-binop from ctx against 41 in arena }
             if is_mul == 1 { emit-binop from ctx against 50 in arena }
             if is_div == 1 { emit-binop from ctx against 51 in arena }
-            emit-store-slot from ctx against ((ts * 256) + 0) in arena
+            emit-store-var from ctx against ((ts * 256) + 0) in arena f
             set-val of 1 to done
         }
     }
@@ -1850,7 +2869,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
                 emit-u8 from ctx against 0x00 in arena
             }
             sym-intern from ctx against dat_b in arena f to ds
-            emit-store-slot from ctx against ((ds * 256) + 0) in arena
+            emit-store-var from ctx against ((ds * 256) + 0) in arena f
             set-val of 1 to done
         }
     }
@@ -2176,33 +3195,125 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
         if eq == 1 {
             load-u64 in arena of (ctx + 24) to etk2
             if etk2 != 15 { abort }
-            load-u64 in arena of (ctx + 104) to ctr_slot
-            if ctr_slot >= 4096 { abort }
-            store-u64 in arena from (ctx + 104) of (ctr_slot + 1)
             new-lbl from ctx in arena to head_l
             new-lbl from ctx in arena to end_l
-            emit-load-slot from ctx against ((0 * 65536) + 4097) in arena
-            emit-store-slot from ctx against ((ctr_slot * 256) + 0) in arena
-            def-lbl from ctx against head_l in arena
-            emit-load-slot from ctx against ((0 * 65536) + ctr_slot) in arena
-            emit-test-rr from ctx against ((0 * 256) + 0) in arena
-            emit-jcc from ctx against ((0x84 * 65536) + end_l) in arena
-            emit-sub-r-i8 from ctx against ((12 * 256) + 1) in arena
-            emit-jcc from ctx against ((0x82 * 65536) + 2) in arena
-            emit-sub-r-i8 from ctx against ((0 * 256) + 1) in arena
-            emit-store-slot from ctx against ((ctr_slot * 256) + 0) in arena
 
-            // Push loop_end label & block frame (kind = 3)
-            load-u64 in arena of (ctx + 176) to lpb
-            load-u64 in arena of (ctx + 184) to lsp
-            if lsp >= 64 { abort }
-            store-u64 in arena from (lpb + (lsp * 8)) of end_l
-            store-u64 in arena from (ctx + 184) of (lsp + 1)
+            // Try hot leaf-loop optimization when not already inside a leaf loop
+            load-u64 in arena of (ctx + 1000) to already_leaf
+            set-val of 0 to use_leaf
+            if already_leaf == 0 {
+                scan-leaf-loop from ctx in arena f
+                load-u64 in arena of (ctx + 1384) to use_leaf
+            }
 
-            blk-push from ctx against ((3 * 65536) + head_l) in arena
-            load-u64 in arena of (ctx + 216) to bb
-            load-u64 in arena of (ctx + 224) to bsp
-            store-u64 in arena from (bb + ((bsp - 1) * 40) + 16) of end_l
+            if use_leaf == 1 {
+                new-lbl from ctx in arena to skip_l
+                store-u64 in arena from (ctx + 1000) of 1
+                store-u64 in arena from (ctx + 1024) of skip_l
+                store-u64 in arena from (ctx + 1032) of end_l
+                load-u64 in arena of (ctx + 1008) to lhb
+                load-u64 in arena of (ctx + 1016) to lrc
+
+                // Load iteration count into dedicated counter register r15
+                emit-load-slot from ctx against ((15 * 65536) + 4097) in arena
+                emit-test-rr from ctx against ((15 * 256) + 15) in arena
+                emit-jcc from ctx against ((0x84 * 65536) + skip_l) in arena
+
+                // Hoist fuel check & deduction once before loop when no `break`
+                if lhb == 0 {
+                    emit-cmp-rr from ctx against ((12 * 256) + 15) in arena
+                    emit-jcc from ctx against ((0x82 * 65536) + 2) in arena
+                    emit-sub-r-r from ctx against ((12 * 256) + 15) in arena
+                }
+
+                // Load cached scalar slots from .bss into loop registers
+                set-val of 0 to lmi
+                looping f of lrc {
+                    set-val of (ctx + 1040 + (lmi * 24)) to lment
+                    load-u64 in arena of lment to lmslot
+                    load-u64 in arena of (lment + 8) to lmreg
+                    emit-load-slot from ctx against ((lmreg * 65536) + lmslot) in arena
+                    add-val !lmi of 1
+                }
+
+                // Hoist proven arena bounds checks once before loop (trap 104)
+                load-u64 in arena of (ctx + 1160) to lhc
+                set-val of 0 to lhi
+                looping f of lhc {
+                    set-val of (ctx + 1200 + (lhi * 32)) to lhent
+                    load-u64 in arena of (lhent + 8) to lhb_s
+                    load-u64 in arena of (lhent + 16) to lhx_s
+                    load-u64 in arena of (lhent + 24) to lhw
+                    emit-load-var from ctx against ((0 * 65536) + lhb_s) in arena f
+                    emit-load-var from ctx against ((1 * 65536) + lhx_s) in arena f
+                    emit-add-r-r from ctx against ((0 * 256) + 1) in arena
+                    emit-jcc from ctx against ((0x82 * 65536) + 4) in arena
+                    store-u64 in arena from (ctx + 896) of 1; emit-mov-imm from ctx against 0x00609000 in arena
+                    emit-cmp-rr from ctx against ((0 * 256) + 1) in arena
+                    emit-jcc from ctx against ((0x82 * 65536) + 4) in arena
+                    emit-mov-rr from ctx against ((2 * 256) + 0) in arena
+                    emit-add-r-r from ctx against ((2 * 256) + 15) in arena
+                    emit-jcc from ctx against ((0x82 * 65536) + 4) in arena
+                    if lhw > 1 {
+                        emit-add-r-i8 from ctx against ((2 * 256) + (lhw - 1)) in arena
+                        emit-jcc from ctx against ((0x82 * 65536) + 4) in arena
+                    }
+                    emit-cmp-rr from ctx against ((2 * 256) + 13) in arena
+                    emit-jcc from ctx against ((0x87 * 65536) + 4) in arena
+                    add-val !lhi of 1
+                }
+
+                def-lbl from ctx against head_l in arena
+                if lhb == 1 {
+                    emit-test-rr from ctx against ((15 * 256) + 15) in arena
+                    emit-jcc from ctx against ((0x84 * 65536) + end_l) in arena
+                    emit-sub-r-i8 from ctx against ((12 * 256) + 1) in arena
+                    emit-jcc from ctx against ((0x82 * 65536) + 2) in arena
+                    emit-sub-r-i8 from ctx against ((15 * 256) + 1) in arena
+                }
+
+                load-u64 in arena of (ctx + 176) to lpb
+                load-u64 in arena of (ctx + 184) to lsp
+                if lsp >= 64 { abort }
+                store-u64 in arena from (lpb + (lsp * 8)) of end_l
+                store-u64 in arena from (ctx + 184) of (lsp + 1)
+
+                blk-push from ctx against ((3 * 65536) + head_l) in arena
+                load-u64 in arena of (ctx + 216) to bb
+                load-u64 in arena of (ctx + 224) to bsp
+                set-val of (bb + ((bsp - 1) * 40)) to bfe
+                store-u64 in arena from (bfe + 16) of end_l
+                store-u64 in arena from (bfe + 24) of 1
+                store-u64 in arena from (bfe + 32) of skip_l
+            } else {
+                load-u64 in arena of (ctx + 104) to ctr_slot
+                if ctr_slot >= 4096 { abort }
+                store-u64 in arena from (ctx + 104) of (ctr_slot + 1)
+                emit-load-slot from ctx against ((0 * 65536) + 4097) in arena
+                emit-store-slot from ctx against ((ctr_slot * 256) + 0) in arena
+                def-lbl from ctx against head_l in arena
+                emit-load-slot from ctx against ((0 * 65536) + ctr_slot) in arena
+                emit-test-rr from ctx against ((0 * 256) + 0) in arena
+                emit-jcc from ctx against ((0x84 * 65536) + end_l) in arena
+                emit-sub-r-i8 from ctx against ((12 * 256) + 1) in arena
+                emit-jcc from ctx against ((0x82 * 65536) + 2) in arena
+                emit-sub-r-i8 from ctx against ((0 * 256) + 1) in arena
+                emit-store-slot from ctx against ((ctr_slot * 256) + 0) in arena
+
+                // Push loop_end label & block frame (kind = 3)
+                load-u64 in arena of (ctx + 176) to lpb
+                load-u64 in arena of (ctx + 184) to lsp
+                if lsp >= 64 { abort }
+                store-u64 in arena from (lpb + (lsp * 8)) of end_l
+                store-u64 in arena from (ctx + 184) of (lsp + 1)
+
+                blk-push from ctx against ((3 * 65536) + head_l) in arena
+                load-u64 in arena of (ctx + 216) to bb
+                load-u64 in arena of (ctx + 224) to bsp
+                set-val of (bb + ((bsp - 1) * 40)) to bfe
+                store-u64 in arena from (bfe + 16) of end_l
+                store-u64 in arena from (bfe + 24) of 0
+            }
             next-tok from ctx in arena f
             set-val of 1 to done
         }
@@ -2256,6 +3367,7 @@ def-fn emit-verb-stmt from ctx in arena : Arena f : Fuel {
             sym-intern from ctx against dat_b in arena f to ds
             emit-store-slot from ctx against ((ds * 256) + 0) in arena
         }
+    }
     }
 }
 
@@ -2376,8 +3488,34 @@ def-fn emit-stmt-or-ctrl from ctx in arena : Arena f : Fuel {
             load-u64 in arena of (ctx + 184) to lsp
             sub-val !lsp of 1
             store-u64 in arena from (ctx + 184) of lsp
-            emit-jmp from ctx against la in arena
-            def-lbl from ctx against lb in arena
+            if s1 == 1 {
+                load-u64 in arena of (ctx + 1008) to lhb
+                load-u64 in arena of (ctx + 1016) to lrc
+                if lhb == 1 {
+                    emit-jmp from ctx against la in arena
+                } else {
+                    emit-sub-r-i8 from ctx against ((15 * 256) + 1) in arena
+                    emit-jcc from ctx against ((0x85 * 65536) + la) in arena
+                }
+                def-lbl from ctx against lb in arena
+                set-val of 0 to smi
+                looping f of lrc {
+                    set-val of (ctx + 1040 + (smi * 24)) to sment
+                    load-u64 in arena of (sment + 16) to smdirty
+                    if smdirty == 1 {
+                        load-u64 in arena of sment to smslot
+                        load-u64 in arena of (sment + 8) to smreg
+                        emit-store-slot from ctx against ((smslot * 256) + smreg) in arena
+                    }
+                    add-val !smi of 1
+                }
+                store-u64 in arena from (ctx + 1000) of 0
+                store-u64 in arena from (ctx + 1160) of 0
+                def-lbl from ctx against s2 in arena
+            } else {
+                emit-jmp from ctx against la in arena
+                def-lbl from ctx against lb in arena
+            }
         }
         if kind == 6 {
             // def_fn
@@ -2426,13 +3564,131 @@ def-fn emit-stmt-or-ctrl from ctx in arena : Arena f : Fuel {
                         next-tok from ctx in arena f
                         blk-push from ctx against ((4 * 65536) + else_l) in arena
                     } else {
-                        emit-expr from ctx in arena f
-                        emit-test-rr from ctx against ((0 * 256) + 0) in arena
-                        emit-jcc from ctx against ((0x84 * 65536) + else_l) in arena
-                        load-u64 in arena of (ctx + 24) to ot
-                        if ot != 15 { abort }
-                        next-tok from ctx in arena f
-                        blk-push from ctx against ((1 * 65536) + else_l) in arena
+                        // Fast path inside leaf loop for `if var <cmp> imm { ... }`
+                        set-val of 0 to if_fast
+                        load-u64 in arena of (ctx + 1000) to lactive2
+                        if lactive2 == 1 {
+                            load-u64 in arena of (ctx + 40) to tb_sv
+                            load-u64 in arena of (ctx + 272) to nb_sv
+                            str-cpy from nb_sv against tb_sv in arena f
+                            save-lex from ctx in arena
+                            load-u64 in arena of (ctx + 24) to itk0
+                            if itk0 == 2 {
+                                load-u64 in arena of (ctx + 40) to tb_i
+                                sym-find from ctx against tb_i in arena f to xsidx
+                                if xsidx != 0xFFFFFFFF {
+                                    load-u64 in arena of (ctx + 88) to sb_i
+                                    load-u64 in arena of (sb_i + (xsidx * 64) + 8) to xslot
+                                    next-tok from ctx in arena f
+                                    load-u64 in arena of (ctx + 24) to cmp_tk
+                                    if cmp_tk >= 30 and cmp_tk <= 35 {
+                                        next-tok from ctx in arena f
+                                        load-u64 in arena of (ctx + 24) to itk2
+                                        load-u64 in arena of (ctx + 32) to imm_i
+                                        if itk2 == 3 {
+                                            next-tok from ctx in arena f
+                                            load-u64 in arena of (ctx + 24) to ot_i
+                                            if ot_i == 15 {
+                                                // Compute setcc and inverted jcc codes
+                                                set-val of 0x94 to sc_cc; set-val of 0x85 to iv_cc
+                                                if cmp_tk == 31 { set-val of 0x95 to sc_cc; set-val of 0x84 to iv_cc }
+                                                if cmp_tk == 32 { set-val of 0x92 to sc_cc; set-val of 0x83 to iv_cc }
+                                                if cmp_tk == 33 { set-val of 0x96 to sc_cc; set-val of 0x87 to iv_cc }
+                                                if cmp_tk == 34 { set-val of 0x97 to sc_cc; set-val of 0x86 to iv_cc }
+                                                if cmp_tk == 35 { set-val of 0x93 to sc_cc; set-val of 0x82 to iv_cc }
+                                                loop-reg-of from ctx against xslot in arena f to xreg
+                                                // Peek if body is `{ add-val/sub-val !y of 1 }` with no `else`
+                                                set-val of 0 to bl_done
+                                                if xreg != 0xFFFFFFFF {
+                                                    save-lex from ctx in arena
+                                                    next-tok from ctx in arena f
+                                                    skip-nl from ctx in arena f
+                                                    kw-eq from ctx against 2 in arena f to bl_add
+                                                    kw-eq from ctx against 3 in arena f to bl_sub
+                                                    if bl_add == 1 or bl_sub == 1 {
+                                                        next-tok from ctx in arena f
+                                                        load-u64 in arena of (ctx + 24) to bt1
+                                                        if bt1 == 10 {
+                                                            next-tok from ctx in arena f
+                                                            sym-find from ctx against tb_i in arena f to ysidx
+                                                            if ysidx != 0xFFFFFFFF {
+                                                                load-u64 in arena of (sb_i + (ysidx * 64) + 8) to yslot
+                                                                loop-reg-of from ctx against yslot in arena f to yreg
+                                                                if yreg != 0xFFFFFFFF {
+                                                                    next-tok from ctx in arena f
+                                                                    kw-eq from ctx against 18 in arena f to bt_of
+                                                                    if bt_of == 1 {
+                                                                        next-tok from ctx in arena f
+                                                                        load-u64 in arena of (ctx + 24) to bt3
+                                                                        load-u64 in arena of (ctx + 32) to bt3v
+                                                                        if bt3 == 3 and bt3v == 1 {
+                                                                            next-tok from ctx in arena f
+                                                                            skip-nl from ctx in arena f
+                                                                            load-u64 in arena of (ctx + 24) to bt4
+                                                                            if bt4 == 16 {
+                                                                                next-tok from ctx in arena f
+                                                                                kw-eq from ctx against 41 in arena f to has_el
+                                                                                if has_el == 0 {
+                                                                                    // Emit branchless xor ecx,ecx; cmp xreg,imm; set<cc> cl; add/sub yreg,rcx; jc __trap_math
+                                                                                    emit-u8 from ctx against 0x31 in arena
+                                                                                    emit-u8 from ctx against 0xC9 in arena
+                                                                                    store-u64 in arena from (ctx + 896) of xreg
+                                                                                    emit-cmp-r-imm from ctx against imm_i in arena
+                                                                                    emit-u8 from ctx against 0x0F in arena
+                                                                                    emit-u8 from ctx against sc_cc in arena
+                                                                                    emit-u8 from ctx against 0xC1 in arena
+                                                                                    if bl_add == 1 {
+                                                                                        emit-add-r-r from ctx against ((yreg * 256) + 1) in arena
+                                                                                    } else {
+                                                                                        emit-sub-r-r from ctx against ((yreg * 256) + 1) in arena
+                                                                                    }
+                                                                                    emit-jcc from ctx against ((0x82 * 65536) + 1) in arena
+                                                                                    set-val of 1 to bl_done
+                                                                                    set-val of 1 to if_fast
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if bl_done == 0 {
+                                                        restore-lex from ctx in arena
+                                                    }
+                                                }
+                                                if bl_done == 0 {
+                                                    set-val of xreg to cmpreg
+                                                    if cmpreg == 0xFFFFFFFF {
+                                                        emit-load-slot from ctx against ((0 * 65536) + xslot) in arena
+                                                        set-val of 0 to cmpreg
+                                                    }
+                                                    store-u64 in arena from (ctx + 896) of cmpreg
+                                                    emit-cmp-r-imm from ctx against imm_i in arena
+                                                    emit-jcc from ctx against ((iv_cc * 65536) + else_l) in arena
+                                                    next-tok from ctx in arena f
+                                                    blk-push from ctx against ((1 * 65536) + else_l) in arena
+                                                    set-val of 1 to if_fast
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if if_fast == 0 {
+                                restore-lex from ctx in arena
+                                str-cpy from tb_sv against nb_sv in arena f
+                            }
+                        }
+                        if if_fast == 0 {
+                            emit-expr from ctx in arena f
+                            emit-test-rr from ctx against ((0 * 256) + 0) in arena
+                            emit-jcc from ctx against ((0x84 * 65536) + else_l) in arena
+                            load-u64 in arena of (ctx + 24) to ot
+                            if ot != 15 { abort }
+                            next-tok from ctx in arena f
+                            blk-push from ctx against ((1 * 65536) + else_l) in arena
+                        }
                     }
                 } else {
                     emit-verb-stmt from ctx in arena f
@@ -2543,7 +3799,10 @@ arg-copy of 1 in arena via args to in_path
 arg-copy of 2 in arena via args to out_path
 
 // Allocate compiler arena slabs (total ~2.45 MiB / 4.00 MiB)
-alloc-slab in arena of 1024    to ctx
+alloc-slab in arena of 2048    to ctx
+alloc-slab in arena of 2048    to loop_var_buf
+alloc-slab in arena of 512     to loop_load_buf
+alloc-slab in arena of 256     to loop_inc_buf
 alloc-slab in arena of 262144  to src_buf
 alloc-slab in arena of 65536   to tok_buf
 alloc-slab in arena of 1048576 to code_buf
@@ -2605,6 +3864,19 @@ store-u64 in arena from (ctx + 968) of ring_buf
 store-u64 in arena from (ctx + 976) of edge_buf
 store-u64 in arena from (ctx + 984) of 0
 store-u64 in arena from (ctx + 992) of 0
+store-u64 in arena from (ctx + 1000) of 0
+store-u64 in arena from (ctx + 1008) of 0
+store-u64 in arena from (ctx + 1016) of 0
+store-u64 in arena from (ctx + 1160) of 0
+store-u64 in arena from (ctx + 1168) of 0xFFFFFFFF
+store-u64 in arena from (ctx + 1176) of 0xFFFFFFFF
+store-u64 in arena from (ctx + 1336) of loop_var_buf
+store-u64 in arena from (ctx + 1344) of 0
+store-u64 in arena from (ctx + 1352) of loop_load_buf
+store-u64 in arena from (ctx + 1360) of 0
+store-u64 in arena from (ctx + 1368) of loop_inc_buf
+store-u64 in arena from (ctx + 1376) of 0
+store-u64 in arena from (ctx + 1384) of 0
 set-val of 0 to rzi
 looping fuel of 768 {
     store-u64 in arena from (ring_buf + (rzi * 8)) of 0
