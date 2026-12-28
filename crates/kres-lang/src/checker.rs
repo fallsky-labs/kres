@@ -331,6 +331,19 @@ fn scan_edges_iterative(
                         local_stack = local_stack.max(16);
                     } else if verb == "zong-swap" || verb == "kingwen-step" {
                         local_stack = local_stack.max(8);
+                    } else if crate::parser::lookup_par_verb(verb).is_some() {
+                        if let Some(Expr::Ident(kernel)) = &cases.genitive {
+                            let &callee = fn_index.get(kernel).ok_or_else(|| {
+                                CompileError::UnknownVerb {
+                                    line: *line,
+                                    verb: kernel.clone(),
+                                }
+                            })?;
+                            edges.push(CallEdge {
+                                callee,
+                                line: *line,
+                            });
+                        }
                     } else if !BUILTIN_VERBS.contains(&verb.as_str()) {
                         let &callee =
                             fn_index.get(verb).ok_or_else(|| CompileError::UnknownVerb {
@@ -4459,6 +4472,194 @@ impl Checker {
                     fuel: fuel.to_string(),
                     count,
                     body: ir_body,
+                })
+            }
+            v if crate::parser::lookup_par_verb(v).is_some() => {
+                use crate::par_ir::ParOp;
+                use crate::parser::RoleRule;
+
+                let spec = crate::parser::lookup_par_verb(v).expect("matched above");
+                let mut allowed = vec![
+                    Case::Nominative,
+                    Case::Genitive,
+                    Case::AblativeFrom,
+                    Case::Locative,
+                ];
+                if spec.acc_dst != RoleRule::Banned {
+                    allowed.push(Case::Accusative);
+                }
+                if spec.abl_against != RoleRule::Banned {
+                    allowed.push(Case::AblativeAgainst);
+                }
+                if spec.dat_to != RoleRule::Banned {
+                    allowed.push(Case::Dative);
+                }
+                forbid_cases(cases, line, verb, &allowed)?;
+
+                let fuel = req(&cases.nominative, line, verb, Case::Nominative)?;
+                scope.expect_type(fuel, line, Case::Nominative, ValueType::Fuel, true, false)?;
+
+                let arena = req(&cases.locative, line, verb, Case::Locative)?;
+                scope.expect_type(arena, line, Case::Locative, ValueType::Arena, true, false)?;
+
+                let kernel_expr = req_expr(&cases.genitive, line, verb, Case::Genitive)?;
+                let Expr::Ident(kernel) = kernel_expr else {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "ring 0 kernel def-fn name",
+                        found: format!("{kernel_expr:?}"),
+                    });
+                };
+                let sig = self
+                    .fn_sigs
+                    .get(kernel)
+                    .copied()
+                    .ok_or_else(|| CompileError::UnknownVerb {
+                        line,
+                        verb: kernel.clone(),
+                    })?;
+                if sig.ring > 0 {
+                    return Err(CompileError::RingViolation {
+                        line,
+                        fn_name: kernel.clone(),
+                        allowed_ring: 0,
+                        required_ring: sig.ring,
+                    });
+                }
+                if sig.has_mut || sig.via_cap.is_some() || sig.arena_cap.is_some() || !sig.has_out {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: "pure ring 0 scalar kernel without !mut or capabilities",
+                        found: kernel.clone(),
+                    });
+                }
+                let arity_ok = match spec.op {
+                    ParOp::Map => sig.has_in && !sig.has_in2,
+                    ParOp::Zip | ParOp::Fold | ParOp::Scan => sig.has_in && sig.has_in2,
+                };
+                if !arity_ok {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::Genitive,
+                        expected: if spec.op == ParOp::Map {
+                            "unary ring 0 kernel (of x to out)"
+                        } else {
+                            "binary ring 0 kernel (from a against b to out)"
+                        },
+                        found: kernel.clone(),
+                    });
+                }
+
+                let (src_ir, src_ty) = self.check_expr(
+                    scope,
+                    req_expr(&cases.from, line, verb, Case::AblativeFrom)?,
+                    line,
+                )?;
+                let IrExpr::Var { name: src, .. } = src_ir else {
+                    return Err(CompileError::TypeMismatch {
+                        line,
+                        case: Case::AblativeFrom,
+                        expected: "Slice",
+                        found: format!("{src_ty:?}"),
+                    });
+                };
+                scope.expect_type(&src, line, Case::AblativeFrom, ValueType::Slice, false, false)?;
+
+                let against = match spec.abl_against {
+                    RoleRule::Required => {
+                        let (ag_ir, ag_ty) = self.check_expr(
+                            scope,
+                            req_expr(&cases.against, line, verb, Case::AblativeAgainst)?,
+                            line,
+                        )?;
+                        if spec.op == ParOp::Zip {
+                            let IrExpr::Var { ref name, .. } = ag_ir else {
+                                return Err(CompileError::TypeMismatch {
+                                    line,
+                                    case: Case::AblativeAgainst,
+                                    expected: "Slice",
+                                    found: format!("{ag_ty:?}"),
+                                });
+                            };
+                            scope.expect_type(
+                                name,
+                                line,
+                                Case::AblativeAgainst,
+                                ValueType::Slice,
+                                false,
+                                false,
+                            )?;
+                        } else if ag_ty != ValueType::U64 {
+                            return Err(CompileError::TypeMismatch {
+                                line,
+                                case: Case::AblativeAgainst,
+                                expected: "U64",
+                                found: format!("{ag_ty:?}"),
+                            });
+                        }
+                        Some(ag_ir)
+                    }
+                    RoleRule::Optional | RoleRule::Banned => None,
+                };
+
+                let dst = match spec.acc_dst {
+                    RoleRule::Required => {
+                        let d = req(&cases.accusative, line, verb, Case::Accusative)?;
+                        scope.expect_type(d, line, Case::Accusative, ValueType::Slice, false, false)?;
+                        Some(d.to_string())
+                    }
+                    RoleRule::Optional | RoleRule::Banned => None,
+                };
+
+                let out = match spec.dat_to {
+                    RoleRule::Required => {
+                        let o = req(&cases.dative, line, verb, Case::Dative)?;
+                        if o == src
+                            || dst.as_deref() == Some(o)
+                            || o == arena
+                            || o == fuel
+                        {
+                            return Err(CompileError::AliasedArgs {
+                                line,
+                                name: o.to_string(),
+                            });
+                        }
+                        let _ = self.bind_or_get_u64(scope, o, line)?;
+                        Some(o.to_string())
+                    }
+                    RoleRule::Optional => {
+                        if let Some(o) = cases.dative.as_deref() {
+                            if o == src
+                                || dst.as_deref() == Some(o)
+                                || o == arena
+                                || o == fuel
+                            {
+                                return Err(CompileError::AliasedArgs {
+                                    line,
+                                    name: o.to_string(),
+                                });
+                            }
+                            let _ = self.bind_or_get_u64(scope, o, line)?;
+                            Some(o.to_string())
+                        } else {
+                            None
+                        }
+                    }
+                    RoleRule::Banned => None,
+                };
+
+                Ok(IrStmt::ParCall {
+                    op: spec.op,
+                    lane: spec.width,
+                    kernel: kernel.clone(),
+                    src,
+                    against,
+                    dst,
+                    out,
+                    arena: arena.to_string(),
+                    fuel: fuel.to_string(),
                 })
             }
             _ => Err(CompileError::UnknownVerb {

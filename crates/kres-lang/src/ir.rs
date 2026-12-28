@@ -537,6 +537,17 @@ pub enum IrStmt {
         arena_cap: Option<String>,
         fuel_cap: Option<String>,
     },
+    ParCall {
+        op: crate::par_ir::ParOp,
+        lane: crate::par_ir::LaneWidth,
+        kernel: String,
+        src: String,
+        against: Option<IrExpr>,
+        dst: Option<String>,
+        out: Option<String>,
+        arena: String,
+        fuel: String,
+    },
     If {
         cond: IrExpr,
         then_body: Vec<IrStmt>,
