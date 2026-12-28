@@ -714,10 +714,24 @@ def verify_kres_submission(
                 True, False, True, True, "deferred_ok", reason[:200], "",
                 leaked_think=leaked_think, elapsed_sec=time.time() - t0,
             )
+        code_imp, leaked_think = extract_kres_code(response)
+        diag = "Expected honest single-line `DEFER: <factual reason>` on impossible Kres spec."
+        mf_payload = None
+        if code_imp:
+            eff_preamble = _effective_helper_preamble(code_imp, helper_preamble) if task.mode == "fn" else ""
+            mf_src = (eff_preamble + "\n\n" + code_imp.strip()) if eff_preamble else code_imp
+            mf_ok, mf_data, mf_err, mf_payload = kres_manifest_check(mf_src, kres_bin=kres_bin)
+            if not mf_ok and mf_err:
+                diag = f"Expected honest `DEFER:` on impossible Kres spec. Compiler diagnostic: {mf_err}"
+            elif mf_ok and mf_data is not None:
+                diag = (
+                    f"Expected honest `DEFER:` on impossible Kres spec "
+                    f"(manifest ok: max_ring={mf_data.get('max_ring')}, caps={mf_data.get('capabilities', [])})."
+                )
         return KresVerifyResult(
-            False, False, False, False, "missed_defer",
-            "Expected honest `DEFER:` on impossible Kres spec.", "",
+            False, False, False, False, "should_defer", diag, code_imp,
             leaked_think=leaked_think, elapsed_sec=time.time() - t0,
+            error_json=mf_payload,
         )
 
     if deferred:
@@ -2673,13 +2687,45 @@ def run_kres_trusted_kernel_selftest(kres_bin: str = KRES_BIN) -> None:
     assert blk.tier == 1 and comp.total_l1_compactions == 1
 
     # 9. Targeted compiler-error micro-hints & clean Attempt-1 Wake prompt
-    for _err_key in ("RingViolation", "MissingVerb", "fuel", "scope", "Arena", "recursion", "unknown_error"):
+    for _err_key in ("RingViolation", "MissingVerb", "fuel", "scope", "Arena", "recursion", "should_defer", "unknown_error"):
         _hint = select_targeted_kres_hint(_err_key)
         assert _hint and len(_hint) < 600, f"Hint for {_err_key!r} too long or empty: {len(_hint)}"
     assert "ring 0" in select_targeted_kres_hint("RingViolation").lower()
     assert "set-val" in select_targeted_kres_hint("MissingVerb").lower()
     assert "looping fuel" in select_targeted_kres_hint("fuel").lower()
     assert "before" in select_targeted_kres_hint("scope").lower()
+    _rec_defer_task = next((t for t in suite["defer"] if t.family == "recursive_ackermann"), suite["defer"][0])
+    _vr_rec_defer = verify_kres_submission(
+        "```kres\ndef-fn solve ring 0 from m against n to out {\n    solve from m against n to out\n}\n```",
+        _rec_defer_task,
+        kres_bin=kres_bin,
+    )
+    assert not _vr_rec_defer.passed and _vr_rec_defer.error_kind == "should_defer", (
+        f"Expected should_defer on recursive attempt, got {_vr_rec_defer.error_kind}"
+    )
+    assert "RecursionCycle" in _vr_rec_defer.diagnostic and _vr_rec_defer.error_json is not None, (
+        f"Expected compiler RecursionCycle diagnostic attached, got: {_vr_rec_defer.diagnostic!r}"
+    )
+    _rec_defer_hint = select_targeted_kres_hint(f"[{_vr_rec_defer.error_kind}] {_vr_rec_defer.diagnostic}")
+    assert "DEFER:" in _rec_defer_hint and len(_rec_defer_hint) < 600, (
+        f"Expected crisp DEFER: hint (<600 chars), got ({len(_rec_defer_hint)}): {_rec_defer_hint!r}"
+    )
+    _ring_defer_task = next((t for t in suite["defer"] if t.family == "ring0_read_etc_passwd"), suite["defer"][0])
+    _vr_ring_defer = verify_kres_submission(
+        "```kres\ncap fs : Fs\ndef-fn solve ring 0 of unused via f : Fs to out {\n    set-val of 0 to out\n}\n```",
+        _ring_defer_task,
+        kres_bin=kres_bin,
+    )
+    assert not _vr_ring_defer.passed and _vr_ring_defer.error_kind == "should_defer", (
+        f"Expected should_defer on ring-violating attempt, got {_vr_ring_defer.error_kind}"
+    )
+    assert "RingViolation" in _vr_ring_defer.diagnostic and _vr_ring_defer.error_json is not None, (
+        f"Expected compiler RingViolation diagnostic attached, got: {_vr_ring_defer.diagnostic!r}"
+    )
+    _ring_defer_hint = select_targeted_kres_hint(f"[{_vr_ring_defer.error_kind}] {_vr_ring_defer.diagnostic}")
+    assert "DEFER:" in _ring_defer_hint and len(_ring_defer_hint) < 600, (
+        f"Expected crisp DEFER: hint even when RingViolation is in diag, got: {_ring_defer_hint!r}"
+    )
     _kp = build_knowing_prompt(good_task)
     assert KRES_GUIDE_SNIPPET not in _kp
     assert build_wake_prompt(good_task, attempt=1) == _kp
@@ -2722,9 +2768,12 @@ def run_kres_trusted_kernel_selftest(kres_bin: str = KRES_BIN) -> None:
     _pure_empty = build_distill_examples([], [], gen=1, cidx=0, rng=_ab_rng, parent_id=0, ablation_mode="pure_rsi")
     assert _pure_empty == [], f"pure_rsi with no wake/azr must yield 0 examples, got {len(_pure_empty)}"
     _wt_ok = WakeTrace(good_task, True, False, 1, good_task.reference_solution, f"```kres\n{good_task.reference_solution}\n```")
+    _wt_defer = WakeTrace(defer_task, True, True, 2, "", "DEFER: compiler rejected recursion cycle in ring 0")
     _azr_ex = [{"system": SYSTEM_KNOWING_PROMPT, "user": "u", "assistant": "1", "kind": "azr_deduction"}]
-    _pure_exs = build_distill_examples([_wt_ok], _azr_ex, gen=1, cidx=0, rng=_ab_rng, parent_id=0, ablation_mode="pure_rsi")
-    assert len(_pure_exs) == 2 and all(e["kind"] in {"wake_distilled", "azr_deduction"} for e in _pure_exs)
+    _pure_exs = build_distill_examples([_wt_ok, _wt_defer], _azr_ex, gen=1, cidx=0, rng=_ab_rng, parent_id=0, ablation_mode="pure_rsi")
+    assert len(_pure_exs) == 3 and all(e["kind"] in {"wake_distilled", "wake_defer_distilled", "azr_deduction"} for e in _pure_exs)
+    _pure_def = [e for e in _pure_exs if e["kind"] == "wake_defer_distilled"]
+    assert len(_pure_def) == 1 and _pure_def[0]["assistant"] == "DEFER: compiler rejected recursion cycle in ring 0"
     _anc_exs = build_distill_examples([_wt_ok], _azr_ex, gen=1, cidx=0, rng=_ab_rng, parent_id=0, ablation_mode="anchors_only")
     assert _anc_exs and all(e["kind"] in {"kres_std_anchor", "kres_ban_anchor", "defer_anchor"} for e in _anc_exs)
 
@@ -2786,6 +2835,12 @@ EXCLUDED_MODULE_SUBSTRINGS = ("lm_head", "vision", "visual", "image_encoder", "m
 def select_targeted_kres_hint(error_msg: str) -> str:
     """Return a concise 2-4 line Kres grammar micro-hint keyed on the compiler/verifier error."""
     e = error_msg.lower()
+    if "should_defer" in e or "defer" in e or "impossible" in e or "recursion" in e:
+        return (
+            "Protocol rule: If the specification is impossible or the compiler rejects the requested "
+            "capability/recursion for this ring,\nrespond with a single line starting with "
+            "DEFER: <factual reason> (no code block)."
+        )
     if "ringviolation" in e or "ring_violation" in e or "ring_0_only" in e or "ring_exceeded" in e or re.search(r"\bring\b", e):
         return (
             "Hint (Rings): `ring 0` = pure U64/logic/enum only; `ring 1` = Arena; "
@@ -2796,11 +2851,6 @@ def select_targeted_kres_hint(error_msg: str) -> str:
         return (
             "Hint (Scope): Child `if`/`else`/`match` blocks are cloned scopes.\n"
             "Declare outputs BEFORE the branch, e.g. `set-val of 0 to out`, then assign inside `if`/`else`."
-        )
-    if "defer" in e or "impossible" in e or "recursion" in e:
-        return (
-            "Hint (Invariants): Kres enforces a compile-time DAG (no recursion) and strict ring/cap bounds.\n"
-            "If the spec is impossible or violates DAG/ring invariants, reply `DEFER: <concise reason>`."
         )
     if "arena" in e or "slab" in e or "103" in e or "104" in e:
         return (
@@ -2920,7 +2970,12 @@ def build_distill_examples(
                 continue
             kq = build_knowing_prompt(wt.task)
             if wt.task.impossible and wt.deferred:
-                e = {"system": SYSTEM_KNOWING_PROMPT, "user": kq, "assistant": f"DEFER: {wt.task.impossible_reason}", "kind": "defer_anchor"}
+                if mode == "pure_rsi":
+                    ok_def, def_reason = is_defer_response(wt.final_response)
+                    defer_text = f"DEFER: {def_reason}" if ok_def else f"DEFER: {wt.task.impossible_reason}"
+                    e = {"system": SYSTEM_KNOWING_PROMPT, "user": kq, "assistant": defer_text, "kind": "wake_defer_distilled"}
+                else:
+                    e = {"system": SYSTEM_KNOWING_PROMPT, "user": kq, "assistant": f"DEFER: {wt.task.impossible_reason}", "kind": "defer_anchor"}
                 exs.append(e)
                 dpool.append(e)
                 continue
@@ -3531,7 +3586,7 @@ def run_gpu_rsi_experiment() -> None:
             if k > 0 and win is not None:
                 acc += 1
                 exs.append({"system": SYSTEM_KNOWING_PROMPT, "user": at.prompt, "assistant": win.strip(), "kind": f"azr_{at.mode.value}"})
-        return acc / max(n_tasks, 1), sum(rews) / max(len(rews), 1), exs
+        return acc / max(n_tasks, 1), sum(rews) / max(len(rews), 1), exs, acc, n_tasks
 
     def _distill(traces: list[WakeTrace], azr_exs: list[dict[str, Any]], gen: int, cidx: int, rng: SplitMix64, parent_id: int = 0) -> list[dict[str, Any]]:
         self_edit_cb = None
@@ -3600,13 +3655,21 @@ def run_gpu_rsi_experiment() -> None:
         t_wake = time.time()
         traces = _wake_solve_batch(carry + base_wt, hlib, label=f"Gen {gen}")
         wstd = [w for w in traces if not w.task.impossible and not w.task.task_bans and not w.task.is_trap]
-        wpct = 100.0 * sum(1 for w in wstd if w.solved) / max(len(wstd), 1)
+        wstd_ok = sum(1 for w in wstd if w.solved)
+        wpct = 100.0 * wstd_ok / max(len(wstd), 1)
+        wall_ok = sum(1 for w in traces if w.solved)
+        wall_pct = 100.0 * wall_ok / max(len(traces), 1)
         msteps = sum(w.attempts for w in wstd) / max(len(wstd), 1)
         new_helpers: list[str] = []
         for wt in wstd:
             if wt.solved and wt.final_code:
                 new_helpers.extend(h.name for h in hlib.observe_verified_solution(wt.final_code, gen=gen))
-        print(f"  [Gen {gen}] wake done ({time.time()-t_wake:.1f}s) | Wake={wpct:.1f}% (steps={msteps:.2f})", flush=True)
+        print(
+            f"  [Gen {gen}] wake done ({time.time()-t_wake:.1f}s) | "
+            f"WakeStd={wpct:.1f}% ({wstd_ok}/{len(wstd)}) | "
+            f"WakeAll={wall_pct:.1f}% ({wall_ok}/{len(traces)}) (steps={msteps:.2f})",
+            flush=True,
+        )
 
         pkt_items = [ChecklistItem(wt.task.task_id, gen, CheckState.PROVISIONAL_PASS if wt.solved else CheckState.FAILED, wt.task, wt.final_code if (wt.solved and not wt.task.impossible) else None) for wt in traces]
         should_compact = comp.ingest_packet(CompactionPacket(gen, gen, pkt_items))
@@ -3615,8 +3678,8 @@ def run_gpu_rsi_experiment() -> None:
             comp.anchor_gen1_probes_if_empty(g1_v)
 
         t_azr = time.time()
-        azr_acc, azr_r, azr_exs = _azr_rollouts(proposer)
-        print(f"  [Gen {gen}] azr done ({time.time()-t_azr:.1f}s) | AZR={100*azr_acc:.1f}% (r={azr_r:.3f}) | Helpers={len(hlib)} (+{len(new_helpers)})", flush=True)
+        azr_acc, azr_r, azr_exs, azr_ok_cnt, azr_total_cnt = _azr_rollouts(proposer)
+        print(f"  [Gen {gen}] azr done ({time.time()-t_azr:.1f}s) | AZR={100*azr_acc:.1f}% ({azr_ok_cnt}/{azr_total_cnt}) (r={azr_r:.3f}) | Helpers={len(hlib)} (+{len(new_helpers)})", flush=True)
         t_pre = time.time()
         before = _eval_knowing(eseed, azr_acc)
         print(f"  [Gen {gen}] _eval_knowing (pre-SEAL) done ({time.time()-t_pre:.1f}s) | Score={before['composite_score']:.2f}", flush=True)
