@@ -3,11 +3,12 @@
 use std::collections::BTreeSet;
 
 use crate::ast::{
-    BinOp, Case, CaseSlots, CompileError, Decl, EnumDef, EnumVariant, Expr, FieldType, FnDef,
-    FnParams, MatchArm, Program, ResourceClass, RoleArg, Stmt, StructDef, StructField, TestDef,
-    UseDecl, ValueType,
+    BinOp, Case, CaseSlots, CompileError, Decl, EnumDef, EnumVariant, Expr, FieldType,
+    FnContracts, FnDef, FnParams, MatchArm, Program, ResourceClass, RoleArg, Stmt, StructDef,
+    StructField, TestDef, UseDecl, ValueType,
 };
 use crate::lexer::{tokenize, Token, TokenKind};
+use crate::par_ir::{LaneWidth, ParOp};
 
 /// Fixed symbol table of all built-in verbs.
 /// Morphological `-` and `-ing` verb guessing is completely gone.
@@ -124,7 +125,167 @@ pub const BUILTIN_VERBS: &[&str] = &[
     "out-f64",
     "seal-exit",
     "looping",
+    // Parallel data-plane verbs (ring 1+ dispatch of ring 0 scalar kernels)
+    "par-map-u32",
+    "par-map-u64",
+    "par-zip-u32",
+    "par-zip-u64",
+    "par-fold-u32",
+    "par-fold-u64",
+    "par-scan-u32",
+    "par-scan-u64",
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RoleRule {
+    Banned,
+    Optional,
+    Required,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ParVerbSpec {
+    pub name: &'static str,
+    pub op: ParOp,
+    pub width: LaneWidth,
+    pub min_ring: u8,
+    pub nom_fuel: RoleRule,    // bare <fuel>
+    pub acc_dst: RoleRule,     // !<slice>
+    pub gen_of: RoleRule,      // of <fn_ident>
+    pub abl_from: RoleRule,    // from <slice>
+    pub abl_against: RoleRule, // against <slice_b | init>
+    pub dat_to: RoleRule,      // to <acc | total>
+    pub loc_in: RoleRule,      // in <arena>
+    pub inst_via: RoleRule,    // via <cap>
+    pub voc_at: RoleRule,      // @<peer>
+}
+
+pub const PAR_BUILTIN_VERBS: &[ParVerbSpec] = &[
+    ParVerbSpec {
+        name: "par-map-u32",
+        op: ParOp::Map,
+        width: LaneWidth::U32,
+        min_ring: 1,
+        nom_fuel: RoleRule::Required,
+        acc_dst: RoleRule::Required,
+        gen_of: RoleRule::Required,
+        abl_from: RoleRule::Required,
+        abl_against: RoleRule::Banned,
+        dat_to: RoleRule::Banned,
+        loc_in: RoleRule::Required,
+        inst_via: RoleRule::Banned,
+        voc_at: RoleRule::Banned,
+    },
+    ParVerbSpec {
+        name: "par-map-u64",
+        op: ParOp::Map,
+        width: LaneWidth::U64,
+        min_ring: 1,
+        nom_fuel: RoleRule::Required,
+        acc_dst: RoleRule::Required,
+        gen_of: RoleRule::Required,
+        abl_from: RoleRule::Required,
+        abl_against: RoleRule::Banned,
+        dat_to: RoleRule::Banned,
+        loc_in: RoleRule::Required,
+        inst_via: RoleRule::Banned,
+        voc_at: RoleRule::Banned,
+    },
+    ParVerbSpec {
+        name: "par-zip-u32",
+        op: ParOp::Zip,
+        width: LaneWidth::U32,
+        min_ring: 1,
+        nom_fuel: RoleRule::Required,
+        acc_dst: RoleRule::Required,
+        gen_of: RoleRule::Required,
+        abl_from: RoleRule::Required,
+        abl_against: RoleRule::Required,
+        dat_to: RoleRule::Banned,
+        loc_in: RoleRule::Required,
+        inst_via: RoleRule::Banned,
+        voc_at: RoleRule::Banned,
+    },
+    ParVerbSpec {
+        name: "par-zip-u64",
+        op: ParOp::Zip,
+        width: LaneWidth::U64,
+        min_ring: 1,
+        nom_fuel: RoleRule::Required,
+        acc_dst: RoleRule::Required,
+        gen_of: RoleRule::Required,
+        abl_from: RoleRule::Required,
+        abl_against: RoleRule::Required,
+        dat_to: RoleRule::Banned,
+        loc_in: RoleRule::Required,
+        inst_via: RoleRule::Banned,
+        voc_at: RoleRule::Banned,
+    },
+    ParVerbSpec {
+        name: "par-fold-u32",
+        op: ParOp::Fold,
+        width: LaneWidth::U32,
+        min_ring: 1,
+        nom_fuel: RoleRule::Required,
+        acc_dst: RoleRule::Banned,
+        gen_of: RoleRule::Required,
+        abl_from: RoleRule::Required,
+        abl_against: RoleRule::Required,
+        dat_to: RoleRule::Required,
+        loc_in: RoleRule::Required,
+        inst_via: RoleRule::Banned,
+        voc_at: RoleRule::Banned,
+    },
+    ParVerbSpec {
+        name: "par-fold-u64",
+        op: ParOp::Fold,
+        width: LaneWidth::U64,
+        min_ring: 1,
+        nom_fuel: RoleRule::Required,
+        acc_dst: RoleRule::Banned,
+        gen_of: RoleRule::Required,
+        abl_from: RoleRule::Required,
+        abl_against: RoleRule::Required,
+        dat_to: RoleRule::Required,
+        loc_in: RoleRule::Required,
+        inst_via: RoleRule::Banned,
+        voc_at: RoleRule::Banned,
+    },
+    ParVerbSpec {
+        name: "par-scan-u32",
+        op: ParOp::Scan,
+        width: LaneWidth::U32,
+        min_ring: 1,
+        nom_fuel: RoleRule::Required,
+        acc_dst: RoleRule::Required,
+        gen_of: RoleRule::Required,
+        abl_from: RoleRule::Required,
+        abl_against: RoleRule::Required,
+        dat_to: RoleRule::Optional,
+        loc_in: RoleRule::Required,
+        inst_via: RoleRule::Banned,
+        voc_at: RoleRule::Banned,
+    },
+    ParVerbSpec {
+        name: "par-scan-u64",
+        op: ParOp::Scan,
+        width: LaneWidth::U64,
+        min_ring: 1,
+        nom_fuel: RoleRule::Required,
+        acc_dst: RoleRule::Required,
+        gen_of: RoleRule::Required,
+        abl_from: RoleRule::Required,
+        abl_against: RoleRule::Required,
+        dat_to: RoleRule::Optional,
+        loc_in: RoleRule::Required,
+        inst_via: RoleRule::Banned,
+        voc_at: RoleRule::Banned,
+    },
+];
+
+pub fn lookup_par_verb(name: &str) -> Option<&'static ParVerbSpec> {
+    PAR_BUILTIN_VERBS.iter().find(|v| v.name == name)
+}
 
 fn build_verb_table(tokens: &[Token]) -> BTreeSet<String> {
     let mut table: BTreeSet<String> = BUILTIN_VERBS.iter().map(|s| (*s).to_string()).collect();
@@ -708,6 +869,7 @@ impl Parser {
         }
 
         let mut params = FnParams::default();
+        let mut contracts = FnContracts::default();
         let mut ring: Option<u8> = None;
         if matches!(
             self.peek(),
@@ -753,6 +915,7 @@ impl Parser {
             }
             if matches!(tok.kind, TokenKind::RParen) && in_parens {
                 self.bump();
+                self.parse_fn_contract_clauses(&name, &mut contracts)?;
                 self.skip_newlines();
                 let open = self.bump().ok_or_else(|| CompileError::Parse {
                     line: tok.line,
@@ -770,6 +933,7 @@ impl Parser {
                     name,
                     ring,
                     params,
+                    contracts,
                     local_decls,
                     body,
                 });
@@ -784,9 +948,19 @@ impl Parser {
                         name,
                         ring,
                         params,
+                        contracts,
                         local_decls,
                         body,
                     });
+                }
+                TokenKind::Ident(ref w)
+                    if !in_parens
+                        && matches!(
+                            w.as_str(),
+                            "no-trap" | "associative" | "identity" | "requires" | "ensures"
+                        ) =>
+                {
+                    self.parse_single_contract_clause(&name, &mut contracts)?;
                 }
                 TokenKind::Bang => {
                     self.bump();
@@ -936,6 +1110,100 @@ impl Parser {
                 }
             }
         }
+    }
+
+    fn parse_fn_contract_clauses(
+        &mut self,
+        fn_name: &str,
+        contracts: &mut FnContracts,
+    ) -> Result<(), CompileError> {
+        loop {
+            self.skip_newlines();
+            let is_clause = matches!(
+                self.peek(),
+                Some(Token { kind: TokenKind::Ident(w), .. })
+                    if matches!(
+                        w.as_str(),
+                        "no-trap" | "associative" | "identity" | "requires" | "ensures"
+                    )
+            );
+            if !is_clause {
+                break;
+            }
+            self.parse_single_contract_clause(fn_name, contracts)?;
+        }
+        Ok(())
+    }
+
+    fn parse_single_contract_clause(
+        &mut self,
+        fn_name: &str,
+        contracts: &mut FnContracts,
+    ) -> Result<(), CompileError> {
+        let tok = self.bump().expect("contract clause keyword");
+        let TokenKind::Ident(ref kw) = tok.kind else {
+            unreachable!();
+        };
+        match kw.as_str() {
+            "no-trap" => {
+                if contracts.no_trap {
+                    return Err(CompileError::Parse {
+                        line: tok.line,
+                        msg: format!("duplicate `no-trap` clause on `def-fn {fn_name}`"),
+                    });
+                }
+                contracts.no_trap = true;
+            }
+            "associative" => {
+                if contracts.associative {
+                    return Err(CompileError::Parse {
+                        line: tok.line,
+                        msg: format!("duplicate `associative` clause on `def-fn {fn_name}`"),
+                    });
+                }
+                contracts.associative = true;
+            }
+            "identity" => {
+                if contracts.identity.is_some() {
+                    return Err(CompileError::Parse {
+                        line: tok.line,
+                        msg: format!("duplicate `identity` clause on `def-fn {fn_name}`"),
+                    });
+                }
+                match self.bump() {
+                    Some(Token { kind: TokenKind::Int(v), .. }) => {
+                        contracts.identity = Some(v);
+                    }
+                    Some(other) => {
+                        return Err(CompileError::Parse {
+                            line: other.line,
+                            msg: format!(
+                                "expected integer literal after `identity` on `def-fn {fn_name}`, got {:?}",
+                                other.kind
+                            ),
+                        });
+                    }
+                    None => {
+                        return Err(CompileError::Parse {
+                            line: tok.line,
+                            msg: format!(
+                                "unexpected EOF after `identity` on `def-fn {fn_name}`"
+                            ),
+                        });
+                    }
+                }
+            }
+            "requires" => {
+                let expr = self.parse_expr()?;
+                contracts.requires.push(expr);
+            }
+            "ensures" => {
+                let expr = self.parse_expr()?;
+                contracts.ensures.push(expr);
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
     }
 
     fn parse_fn_block(
@@ -1225,6 +1493,19 @@ impl Parser {
                     }
                     cases.vocative = Some(id);
                 }
+                TokenKind::Ident(ref w)
+                    if w == "invariant" && verb.as_deref() == Some("looping") =>
+                {
+                    self.bump();
+                    if cases.invariant.is_some() {
+                        return Err(CompileError::Parse {
+                            line: tok.line,
+                            msg: "duplicate `invariant` clause on `looping`".into(),
+                        });
+                    }
+                    let expr = self.parse_expr()?;
+                    cases.invariant = Some(expr);
+                }
                 TokenKind::Ident(ref w) if w == "of" => {
                     self.bump();
                     let expr = self.parse_expr()?;
@@ -1333,6 +1614,18 @@ impl Parser {
         }
 
         let v = verb.ok_or(CompileError::MissingVerb { line: stmt_line })?;
+        if lookup_par_verb(&v).is_some() {
+            if let Some(expr) = &cases.genitive {
+                if !matches!(expr, Expr::Ident(_)) {
+                    return Err(CompileError::Parse {
+                        line: stmt_line,
+                        msg: format!(
+                            "`{v}` expects a bare kernel function identifier after `of`"
+                        ),
+                    });
+                }
+            }
+        }
         Ok(Stmt::VerbCall {
             line: stmt_line,
             verb: v,
@@ -1791,5 +2084,84 @@ impl Parser {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn par_builtin_verbs_table_and_lookup() {
+        assert_eq!(PAR_BUILTIN_VERBS.len(), 8);
+        for spec in PAR_BUILTIN_VERBS {
+            assert!(
+                BUILTIN_VERBS.contains(&spec.name),
+                "{} missing from BUILTIN_VERBS",
+                spec.name
+            );
+            assert_eq!(lookup_par_verb(spec.name), Some(spec));
+            assert_eq!(spec.min_ring, 1);
+            assert_eq!(spec.nom_fuel, RoleRule::Required);
+            assert_eq!(spec.gen_of, RoleRule::Required);
+            assert_eq!(spec.abl_from, RoleRule::Required);
+            assert_eq!(spec.loc_in, RoleRule::Required);
+            assert_eq!(spec.inst_via, RoleRule::Banned);
+            assert_eq!(spec.voc_at, RoleRule::Banned);
+        }
+        assert_eq!(lookup_par_verb("par-map-u32").unwrap().acc_dst, RoleRule::Required);
+        assert_eq!(lookup_par_verb("par-map-u32").unwrap().dat_to, RoleRule::Banned);
+        assert_eq!(lookup_par_verb("par-fold-u64").unwrap().acc_dst, RoleRule::Banned);
+        assert_eq!(lookup_par_verb("par-fold-u64").unwrap().dat_to, RoleRule::Required);
+        assert_eq!(lookup_par_verb("par-scan-u32").unwrap().dat_to, RoleRule::Optional);
+        assert!(lookup_par_verb("not-a-par-verb").is_none());
+    }
+
+    #[test]
+    fn contextual_contracts_and_par_kernel_refs_parse_cleanly() {
+        let src = r#"
+            def-fn add-wrap-u32 ring 0 from a against b to out no-trap associative identity 0 {
+                set-val of a to acc
+                add-u32 !acc of b
+                set-val of acc to out
+            }
+            def-fn safe-mid ring 0 (from lo, against hi, to out) no-trap requires lo <= hi ensures out == (hi - lo) {
+                set-val of (hi - lo) to out
+            }
+            def-fn uses-contract-names-as-vars of x to out {
+                set-val of x to associative
+                set-val of associative to identity
+                set-val of identity to invariant
+                set-val of invariant to out
+            }
+            cap fuel : Fuel
+            cap arena : Arena
+            set-fuel !fuel of 16
+            looping fuel of 4 invariant x >= 0 {
+                set-val of 1 to x
+            }
+            par-fold-u32 of add-wrap-u32 from src against 0 to total in arena fuel
+            in arena fuel to total2 against 0 from src of add-wrap-u32 par-fold-u32
+        "#;
+        let prog = parse_program(src).expect("should parse");
+        assert_eq!(prog.fns.len(), 3);
+        assert!(prog.fns[0].contracts.no_trap);
+        assert!(prog.fns[0].contracts.associative);
+        assert_eq!(prog.fns[0].contracts.identity, Some(0));
+        assert!(prog.fns[1].contracts.no_trap);
+        assert_eq!(prog.fns[1].contracts.requires.len(), 1);
+        assert_eq!(prog.fns[1].contracts.ensures.len(), 1);
+        assert!(!prog.fns[2].contracts.has_any());
+
+        // Non-identifier kernel reference rejected.
+        let bad = "par-map-u32 of 42 from src !dst in arena fuel";
+        assert!(parse_program(bad).is_err());
+
+        // Redefining a parallel verb raises ReservedVerb.
+        let redef = "def-fn par-map-u32 of x to out { set-val of x to out }";
+        assert!(matches!(
+            parse_program(redef),
+            Err(CompileError::ReservedVerb { name, .. }) if name == "par-map-u32"
+        ));
     }
 }

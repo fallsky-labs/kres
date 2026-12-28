@@ -13,5 +13,6 @@ path = "src/bin/kresc.rs"
 
 [dependencies]
 kres-arena = { path = "../kres-arena" }
+kres-bitblast = { path = "../kres-bitblast" }
 kres-env = { path = "../kres-env" }
 kres-wal = { path = "../kres-wal" }

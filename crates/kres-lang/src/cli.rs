@@ -264,6 +264,10 @@ pub fn run() {
 
     let mut json_mode = false;
     let mut manifest_mode = false;
+    let mut emit_vc_mode = false;
+    let mut emit_vc_out: Option<&str> = None;
+    let mut verify_mode = false;
+    let mut proof_path: Option<&str> = None;
     let mut arena_mb_override: Option<u64> = None;
     let mut target = "x64";
     let mut positional: Vec<&str> = Vec::new();
@@ -278,6 +282,31 @@ pub fn run() {
             "--manifest" => {
                 manifest_mode = true;
                 i += 1;
+            }
+            "--emit-vc" => {
+                emit_vc_mode = true;
+                if i + 1 < args.len()
+                    && (args[i + 1] == "-"
+                        || (!args[i + 1].starts_with('-') && !args[i + 1].ends_with(".kres")))
+                {
+                    emit_vc_out = Some(args[i + 1].as_str());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--verify" => {
+                verify_mode = true;
+                i += 1;
+            }
+            "--proof" => {
+                if i + 1 >= args.len() {
+                    eprintln!("missing value for --proof");
+                    process::exit(2);
+                }
+                proof_path = Some(args[i + 1].as_str());
+                verify_mode = true;
+                i += 2;
             }
             "--arena-mb" => {
                 if i + 1 >= args.len() {
@@ -314,36 +343,185 @@ pub fn run() {
         }
     }
 
+    // Reject conflicting proof/output CLI flags with exit code 2.
+    if emit_vc_mode && verify_mode {
+        eprintln!("conflicting flags: --emit-vc cannot be combined with --verify or --proof");
+        process::exit(2);
+    }
+    if emit_vc_mode && manifest_mode {
+        eprintln!("conflicting flags: --emit-vc cannot be combined with --manifest");
+        process::exit(2);
+    }
+    if emit_vc_mode && emit_vc_out == Some("-") && json_mode {
+        eprintln!("conflicting flags: --emit-vc - cannot be combined with --json");
+        process::exit(2);
+    }
+
+    let handle_compile_err = |e: &crate::ast::CompileError| -> ! {
+        if json_mode {
+            println!("{}", crate::format_compile_error_json(e));
+        } else {
+            eprintln!("compile error: {e:?}");
+        }
+        process::exit(1);
+    };
+
+    let run_proof_step =
+        |in_path: &str,
+         prog: &crate::ast::Program,
+         fn_rings: &[u8]|
+         -> crate::proof_gate::ProofSummary {
+            let contracts = match crate::vcgen::collect_contracted_fns(prog, fn_rings) {
+                Ok(c) => c,
+                Err(e) => handle_compile_err(&e),
+            };
+            if !verify_mode {
+                return crate::proof_gate::ProofSummary::unverified_for(&contracts);
+            }
+            if contracts.is_empty() {
+                return crate::proof_gate::ProofSummary {
+                    proof_mode: crate::proof_gate::ProofMode::Verified,
+                    unverified_contracts: 0,
+                    verified_no_trap: Default::default(),
+                    verified_assoc: Default::default(),
+                    verified_fns: Vec::new(),
+                    verify_us: 0,
+                };
+            }
+            let explicit = proof_path.map(Path::new);
+            match crate::proof_gate::run_proof_gate(
+                Path::new(in_path),
+                explicit,
+                &contracts,
+                crate::proof_gate::ProofGateLimits::default(),
+            ) {
+                Ok(summary) => summary,
+                Err(err) => {
+                    if json_mode {
+                        println!("{}", crate::proof_gate::format_proof_gate_error_json(&err));
+                    } else {
+                        eprintln!("proof error [{}]: {err}", err.invariant());
+                    }
+                    process::exit(1);
+                }
+            }
+        };
+
+    if emit_vc_mode {
+        let (in_path, out_spec): (&str, String) = match (positional.as_slice(), emit_vc_out) {
+            ([in_p], Some(out_p)) => (*in_p, out_p.to_string()),
+            ([in_p], None) => {
+                let p = Path::new(in_p).with_extension("kvc");
+                (*in_p, p.to_string_lossy().into_owned())
+            }
+            ([in_p, out_p], None) => (*in_p, (*out_p).to_string()),
+            _ => {
+                eprintln!("Usage: kresc --emit-vc [output.kvc|-] [--json] <input.kres>");
+                process::exit(2);
+            }
+        };
+        let prog = match crate::parse_file_with_imports(Path::new(in_path)) {
+            Ok(p) => p,
+            Err(e) => handle_compile_err(&e),
+        };
+        let _ir = match crate::checker::check_and_lower(&prog) {
+            Ok(ir) => ir,
+            Err(e) => handle_compile_err(&e),
+        };
+        let fn_rings = crate::checker::infer_fn_rings(&prog);
+        let contracts = match crate::vcgen::collect_contracted_fns(&prog, &fn_rings) {
+            Ok(c) => c,
+            Err(e) => handle_compile_err(&e),
+        };
+        let kvc = crate::proof_codec::KvcFile {
+            functions: contracts.into_iter().map(|c| c.bundle).collect(),
+        };
+        let bytes = match crate::proof_codec::encode_kvc(&kvc) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("vc encode error: {e}");
+                process::exit(1);
+            }
+        };
+        if out_spec == "-" {
+            use std::io::Write as _;
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            if let Err(e) = lock.write_all(&bytes) {
+                eprintln!("failed to write .kvc to stdout: {e}");
+                process::exit(1);
+            }
+            return;
+        }
+        fs::write(&out_spec, &bytes).unwrap_or_else(|e| {
+            eprintln!("failed to write `{out_spec}`: {e}");
+            process::exit(1);
+        });
+        if json_mode {
+            let mut fns_json = String::from("[");
+            for (idx, b) in kvc.functions.iter().enumerate() {
+                if idx > 0 {
+                    fns_json.push_str(", ");
+                }
+                fns_json.push_str(&format!(
+                    "{{\"name\": \"{}\", \"vc_hash\": \"{}\", \"obligations\": {}}}",
+                    crate::manifest::json_escape(&b.name),
+                    crate::proof_codec::hex_hash(&b.vc_hash),
+                    b.obligations.len(),
+                ));
+            }
+            fns_json.push(']');
+            println!(
+                "{{\"ok\": true, \"output\": \"{}\", \"bytes\": {}, \"functions\": {}}}",
+                crate::manifest::json_escape(&out_spec),
+                bytes.len(),
+                fns_json
+            );
+        } else {
+            eprintln!(
+                "emitted {} bytes ({} contracted fn(s)) -> {out_spec}",
+                bytes.len(),
+                kvc.functions.len()
+            );
+        }
+        return;
+    }
+
     if manifest_mode {
         if positional.len() != 1 {
-            eprintln!("Usage: kresc --manifest [--arena-mb <N>] <input.kres>");
+            eprintln!(
+                "Usage: kresc --manifest [--verify] [--proof <file.kproof>] [--arena-mb <N>] <input.kres>"
+            );
             process::exit(2);
         }
         let in_path = positional[0];
-        let mut ir = match crate::compile_file_to_ir(Path::new(in_path)) {
+        let prog = match crate::parse_file_with_imports(Path::new(in_path)) {
+            Ok(p) => p,
+            Err(e) => handle_compile_err(&e),
+        };
+        let mut ir = match crate::checker::check_and_lower(&prog) {
             Ok(ir) => ir,
-            Err(e) => {
-                if json_mode {
-                    println!("{}", crate::format_compile_error_json(&e));
-                } else {
-                    eprintln!("compile error: {e:?}");
-                }
-                process::exit(1);
-            }
+            Err(e) => handle_compile_err(&e),
         };
         if let Some(sz) = arena_mb_override {
             ir.arena_size = sz;
         }
+        let fn_rings = crate::checker::infer_fn_rings(&prog);
+        let proof_summary = run_proof_step(in_path, &prog, &fn_rings);
         let m = crate::manifest_from_ir(&ir);
-        println!("{}", crate::manifest_to_json(&m));
+        println!(
+            "{}",
+            crate::manifest::manifest_to_json_with_proof(&m, &proof_summary)
+        );
         return;
     }
 
     if positional.len() != 2 {
         eprintln!(
-            "Usage: kresc [--json] [--arena-mb <N>] [--target x64|arm64|win64|macos-arm64|rust] <input.kres> <output>"
+            "Usage: kresc [--json] [--verify] [--proof <file.kproof>] [--arena-mb <N>] [--target x64|arm64|win64|macos-arm64|rust|wgsl] <input.kres> <output>"
         );
-        eprintln!("       kresc --manifest [--arena-mb <N>] <input.kres>");
+        eprintln!("       kresc --emit-vc [output.kvc|-] [--json] <input.kres>");
+        eprintln!("       kresc --manifest [--verify] [--proof <file.kproof>] [--arena-mb <N>] <input.kres>");
         eprintln!("       kresc test <input.kres>");
         eprintln!("       kresc fmt [--check] <input.kres>...");
         eprintln!("       kresc pkg <init|add|lock|list> ...");
@@ -353,33 +531,83 @@ pub fn run() {
     let in_path = positional[0];
     let out_path = positional[1];
 
+    let prog = match crate::parse_file_with_imports(Path::new(in_path)) {
+        Ok(p) => p,
+        Err(e) => handle_compile_err(&e),
+    };
+    let fn_rings = crate::checker::infer_fn_rings(&prog);
+
+    if target == "wgsl" {
+        let proof_summary = run_proof_step(in_path, &prog, &fn_rings);
+        let (op, kernel) = match crate::vcgen::extract_first_wgsl_dispatch(&prog, &fn_rings) {
+            Ok(v) => v,
+            Err(e) => handle_compile_err(&e),
+        };
+        let verified_no_trap = proof_summary.is_no_trap_verified(&kernel.name);
+        let verified_assoc = proof_summary.is_assoc_verified(&kernel.name);
+        let spec = crate::codegen_wgsl::ParDispatchSpec {
+            op,
+            kernel: &kernel,
+            kernel_fuel_bound: 1,
+            verified_no_trap,
+            verified_assoc,
+        };
+        let wgsl_out = match crate::codegen_wgsl::emit_wgsl(&spec) {
+            Ok(w) => w,
+            Err(e) => {
+                if json_mode {
+                    println!(
+                        "{{\"ok\": false, \"errors\": [{{\"line\": {}, \"invariant\": \"I-9\", \"kind\": \"WgslEmitError\", \"message\": \"{}\"}}]}}",
+                        kernel.decl_line,
+                        crate::manifest::json_escape(&e.to_string()),
+                    );
+                } else {
+                    eprintln!("wgsl error: {e}");
+                }
+                process::exit(1);
+            }
+        };
+        let manifest_path = format!("{out_path}.json");
+        fs::write(out_path, &wgsl_out.wgsl).unwrap_or_else(|e| {
+            eprintln!("failed to write `{out_path}`: {e}");
+            process::exit(1);
+        });
+        fs::write(&manifest_path, &wgsl_out.manifest_json).unwrap_or_else(|e| {
+            eprintln!("failed to write `{manifest_path}`: {e}");
+            process::exit(1);
+        });
+        if json_mode {
+            println!(
+                "{{\"ok\": true, \"output\": \"{}\", \"manifest_path\": \"{}\", \"bytes\": {}, \"proof_mode\": \"{}\"}}",
+                crate::manifest::json_escape(out_path),
+                crate::manifest::json_escape(&manifest_path),
+                wgsl_out.wgsl.len(),
+                proof_summary.proof_mode.as_str(),
+            );
+        } else {
+            eprintln!(
+                "emitted {} bytes (wgsl) -> {out_path} (+ {manifest_path})",
+                wgsl_out.wgsl.len()
+            );
+        }
+        return;
+    }
+
+    let mut ir = match crate::checker::check_and_lower(&prog) {
+        Ok(ir) => ir,
+        Err(e) => handle_compile_err(&e),
+    };
+    if let Some(sz) = arena_mb_override {
+        ir.arena_size = sz;
+    }
+    let proof_summary = run_proof_step(in_path, &prog, &fn_rings);
+    let manifest = crate::manifest_from_ir(&ir);
+
     match target {
         "x64" => {
-            let mut ir = match crate::compile_file_to_ir(Path::new(in_path)) {
-                Ok(ir) => ir,
-                Err(e) => {
-                    if json_mode {
-                        println!("{}", crate::format_compile_error_json(&e));
-                    } else {
-                        eprintln!("compile error: {e:?}");
-                    }
-                    process::exit(1);
-                }
-            };
-            if let Some(sz) = arena_mb_override {
-                ir.arena_size = sz;
-            }
-            let manifest = crate::manifest_from_ir(&ir);
             let artifact = match crate::emit_x64::emit_elf64(&ir) {
                 Ok(a) => a,
-                Err(e) => {
-                    if json_mode {
-                        println!("{}", crate::format_compile_error_json(&e));
-                    } else {
-                        eprintln!("compile error: {e:?}");
-                    }
-                    process::exit(1);
-                }
+                Err(e) => handle_compile_err(&e),
             };
             fs::write(out_path, &artifact.elf).unwrap_or_else(|e| {
                 eprintln!("failed to write `{out_path}`: {e}");
@@ -396,10 +624,25 @@ pub fn run() {
                 );
             }
             if json_mode {
-                println!(
-                    "{}",
-                    crate::format_compile_ok_json(out_path, artifact.elf.len(), &manifest)
-                );
+                if verify_mode {
+                    println!(
+                        "{}",
+                        crate::proof_gate::format_verify_build_json(
+                            Path::new(out_path),
+                            &proof_summary
+                        )
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        crate::manifest::format_compile_ok_json_with_proof(
+                            out_path,
+                            artifact.elf.len(),
+                            &manifest,
+                            &proof_summary,
+                        )
+                    );
+                }
             } else {
                 eprintln!(
                     "emitted {} bytes -> {out_path} (fns: {}, max_call_depth: {}, max_stack: {} bytes)",
@@ -411,31 +654,9 @@ pub fn run() {
             }
         }
         "arm64" => {
-            let mut ir = match crate::compile_file_to_ir(Path::new(in_path)) {
-                Ok(ir) => ir,
-                Err(e) => {
-                    if json_mode {
-                        println!("{}", crate::format_compile_error_json(&e));
-                    } else {
-                        eprintln!("compile error: {e:?}");
-                    }
-                    process::exit(1);
-                }
-            };
-            if let Some(sz) = arena_mb_override {
-                ir.arena_size = sz;
-            }
-            let manifest = crate::manifest_from_ir(&ir);
             let artifact = match crate::emit_arm64::emit_arm64_elf64(&ir) {
                 Ok(a) => a,
-                Err(e) => {
-                    if json_mode {
-                        println!("{}", crate::format_compile_error_json(&e));
-                    } else {
-                        eprintln!("compile error: {e:?}");
-                    }
-                    process::exit(1);
-                }
+                Err(e) => handle_compile_err(&e),
             };
             fs::write(out_path, &artifact.elf).unwrap_or_else(|e| {
                 eprintln!("failed to write `{out_path}`: {e}");
@@ -452,10 +673,25 @@ pub fn run() {
                 );
             }
             if json_mode {
-                println!(
-                    "{}",
-                    crate::format_compile_ok_json(out_path, artifact.elf.len(), &manifest)
-                );
+                if verify_mode {
+                    println!(
+                        "{}",
+                        crate::proof_gate::format_verify_build_json(
+                            Path::new(out_path),
+                            &proof_summary
+                        )
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        crate::manifest::format_compile_ok_json_with_proof(
+                            out_path,
+                            artifact.elf.len(),
+                            &manifest,
+                            &proof_summary,
+                        )
+                    );
+                }
             } else {
                 eprintln!(
                     "emitted {} bytes (arm64) -> {out_path} (fns: {}, max_call_depth: {}, max_stack: {} bytes)",
@@ -467,41 +703,34 @@ pub fn run() {
             }
         }
         "win64" => {
-            let mut ir = match crate::compile_file_to_ir(Path::new(in_path)) {
-                Ok(ir) => ir,
-                Err(e) => {
-                    if json_mode {
-                        println!("{}", crate::format_compile_error_json(&e));
-                    } else {
-                        eprintln!("compile error: {e:?}");
-                    }
-                    process::exit(1);
-                }
-            };
-            if let Some(sz) = arena_mb_override {
-                ir.arena_size = sz;
-            }
-            let manifest = crate::manifest_from_ir(&ir);
             let pe = match crate::emit_win64::emit_win64(&ir) {
                 Ok(b) => b,
-                Err(e) => {
-                    if json_mode {
-                        println!("{}", crate::format_compile_error_json(&e));
-                    } else {
-                        eprintln!("compile error: {e:?}");
-                    }
-                    process::exit(1);
-                }
+                Err(e) => handle_compile_err(&e),
             };
             fs::write(out_path, &pe).unwrap_or_else(|e| {
                 eprintln!("failed to write `{out_path}`: {e}");
                 process::exit(1);
             });
             if json_mode {
-                println!(
-                    "{}",
-                    crate::format_compile_ok_json(out_path, pe.len(), &manifest)
-                );
+                if verify_mode {
+                    println!(
+                        "{}",
+                        crate::proof_gate::format_verify_build_json(
+                            Path::new(out_path),
+                            &proof_summary
+                        )
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        crate::manifest::format_compile_ok_json_with_proof(
+                            out_path,
+                            pe.len(),
+                            &manifest,
+                            &proof_summary,
+                        )
+                    );
+                }
             } else {
                 eprintln!(
                     "emitted {} bytes (win64 PE32+) -> {out_path} (fns: {}, max_call_depth: {}, max_stack: {} bytes)",
@@ -513,31 +742,9 @@ pub fn run() {
             }
         }
         "macos-arm64" => {
-            let mut ir = match crate::compile_file_to_ir(Path::new(in_path)) {
-                Ok(ir) => ir,
-                Err(e) => {
-                    if json_mode {
-                        println!("{}", crate::format_compile_error_json(&e));
-                    } else {
-                        eprintln!("compile error: {e:?}");
-                    }
-                    process::exit(1);
-                }
-            };
-            if let Some(sz) = arena_mb_override {
-                ir.arena_size = sz;
-            }
-            let manifest = crate::manifest_from_ir(&ir);
             let macho = match crate::emit_macos_arm64::emit_macos_arm64(&ir) {
                 Ok(b) => b,
-                Err(e) => {
-                    if json_mode {
-                        println!("{}", crate::format_compile_error_json(&e));
-                    } else {
-                        eprintln!("compile error: {e:?}");
-                    }
-                    process::exit(1);
-                }
+                Err(e) => handle_compile_err(&e),
             };
             fs::write(out_path, &macho).unwrap_or_else(|e| {
                 eprintln!("failed to write `{out_path}`: {e}");
@@ -554,10 +761,25 @@ pub fn run() {
                 );
             }
             if json_mode {
-                println!(
-                    "{}",
-                    crate::format_compile_ok_json(out_path, macho.len(), &manifest)
-                );
+                if verify_mode {
+                    println!(
+                        "{}",
+                        crate::proof_gate::format_verify_build_json(
+                            Path::new(out_path),
+                            &proof_summary
+                        )
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        crate::manifest::format_compile_ok_json_with_proof(
+                            out_path,
+                            macho.len(),
+                            &manifest,
+                            &proof_summary,
+                        )
+                    );
+                }
             } else {
                 eprintln!(
                     "emitted {} bytes (macos-arm64 Mach-O) -> {out_path} (fns: {}, max_call_depth: {}, max_stack: {} bytes)",
@@ -569,28 +791,9 @@ pub fn run() {
             }
         }
         "rust" => {
-            let ir = match crate::compile_file_to_ir(Path::new(in_path)) {
-                Ok(ir) => ir,
-                Err(e) => {
-                    if json_mode {
-                        println!("{}", crate::format_compile_error_json(&e));
-                    } else {
-                        eprintln!("compile error: {e:?}");
-                    }
-                    process::exit(1);
-                }
-            };
-            let manifest = crate::manifest_from_ir(&ir);
             let rs = match crate::emit_rust::emit_rust_with_runtime("kres_entry", &ir) {
                 Ok(rs) => rs,
-                Err(e) => {
-                    if json_mode {
-                        println!("{}", crate::format_compile_error_json(&e));
-                    } else {
-                        eprintln!("compile error: {e:?}");
-                    }
-                    process::exit(1);
-                }
+                Err(e) => handle_compile_err(&e),
             };
             let byte_len = rs.len();
             fs::write(out_path, rs).unwrap_or_else(|e| {
@@ -598,16 +801,31 @@ pub fn run() {
                 process::exit(1);
             });
             if json_mode {
-                println!(
-                    "{}",
-                    crate::format_compile_ok_json(out_path, byte_len, &manifest)
-                );
+                if verify_mode {
+                    println!(
+                        "{}",
+                        crate::proof_gate::format_verify_build_json(
+                            Path::new(out_path),
+                            &proof_summary
+                        )
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        crate::manifest::format_compile_ok_json_with_proof(
+                            out_path,
+                            byte_len,
+                            &manifest,
+                            &proof_summary,
+                        )
+                    );
+                }
             } else {
                 eprintln!("emitted Rust source -> {out_path}");
             }
         }
         other => {
-            eprintln!("unknown target `{other}`; expected `x64`, `arm64`, `win64`, `macos-arm64`, or `rust`");
+            eprintln!("unknown target `{other}`; expected `x64`, `arm64`, `win64`, `macos-arm64`, `rust`, or `wgsl`");
             process::exit(2);
         }
     }

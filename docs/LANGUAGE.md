@@ -504,6 +504,41 @@ Implemented support in `crates/kres-lang/src/` (`emit_x64.rs`, `emit_arm64.rs`, 
 | `rand-bytes` | `rand-bytes in <arena> of <ptr> against <len> via <rng>` | `Rng` (ring 2, `getrandom`) |
 | `wipe-live` | `wipe-live !<live>` | Zeroes and consumes a linear resource |
 
+### Parallel Data-Plane Verbs (`par-map`, `par-zip`, `par-fold`, `par-scan`)
+
+Parallel verbs dispatch pure `ring 0` scalar kernels across contiguous arena slices (`u32` or `u64` lanes). All 8 names are reserved in `BUILTIN_VERBS` and require `ring 1` or higher at the call site.
+
+| Verb | `of` (kernel) | `from` | `against` | `!` (mut slice) | `to` | `in` | `<fuel>` | Min Ring |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `par-map-u32` | req | req (`src`) | — | req (`dst`) | — | req (`Arena`) | req (`Fuel`) | `1` |
+| `par-map-u64` | req | req (`src`) | — | req (`dst`) | — | req (`Arena`) | req (`Fuel`) | `1` |
+| `par-zip-u32` | req | req (`src_a`) | req (`src_b`) | req (`dst`) | — | req (`Arena`) | req (`Fuel`) | `1` |
+| `par-zip-u64` | req | req (`src_a`) | req (`src_b`) | req (`dst`) | — | req (`Arena`) | req (`Fuel`) | `1` |
+| `par-fold-u32` | req | req (`src`) | req (`init`) | — | req (`acc`) | req (`Arena`) | req (`Fuel`) | `1` |
+| `par-fold-u64` | req | req (`src`) | req (`init`) | — | req (`acc`) | req (`Arena`) | req (`Fuel`) | `1` |
+| `par-scan-u32` | req | req (`src`) | req (`init`) | req (`dst`) | opt (`total`) | req (`Arena`) | req (`Fuel`) | `1` |
+| `par-scan-u64` | req | req (`src`) | req (`init`) | req (`dst`) | opt (`total`) | req (`Arena`) | req (`Fuel`) | `1` |
+
+- **Kernel eligibility & static fuel bound (`I-1`, `I-2`, `I-8`):** The `of <fn>` target must be a `ring 0` `def-fn` with no `!mut` parameters, no `Arena` or `via` capabilities, unary (`of x to out`) arity for `par-map`, and binary (`from a against b to out`) arity for `par-zip`/`par-fold`/`par-scan`. Any `looping` block inside the kernel (or transitive callees) must have a compile-time constant trip count `<= 16` with no `break`, and the total static per-element fuel bound `W_k = 1 + loop_fuel(kernel)` must satisfy `1 <= W_k <= 64`.
+- **Alignment, overlap & fuel deduction:** Slice byte lengths must be multiples of the lane stride (`4` bytes for `-u32`, `8` bytes for `-u64`), with exact in-place `src == dst` allowed on `par-map`/`par-zip`/`par-scan` and partial overlap trapping `104`. Upfront fuel deduction charges `N * W_k` (`par-map`/`par-zip`/`par-fold`) or `2 * N * W_k` (`par-scan`), trapping `101` on cost overflow or `102` on insufficient fuel before touching memory.
+- **Hardware dispatch:** Native x86-64 binaries probe `CPUID` + `XGETBV` once at `_start` (caching `avx2_flag` in `.bss`) and fall back to a sequential pure-GPR loop without AVX2/OSXSAVE. AArch64 uses mandatory ARMv8-A NEON.
+
+### `ring 0` Contracts & Proof-Carrying Code (`I-9`)
+
+Contextual clauses may appear in a `ring 0` `def-fn` header before `{` (leaving those words usable as ordinary variable names inside function bodies):
+
+- `no-trap` — proves all arithmetic, shift, division, fuel, and enum-tag traps inside the function are unreachable.
+- `requires <expr>` — entry precondition assumed by VC-Gen and checked at call sites (`CalleeRequires`).
+- `ensures <expr>` — exit postcondition verified on all reachable exits (`Ensures`).
+- `associative` — binary `ring 0` kernels only; emits `ObligKind::Associative` (`op(op(a, b), c) == op(a, op(b, c))`) over the kernel's lane domain.
+- `identity <u64_lit>` — paired with `associative`; emits `ObligKind::Identity` (`op(e, a) == a && op(a, e) == a`). The literal must fit in the kernel's lane width (`<= u32::MAX` for `-u32`).
+- `invariant <expr>` — optional contextual clause on `looping <fuel> of <count> invariant <expr> { ... }` headers for Floyd-Hoare loop induction (`LoopInvInit` / `LoopInvPreserve`).
+
+**Promotion & `U32` lane semantics:**
+- For `LaneWidth::U32` kernels, VC-Gen enforces 32-bit overflow bounds (`<= u32::MAX`) on intermediate checked `+`/`*`, enforces `s < 32` on shifts, truncates left shifts to 32 bits, and emits `ObligKind::LaneRange` on the output so verified proofs match AVX2, NEON, and WGSL 32-bit lanes identically.
+- A kernel enters `verified_no_trap` only after every `Trap*` (and `LaneRange` for `U32`) obligation passes TCB verification, and enters `verified_assoc` only when `verified_no_trap`, `Associative`, and `Identity` all pass.
+- Without `--verify`, builds skip verification (recording `"proof_mode": "unverified"` and `"unverified_contracts": N` in `--manifest`), native `par-fold`/`par-scan` stay sequential left-to-right, and `--target wgsl` rejects unverified `par-fold`/`par-scan`.
+
 **Rust Runtime Backend Verbs (`--target rust`)**
 
 - `boot-wal`, `add-append`, `seal-commit`, `seal-close`, `wipe-secret`, `replaying`, `step-ctrl`, `send-signal`, `out-log`.
@@ -600,11 +635,14 @@ test "arithmetic check" {
 Installed as both `kres` and `kresc`. Note that compilation takes `<input.kres> <output>` directly (there are no `kres build` or `kres run` subcommands — execute the emitted binary directly).
 
 ```bash
-# Compile to native binary (default --target x64)
-kres [--json] [--arena-mb <N>] [--target x64|arm64|win64|macos-arm64|rust] <input.kres> <output>
+# Compile to native binary or shader (default --target x64)
+kres [--json] [--verify] [--proof <file.kproof>] [--arena-mb <N>] [--target x64|arm64|win64|macos-arm64|rust|wgsl] <input.kres> <output>
 
-# Emit pre-execution capability/syscall proof JSON (no binary emitted)
-kres --manifest [--arena-mb <N>] <input.kres>
+# Emit canonical .kvc verification condition bundle (defaults to <input>.kvc; `-` streams to stdout)
+kres --emit-vc [output.kvc|-] [--json] <input.kres>
+
+# Emit pre-execution capability/syscall/proof manifest JSON (no binary emitted)
+kres --manifest [--verify] [--proof <file.kproof>] [--arena-mb <N>] <input.kres>
 
 # Run all inline `test "..." { ... }` blocks natively
 kres test <file.kres>
@@ -622,6 +660,34 @@ kres pkg list
 # Zero-dep JSON-RPC 2.0 Language Server over stdio
 kres lsp
 ```
+
+When `--verify` is passed without `--proof <path>`, `kres` defaults to `<input>.with_extension("kproof")`; `--proof <path>` implies `--verify`. Conflicting combinations (`--emit-vc` with `--verify`, `--proof`, or `--manifest`, or `--emit-vc -` with `--json`) exit with code `2`. On proof failure with `--json`, `kres` emits structured `I-9` errors (`ProofFileMissing`, `ProofHashMismatch`, `ProofVerificationFailed`).
+
+**`--manifest` Proof Attestation Fields (`I-9`):**
+
+`kres --manifest` (and `--manifest --verify`) appends deterministic proof attestation fields (wall-clock `verify_us` is reported only by `--verify --json`, never in `--manifest`):
+
+```json
+  "proof_mode": "verified",
+  "unverified_contracts": 0,
+  "verified_fns": [
+    {"name": "add-wrap-u32", "vc_hash": "...", "obligations": 3, "no_trap": true, "associative": true, "identity": 0}
+  ],
+  "verified_assoc": ["add-wrap-u32"]
+```
+
+**`--target wgsl` Compute Shader Backend:**
+
+`--target wgsl` lowers eligible `ring 0` parallel dispatches into standalone WGSL (`@workgroup_size(256)`) plus a deterministic `<output>.json` binding/dispatch manifest with zero GPU driver dependencies inside `kres`:
+
+- `-u32` lanes use native `u32` (4-byte stride); `-u64` lanes use packed little-endian `vec2<u32>` (8-byte stride, 8-byte alignment).
+- Unverified `par-map`/`par-zip` shaders track traps via workgroup `wg_trap: atomic<u32>` and report exit code `101` to `ctrl.trap_code`; `verified_no_trap` elides checked-math branches and atomics.
+- `par-fold` and `par-scan` on `--target wgsl` require both `verified_no_trap` and `verified_assoc` (`--verify` with a valid `.kproof`), baking `const KRES_IDENTITY` into the shader for out-of-bounds lanes and Blelloch roots.
+- The 4-entry-point hierarchical Blelloch scan supports up to `256^3 = 16,777,216` elements (`max_scan_elems`).
+
+**Static `.bss` Layout & Win64 PE32+ `< 2 GiB` Limit:**
+
+Native x86-64 binaries reserve a `4 KiB` (`0x1000`) boot metadata page holding `avx2_flag`/`bmi2_flag` strictly below `ARENA_BASE` (`0x9000`) so `wipe-arena` never clears boot-probed flags. On `--target win64`, PE32+ caps `SizeOfImage` strictly below `2 GiB` (`0x8000_0000`); any `--arena-mb` pushing `bss_rva + bss_vsize >= 2 GiB` is rejected at compile time.
 
 When `--json` is passed, success emits `{"ok": true, "output": "...", "bytes": ..., "manifest": {...}}` and failure emits `{"ok": false, "errors": [{"line": ..., "invariant": "...", "kind": "...", "message": "...", "symbol": "...", "suggested_fix": "..."}]}`.
 

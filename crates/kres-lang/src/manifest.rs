@@ -256,10 +256,14 @@ fn json_str_array(items: &[String]) -> String {
     out
 }
 
-/// Deterministic zero-dependency JSON serialization of a `ProgramManifest`.
-pub fn manifest_to_json(m: &ProgramManifest) -> String {
-    format!(
-        "{{\"max_ring\": {}, \"capabilities\": {}, \"syscalls_emitted\": {}, \"fn_count\": {}, \"max_call_depth\": {}, \"max_stack_bytes\": {}, \"max_ram_bytes\": {}, \"recursion_free\": {}, \"linear_leaks\": {}, \"dynamic_ffi\": {}}}",
+/// Deterministic zero-dependency JSON serialization of a `ProgramManifest`
+/// with reconciled `I-9` proof attestation fields.
+pub fn manifest_to_json_with_proof(
+    m: &ProgramManifest,
+    proof: &crate::proof_gate::ProofSummary,
+) -> String {
+    let mut out = format!(
+        "{{\n  \"max_ring\": {},\n  \"capabilities\": {},\n  \"syscalls_emitted\": {},\n  \"fn_count\": {},\n  \"max_call_depth\": {},\n  \"max_stack_bytes\": {},\n  \"max_ram_bytes\": {},\n  \"recursion_free\": {},\n  \"linear_leaks\": {},\n  \"dynamic_ffi\": {},\n",
         m.max_ring,
         json_str_array(&m.capabilities),
         json_str_array(&m.syscalls_emitted),
@@ -270,16 +274,39 @@ pub fn manifest_to_json(m: &ProgramManifest) -> String {
         m.recursion_free,
         m.linear_leaks,
         m.dynamic_ffi,
+    );
+    crate::proof_gate::append_manifest_proof_fields(&mut out, proof);
+    out.push('}');
+    out
+}
+
+/// Deterministic zero-dependency JSON serialization of a `ProgramManifest`.
+pub fn manifest_to_json(m: &ProgramManifest) -> String {
+    manifest_to_json_with_proof(m, &crate::proof_gate::ProofSummary::unverified_for(&[]))
+}
+
+/// Structured JSON output for a successful `kresc --json` build with `I-9` proof summary.
+pub fn format_compile_ok_json_with_proof(
+    output: &str,
+    bytes: usize,
+    m: &ProgramManifest,
+    proof: &crate::proof_gate::ProofSummary,
+) -> String {
+    format!(
+        "{{\"ok\": true, \"output\": \"{}\", \"bytes\": {}, \"manifest\": {}}}",
+        json_escape(output),
+        bytes,
+        manifest_to_json_with_proof(m, proof),
     )
 }
 
 /// Structured JSON output for a successful `kresc --json` build.
 pub fn format_compile_ok_json(output: &str, bytes: usize, m: &ProgramManifest) -> String {
-    format!(
-        "{{\"ok\": true, \"output\": \"{}\", \"bytes\": {}, \"manifest\": {}}}",
-        json_escape(output),
+    format_compile_ok_json_with_proof(
+        output,
         bytes,
-        manifest_to_json(m),
+        m,
+        &crate::proof_gate::ProofSummary::unverified_for(&[]),
     )
 }
 

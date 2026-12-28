@@ -308,6 +308,7 @@ pub struct CaseSlots {
     pub extra_instrumentals: Vec<String>,
     pub locative: Option<String>,
     pub vocative: Option<String>,
+    pub invariant: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,12 +339,32 @@ pub struct FnParams {
     pub fuel_cap: Option<(String, usize)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FnContracts {
+    pub no_trap: bool,
+    pub associative: bool,
+    pub identity: Option<u64>,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
+}
+
+impl FnContracts {
+    pub fn has_any(&self) -> bool {
+        self.no_trap
+            || self.associative
+            || self.identity.is_some()
+            || !self.requires.is_empty()
+            || !self.ensures.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnDef {
     pub line: usize,
     pub name: String,
     pub ring: Option<u8>,
     pub params: FnParams,
+    pub contracts: FnContracts,
     pub local_decls: Vec<Decl>,
     pub body: Vec<Stmt>,
 }

@@ -1,22 +1,34 @@
 #![forbid(unsafe_code)]
 
+pub mod arena_epoch;
 pub mod ast;
 pub mod checker;
 pub mod cli;
+pub mod codegen_arm64;
+pub mod codegen_wgsl;
+pub mod codegen_x64;
 pub mod emit_arm64;
 pub mod emit_macos_arm64;
 pub mod emit_rust;
 pub mod emit_win64;
 pub mod emit_x64;
 pub mod fmt;
+pub mod gear2_emit;
 pub mod ir;
 pub mod lexer;
+pub mod linearity;
 pub mod lsp;
 pub mod manifest;
 pub mod modules;
+pub mod par_check;
+pub mod par_ir;
 pub mod parser;
 pub mod pkg;
+pub mod proof_codec;
+pub mod proof_gate;
 pub mod runtime;
+pub mod vcgen;
+pub mod verify;
 
 pub use ast::{
     BinOp, Case, CaseSlots, CompileError, Decl, EnumDef, EnumVariant, Expr, FieldType, FnDef,

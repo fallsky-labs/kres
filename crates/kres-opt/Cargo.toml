@@ -1,0 +1,8 @@
+[package]
+name = "kres-opt"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+egg = "0.9"
+kres-bitblast = { path = "../kres-bitblast" }

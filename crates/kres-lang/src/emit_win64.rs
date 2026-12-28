@@ -1058,10 +1058,13 @@ impl Win64Emitter {
         let bss_vsize = bss_vsize_u64;
 
         let size_of_image = align_up(bss_rva + bss_vsize, SECTION_ALIGN);
-        if size_of_image > u32::MAX as u64 {
+        if size_of_image >= crate::codegen_x64::WIN64_MAX_IMAGE_SIZE {
             return Err(CompileError::Parse {
                 line: 0,
-                msg: format!("PE32+ SizeOfImage {size_of_image} exceeds u32::MAX"),
+                msg: format!(
+                    "PE32+ SizeOfImage {size_of_image} exceeds Win64 2 GiB limit ({})",
+                    crate::codegen_x64::WIN64_MAX_IMAGE_SIZE
+                ),
             });
         }
 
