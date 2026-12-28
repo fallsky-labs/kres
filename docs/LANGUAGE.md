@@ -1,8 +1,8 @@
 # Kres Language Reference
 
-*Kres* (Polish for *boundary / limit / edge*) is a self-hosted, bare-metal, bounded systems language with zero external dependencies, no LLVM, and no `libc`. Programs compile in ~1–3 ms to standalone W^X native executables with hardware-enforced fail-stop traps, explicit capability passing, linear resource tracking, an acyclic call graph, and pre-execution `--manifest` capability proofs.
+*Kres* (Polish for *boundary / limit / edge*) is a bare-metal, bounded systems language with zero external dependencies, no LLVM, and no `libc`. Programs compile in ~1–3 ms to standalone W^X native executables with hardware-enforced fail-stop traps, explicit capability passing, linear resource tracking, an acyclic call graph, and pre-execution `--manifest` capability proofs.
 
-This reference reflects the exact grammar, type/ring checker, IR, traps, and CLI implemented in `crates/kres-lang/src/`.
+> **Reference scope (bootstrapper vs. self-hosted compiler):** This reference documents the canonical Stage-0/bootstrapper implementation in `crates/kres-lang/src/` (Rust, installed as `kres`/`kresc`), which provides the full language, all five codegen targets (`x64`, `arm64`, `win64`, `macos-arm64`, `rust`), `--manifest`, `--json`, `test`, `fmt`, `pkg`, and `lsp`. The repository also includes `selfhost/kresc.kres`, a self-hosted Kres compiler written in Kres itself that compiles a focused Linux x86-64 ELF64 subset (core integer/ARX arithmetic, `arena`/`fuel`, `def-fn`, `ring` checks, `if`/`if no`/`looping`, basic `Fs`/`Args`/`Process`/`Stdout`/`Clock`, and Unix-socket/`memfd`/`mmap`/`SCM_RIGHTS` primitives) to a byte-identical fixed point (`stage2_kresc == stage3_kresc`). It does not implement the non-`x64` targets, `struct`/`enum`/`match`, `Slice`, `F64`, `Rng`, TCP/`epoll`, `Ffi`, or the Rust frontend's CLI subcommands and proof flags.
 
 ---
 
@@ -34,7 +34,7 @@ Kres is built around a strict contract: **hard outer boundaries, unconstrained l
 - **DAG non-recursion:** Direct and mutual recursion are rejected at compile time via 3-color cycle detection. Worst-case call depth (`<= 64`) and static stack usage (`<= 4096` bytes) are proven before emission.
 - **Bounded memory & step fuel:** No `malloc` after boot. Memory lives in a fixed boot-time `.bss` bump arena (`64 KiB`–`4096 MiB`, default `4 MiB`), and every loop consumes explicit step fuel (`r12` on x86-64, `x20` on AArch64).
 - **Fail-stop traps:** Arithmetic overflow/underflow/div-by-zero/non-finite `F64`, fuel exhaustion, arena exhaustion, out-of-bounds memory access, and I/O errors trap immediately with deterministic exit codes (`101`–`106`).
-- **Fast native W^X compilation:** Backends emit standalone W^X binaries for Linux x86-64 (`x64`), Linux AArch64 (`arm64`), Windows x86-64 PE32+ (`win64`), macOS Apple Silicon Mach-O (`macos-arm64`), plus Rust source (`rust`). On Linux x86-64 and AArch64, the ELF64 layout has separate `PT_LOAD` segments (`R E` `.text`, `R` `.rodata`, `RW` `.bss` with zero disk bloat) and non-executable `PT_GNU_STACK`.
+- **Fast native W^X compilation:** Backends emit standalone W^X binaries for Linux x86-64 (`x64`), Linux AArch64 (`arm64`), Windows x86-64 PE32+ (`win64`), macOS Apple Silicon Mach-O (`macos-arm64`), plus Rust source (`rust`). On Linux x86-64 and AArch64, the ELF64 layout has separate `PT_LOAD` segments (`R E` `.text`, `R` `.rodata`, `RW` `.bss` with zero disk bloat) and non-executable `PT_GNU_STACK`. Native parity differs by ring: Ring 0–1 and core Ring 2 primitives are portable across native targets, while `env-copy`, `memfd-create`/`mmap-fd`/`fb-store-u32`, and all Ring 3 primitives (`Net`, `SCM_RIGHTS`, `Epoll`, `Ffi`) are Linux x86-64 (`x64`) only — see the [Target Support Matrix](#target-support-matrix) in Section 11.
 
 ---
 
@@ -438,6 +438,31 @@ Every native binary reserves a zero-initialized `.bss` arena (`filesz = 0` on di
 ---
 
 ## 11. OS, I/O & Networking (`ring 2` & `ring 3`)
+
+### Target Support Matrix
+
+Implemented support in `crates/kres-lang/src/` (`emit_x64.rs`, `emit_arm64.rs`, `emit_win64.rs`, `emit_macos_arm64.rs`, `emit_rust.rs`). Unsupported verbs fail at compile time with `UnsupportedInBackend`.
+
+| Ring | Capability / Feature Group | `x64` *(Linux ELF64)* | `arm64` *(Linux ELF64)* | `win64` *(PE64)* | `macos-arm64` *(Mach-O)* | `rust` *(`--target rust`)* |
+| ---: | --- | :---: | :---: | :---: | :---: | :---: |
+| **0** | Core `U64`, ARX (`rol-u32`/`add-u32`), `diff`, `F64` math, `OptRaw`, `if`/`if no`/`match`, `def-fn`, `assert`/`abort`/`break` | Yes | Yes | Yes | Yes | Yes |
+| **0** | `Fuel` (`set-fuel`, `fuel-left`, `looping`) & 6-bit state (`xor-state`, `cuo-flip`, `zong-swap`, `kingwen-step`) | Yes | Yes | Yes | Yes | No |
+| **1** | `Arena` (`alloc-slab`, `try-alloc-slab`, `arena-used`, `wipe-arena`, `load`/`store` incl. `F64`, `mem-copy`, `str-copy`), `struct`, `Slice` | Yes | Yes | Yes | Yes | No |
+| **1** | Runtime memory (`PingPongArena`, `FixedPool`, `alloc-bytes`, `swap-arena`, `wipe-standby`, `alloc-slot`, `free-slot`) | No | No | No | No | Yes |
+| **2** | `Stdout` (`out-write`, `out-num`, `out-f64`) | Yes | Yes | Yes | Yes | `out-f64` only* |
+| **2** | `Process` (`seal-exit`) & `Clock` (`clock-ns`) | Yes | Yes | Yes | Yes | No |
+| **2** | `Args` core (`arg-count`, `arg-len`, `arg-copy`) | Yes | Yes | Yes | Yes | No |
+| **2** | `Args` (`env-copy`) | **Yes** | No | No | No | No |
+| **2** | `Fs` core (`open-read`/`create`, `try-open-*`, `unwrap-fd`, `read-fd`, `write-fd`, `close-fd`, `wipe-live`) | Yes | Yes | Yes | Yes | No |
+| **2** | `Fs` (`chmod-fd`) & `Rng` (`rand-bytes`) | Yes | Yes | No | Yes | No |
+| **2** | `Fs` (`memfd-create`, `ftruncate-fd`, `mmap-fd`, `munmap-mem`, `fb-store-u32`) | **Yes** | No | No | No | No |
+| **2** | Runtime (`BlockStore`, `Logger`, `Controller`, `Wal`, `Key`: `boot-wal`, `add-append`, `seal-commit`/`close`, `wipe-secret`, `replaying`, `step-ctrl`, `out-log`) | No | No | No | No | Yes |
+| **3** | `Net` (TCP/Unix sockets, `sock-pair`, `try-sock-accept`, `sock-send`/`recv`, `sock-send-fd` / `SCM_RIGHTS`, `close-sock`) | **Yes** | No | No | No | No |
+| **3** | `Epoll` (`epoll-create`, `epoll-add`, `epoll-wait`, `close-epoll`) | **Yes** | No | No | No | No |
+| **3** | `Ffi` (`try-ffi-open`, `unwrap-lib`, `ffi-sym`, `ffi-call`, `ffi-close`) *(dynamic ELF64)* | **Yes** | No | No | No | No |
+| **3** | Runtime `Transport` (`send-signal`) | No | No | No | No | Yes |
+
+\* In `--target rust`, `out-f64` lowers directly to `println!("{:.6}", ...)` without emitting `out-write` or `out-num`.
 
 ### Ring 2 — Local OS & Runtime Capabilities
 
