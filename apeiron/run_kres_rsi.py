@@ -24,7 +24,7 @@ Speed optimizations (5x-10x faster than Qwen3.5-4B 4-bit on T4):
   - Micro-batched completion-only LoRA SFT (`train_batch_size` = 2-4)
 
 Run Trusted Kernel self-tests locally (CPU-only, no torch/GPU required):
-  KRES_BIN=/home/mrcoffe/.gemini/antigravity/scratch/kres/target/release/kres \
+  KRES_BIN=$PWD/target/release/kres \
     python3 apeiron/run_kres_rsi.py --self-test-only
 """
 
@@ -280,7 +280,6 @@ def resolve_kres_binary() -> str:
         os.environ.get("KRES_BIN", "").strip(),
         "/content/kres",
         str(Path(__file__).resolve().parent.parent / "target" / "release" / "kres") if "__file__" in globals() else "",
-        "/home/mrcoffe/.gemini/antigravity/scratch/kres/target/release/kres",
         shutil.which("kres") or "",
         shutil.which("kresc") or "",
     ]

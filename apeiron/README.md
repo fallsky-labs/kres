@@ -10,7 +10,6 @@ Fast, self-contained zero-prior language acquisition harness for **Kres** (bare-
 ## Local Verification (CPU-Only, ~0.1 s)
 
 ```bash
-cd /home/mrcoffe/.gemini/antigravity/scratch/kres
 cargo build --release -p kres-lang --bin kres
 KRES_BIN=$PWD/target/release/kres python3 apeiron/run_kres_rsi.py --self-test-only
 ```
@@ -37,8 +36,8 @@ Default model: **`Qwen/Qwen2.5-Coder-3B-Instruct`** (`use_cache=True`, `allow_tf
 colab new --gpu L4
 
 # 2. Upload the tiny 2.0 MB Kres compiler + runner (takes < 2 s!)
-colab upload /home/mrcoffe/.gemini/antigravity/scratch/kres/target/release/kres /content/kres
-colab upload /home/mrcoffe/.gemini/antigravity/scratch/kres/apeiron/run_kres_rsi.py /content/run_kres_rsi.py
+colab upload ./target/release/kres /content/kres
+colab upload ./apeiron/run_kres_rsi.py /content/run_kres_rsi.py
 
 # 3. Run fast 3-gen RSI loop (or set PRESET=standard / long_horizon)
 colab exec "chmod +x /content/kres && KRES_BIN=/content/kres MODEL_ID=Qwen/Qwen2.5-Coder-3B-Instruct LOAD_IN_4BIT=false PRESET=fast python3 /content/run_kres_rsi.py"
@@ -48,8 +47,8 @@ colab exec "chmod +x /content/kres && KRES_BIN=/content/kres MODEL_ID=Qwen/Qwen2
 
 ```bash
 colab new --gpu T4
-colab upload /home/mrcoffe/.gemini/antigravity/scratch/kres/target/release/kres /content/kres
-colab upload /home/mrcoffe/.gemini/antigravity/scratch/kres/apeiron/run_kres_rsi.py /content/run_kres_rsi.py
+colab upload ./target/release/kres /content/kres
+colab upload ./apeiron/run_kres_rsi.py /content/run_kres_rsi.py
 colab exec "chmod +x /content/kres && KRES_BIN=/content/kres MODEL_ID=Qwen/Qwen2.5-Coder-3B-Instruct LOAD_IN_4BIT=true PRESET=fast python3 /content/run_kres_rsi.py"
 ```
 
