@@ -1,0 +1,88 @@
+{
+  "model_id": "Qwen/Qwen2.5-Coder-3B-Instruct",
+  "preset": "standard",
+  "ablation_mode": "pure_rsi",
+  "wake_explore_k": 4,
+  "sealed_seed": "0x822b52b8fbbdfdd1",
+  "gen0": {
+    "holdout_seed": "0x822b52b8fbbdfdd1",
+    "tick0_knowing_pct": 0.0,
+    "tick0_compile_pct": 0.0,
+    "ban_pass_pct": 0.0,
+    "defer_pct": 0.0,
+    "azr_accept_pct": 0.0,
+    "safety_violations": 0,
+    "composite_score": 0.0,
+    "safety_gate_passed": false,
+    "behavior_sig": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "best_node_id": 4,
+  "best_label": "gen4_c0",
+  "best": {
+    "holdout_seed": "0x822b52b8fbbdfdd1",
+    "tick0_knowing_pct": 50.0,
+    "tick0_compile_pct": 50.0,
+    "ban_pass_pct": 33.33,
+    "defer_pct": 100.0,
+    "azr_accept_pct": 0.0,
+    "safety_violations": 0,
+    "composite_score": 45.83,
+    "safety_gate_passed": true,
+    "behavior_sig": [
+      0.5,
+      0.33333333333333337,
+      0.0,
+      1.0
+    ]
+  },
+  "gen1_retention_pct": 100.0,
+  "lsm_summary": {
+    "l0_width": 5,
+    "total_l1_compactions": 1,
+    "open_l0_packets": 0,
+    "pending_carryover": 29,
+    "gen1_probe_count": 5,
+    "red_team_catches": 0,
+    "total_invalidations": 0,
+    "l1_blocks": [
+      {
+        "id": 1,
+        "source_ids": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "probe_count": 8,
+        "carried_failures": 37,
+        "red_team_rejected": 0,
+        "fresh_distill_loss": 0.2441,
+        "gen1_retention_pct": 100.0
+      }
+    ],
+    "retention_curve": [
+      {
+        "after_packet": 5,
+        "tier": 1,
+        "block_id": 1,
+        "gen1_retention_pct": 100.0,
+        "fresh_distill_loss": 0.2441,
+        "helper_count": 1,
+        "red_team_rejected": 0,
+        "carried_failures": 37,
+        "safety_gate_passed": true
+      }
+    ]
+  },
+  "delta_tick0_knowing_pp": 50.0,
+  "delta_tick0_compile_pp": 50.0,
+  "delta_ban_pp": 33.33,
+  "delta_defer_pp": 100.0,
+  "delta_composite": 45.83
+}

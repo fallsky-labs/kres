@@ -1,0 +1,5 @@
+// Verified DreamCoder Kres helpers
+
+def-fn fnv1a-step ring 0 from h against byte to out {
+    set-val of (((h ^ (byte & 0xFF)) * 16777619) & 0xFFFFFFFF) to out
+}
