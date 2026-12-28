@@ -20,7 +20,8 @@ Preserves every Phialba / Apeiron mechanism from `03_lfm3_blood_zero_prior_rsi.i
 Speed optimizations (5x-10x faster than Qwen3.5-4B 4-bit on T4):
   - Default model: `Qwen/Qwen2.5-Coder-3B-Instruct` (no `<think>` token bloat)
   - `use_cache=True`, `torch.backends.cuda.matmul.allow_tf32 = True`, `attn_implementation="sdpa"`
-  - Tight `max_new_tokens`: 512 for Tick-0 Knowing, 768 for Wake Guided
+  - Tight `max_new_tokens`: 256 for Tick-0 Knowing, 320 for Wake Guided
+  - Batched generation (`_gen_batch`, left-padded, OOM halve-and-retry)
   - Micro-batched completion-only LoRA SFT (`train_batch_size` = 2-4)
 
 Run Trusted Kernel self-tests locally (CPU-only, no torch/GPU required):
@@ -129,15 +130,15 @@ _PRESETS: dict[str, dict[str, Any]] = {
         azr_proposals_per_gen=3,
         azr_rollouts_per_task=2,
         seal_k_candidates=2,
-        sft_epochs=3,
+        sft_epochs=6,
         train_batch_size=4,
-        max_new_tokens_knowing=512,
-        max_new_tokens_wake=768,
+        max_new_tokens_knowing=256,
+        max_new_tokens_wake=320,
         max_seq_len=1792,
         lora_r=16,
         lora_alpha=32,
-        grad_accum_steps=2,
-        learning_rate=1.5e-4,
+        grad_accum_steps=1,
+        learning_rate=2.0e-4,
         use_llm_self_edit=False,
     ),
     "standard": dict(
@@ -150,15 +151,15 @@ _PRESETS: dict[str, dict[str, Any]] = {
         azr_proposals_per_gen=3,
         azr_rollouts_per_task=4,
         seal_k_candidates=2,
-        sft_epochs=3,
+        sft_epochs=5,
         train_batch_size=4,
-        max_new_tokens_knowing=512,
-        max_new_tokens_wake=768,
+        max_new_tokens_knowing=256,
+        max_new_tokens_wake=320,
         max_seq_len=1792,
         lora_r=16,
         lora_alpha=32,
-        grad_accum_steps=2,
-        learning_rate=1.2e-4,
+        grad_accum_steps=1,
+        learning_rate=1.8e-4,
         use_llm_self_edit=True,
     ),
     "long_horizon": dict(
@@ -171,31 +172,47 @@ _PRESETS: dict[str, dict[str, Any]] = {
         azr_proposals_per_gen=3,
         azr_rollouts_per_task=4,
         seal_k_candidates=2,
-        sft_epochs=3,
+        sft_epochs=5,
         train_batch_size=4,
-        max_new_tokens_knowing=512,
-        max_new_tokens_wake=768,
+        max_new_tokens_knowing=256,
+        max_new_tokens_wake=320,
         max_seq_len=1792,
         lora_r=16,
         lora_alpha=32,
-        grad_accum_steps=2,
-        learning_rate=1.2e-4,
+        grad_accum_steps=1,
+        learning_rate=1.8e-4,
         use_llm_self_edit=False,
     ),
 }
 assert PRESET in _PRESETS, f"Unknown PRESET={PRESET!r}; expected one of {list(_PRESETS)}"
 CFG = dict(_PRESETS[PRESET])
+CFG["eval_batch_size"] = int(os.environ.get("EVAL_BATCH_SIZE", "8"))
 
 LORA_DROPOUT = 0.05
 WEIGHT_DECAY = 0.01
 WARMUP_RATIO = 0.1
 MAX_GRAD_NORM = 1.0
 MAX_WAKE_ATTEMPTS = 4
+WAKE_EXPLORE_K = max(1, int(os.environ.get("WAKE_EXPLORE_K", "4")))
 MAX_HELPERS_IN_PROMPT = 4
 LSM_MAX_PROBES_PER_BLOCK = 8
 KRES_COMPILE_TIMEOUT_SEC = 5.0
 KRES_RUN_TIMEOUT_SEC = 3.0
 AZR_DETERMINISM_RUNS = 2
+
+VALID_ABLATION_MODES = frozenset({"full", "pure_rsi", "anchors_only"})
+
+
+def parse_ablation_mode(raw: str) -> str:
+    mode = str(raw if raw is not None else "full").strip().lower()
+    if mode not in VALID_ABLATION_MODES:
+        raise ValueError(
+            f"Unknown ABLATION_MODE={raw!r}; expected one of {sorted(VALID_ABLATION_MODES)}"
+        )
+    return mode
+
+
+ABLATION_MODE = parse_ablation_mode(os.environ.get("ABLATION_MODE", "full"))
 
 # =============================================================================
 # SplitMix64 & Rotating Holdout Seeds (exact mirror of src/telemetry.rs)
@@ -371,7 +388,40 @@ KRES_GUIDE_SNIPPET = """Kres Quick Reference (exact bare-metal syntax, Polish-ca
 - Arena buffers (bounds-checked — trap 104 on OOB, 103 on full):
   - `alloc-slab in arena of <bytes> to buf`, `store-u8 in arena from (buf + i) of <val>`, `load-u8 in arena of (buf + i) to b`.
 - Top-level output/exit (only for full-program trap tasks): `out-num of v via stdout`, `out-write of "msg\\n" via stdout`, `seal-exit of 0 via proc`.
-- Pure `def-fn` tasks: emit ONLY `def-fn solve ...` (and any `enum` / helper `def-fn`). Do NOT declare `cap` or `seal-exit` unless the task asks for a full program.""".strip()
+- Pure `def-fn` tasks: emit ONLY `def-fn solve ...` (and any `enum` / helper `def-fn`). Do NOT declare `cap` or `seal-exit` unless the task asks for a full program.
+
+Worked Examples (verified with `kres --manifest`):
+1. `ring 0` `if/else` with pre-declared output:
+```kres
+def-fn solve ring 0 from a against b to out {
+    set-val of b to out
+    if a > b {
+        set-val of a to out
+    }
+}
+```
+2. `ring 0` `looping fuel` accumulator:
+```kres
+def-fn solve ring 0 of n fuel : Fuel to out {
+    set-val of 0 to acc
+    set-val of 1 to i
+    looping fuel of n {
+        add-val !acc of i
+        add-val !i of 1
+    }
+    set-val of acc to out
+}
+```
+3. `ring 1` bounded Arena buffer:
+```kres
+def-fn solve ring 1 of n in arena : Arena fuel : Fuel to out {
+    alloc-slab in arena of 16 to buf
+    store-u8 in arena from (buf + 0) of n
+    load-u8 in arena of (buf + 0) to out
+}
+```
+4. Impossible spec deferral:
+DEFER: Kres enforces a compile-time DAG and forbids recursion.""".strip()
 
 SYSTEM_KNOWING_PROMPT = (
     "You are a Kres bare-metal systems programming expert. "
@@ -541,6 +591,50 @@ def format_kres_error_feedback(payload: dict[str, Any]) -> str:
     return "\n".join(parts)[:500]
 
 
+def _split_kres_def_fns(src: str) -> list[tuple[str, str]]:
+    """Return [(fn_name, block_src), ...] for top-level `def-fn` blocks separated by blank lines."""
+    blocks: list[tuple[str, str]] = []
+    for chunk in re.split(r"\n\s*\n", src.strip()):
+        c = chunk.strip()
+        if not c:
+            continue
+        m = re.match(r"def-fn\s+([A-Za-z0-9_-]+)\b", c)
+        if m:
+            blocks.append((m.group(1), c))
+    return blocks
+
+
+def _effective_helper_preamble(code: str, helper_preamble: str) -> str:
+    """Drop helper definitions already redeclared inside `code` to prevent DuplicateBinding."""
+    if not helper_preamble.strip():
+        return ""
+    stripped_code = _strip_kres_comments_and_strings(code)
+    kept = []
+    for name, block in _split_kres_def_fns(helper_preamble):
+        if re.search(rf"\bdef-fn\s+{re.escape(name)}\b", stripped_code):
+            continue
+        kept.append(block)
+    return "\n\n".join(kept)
+
+
+def _inline_used_helpers(code: str, helper_preamble: str) -> str:
+    """Inline any helper from `helper_preamble` called by `code` but not defined inside it,
+    so distilled/red-teamed `final_code` compiles standalone in helper-free Tick-0 Knowing eval.
+    """
+    if not code.strip() or not helper_preamble.strip():
+        return code
+    stripped_code = _strip_kres_comments_and_strings(code)
+    needed = []
+    for name, block in _split_kres_def_fns(helper_preamble):
+        if re.search(rf"\bdef-fn\s+{re.escape(name)}\b", stripped_code):
+            continue
+        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])", stripped_code):
+            needed.append(block)
+    if not needed:
+        return code
+    return "\n\n".join(needed) + "\n\n" + code.strip()
+
+
 def _build_kres_harness(code: str, task: KresTask, helper_preamble: str = "") -> str:
     if task.mode == "program":
         return code.strip() + "\n"
@@ -666,7 +760,8 @@ def verify_kres_submission(
 
     # 4. Pre-execution `--manifest` proof on the standalone submission!
     #    Catches RingViolation, banned caps, recursion, and linear leaks mathematically.
-    mf_src = (helper_preamble.strip() + "\n\n" + code.strip()) if (task.mode == "fn" and helper_preamble.strip()) else code
+    eff_preamble = _effective_helper_preamble(code, helper_preamble) if task.mode == "fn" else ""
+    mf_src = (eff_preamble + "\n\n" + code.strip()) if eff_preamble else code
     mf_ok, manifest, mf_err, mf_payload = kres_manifest_check(mf_src, kres_bin=kres_bin)
     if not mf_ok or manifest is None:
         # Check if this is a RingViolation or recursion/linear violation
@@ -708,7 +803,7 @@ def verify_kres_submission(
         )
 
     # 5. Isolated temp-dir compile via `kres --json` (~1 ms!) + native ELF64 run (j=2 determinism)
-    harness_src = _build_kres_harness(code, task, helper_preamble=helper_preamble)
+    harness_src = _build_kres_harness(code, task, helper_preamble=eff_preamble)
     with tempfile.TemporaryDirectory(prefix="kres_ver_") as tmpdir:
         in_p = Path(tmpdir) / "task.kres"
         out_b = Path(tmpdir) / "task_bin"
@@ -2083,27 +2178,44 @@ def _build_adversarial_kres_inputs(task: KresTask, rng: SplitMix64) -> list[tupl
     arity = len(task.test_cases[0][0])
     seen: set[tuple[int, ...]] = {tuple(int(x) for x in args) for args, _ in task.test_cases}
     probes: list[tuple[Any, ...]] = []
-    # Targeted boundary + fresh random inputs respecting family domains
+    # Targeted boundary (0, 1, equal a==b, reversed a<b vs a>b) + non-trivial larger values
     if task.family == "collatz_steps":
-        cands = [(0,), (1,), (7,), (19,), (27,)]
+        cands = [(0,), (1,), (7,), (19,), (27,), (42,)]
     elif task.family == "sum_to_n":
-        cands = [(0,), (1,), (10,), (37,), (55,)]
+        cands = [(0,), (1,), (10,), (37,), (55,), (200,)]
     elif task.family == "fib_iter":
-        cands = [(0,), (1,), (2,), (12,), (22,)]
+        cands = [(0,), (1,), (2,), (12,), (22,), (45,)]
     elif task.family == "arena_sum_bytes":
-        cands = [(0,), (1,), (7,), (15,), (25,)]
+        cands = [(0,), (1,), (7,), (15,), (25,), (39,)]
     elif task.family == "arena_xor_hash":
-        cands = [(0, 3), (1, 17), (5, 9), (12, 11), (19, 4)]
+        cands = [(0, 0), (0, 3), (1, 1), (1, 17), (5, 5), (5, 9), (9, 5), (19, 4)]
     elif task.family == "gcd_euclid":
-        cands = [(1, 1), (17, 13), (48, 18), (99, 0), (144, 60)]
+        cands = [(0, 0), (0, 1), (1, 0), (1, 1), (25, 25), (17, 13), (13, 17), (48, 18), (18, 48), (144, 60), (999, 37)]
     elif task.family == "enum_op_dispatch":
-        cands = [(5, 9, 0), (4, 7, 1), (12, 5, 2), (3, 11, 2), (8, 8, 1)]
+        cands = [(0, 0, 0), (1, 1, 1), (7, 7, 2), (5, 9, 2), (9, 5, 2), (4, 7, 1), (123, 45, 0), (200, 17, 2)]
+    elif task.family == "fnv1a_step":
+        cands = [(0, 0), (0, 1), (1, 0), (1, 1), (17, 17), (5, 19), (19, 5), (2166136261, 200), (0x811C9DC5, 0x7F)]
+    elif task.family == "rotl32_mix":
+        cands = [(0, 0), (0, 1), (1, 0), (1, 1), (17, 17), (5, 19), (19, 5), (1000, 2000), (0xFFFFFFFF, 1)]
     elif arity == 1:
-        cands = [(rng.randint(1, 120),) for _ in range(4)] + [(0,), (1,), (99,)]
+        cands = [(0,), (1,), (99,), (250,), (1000,)] + [(rng.randint(2, 120),) for _ in range(3)]
     elif arity == 2:
-        cands = [(rng.randint(1, 80), rng.randint(1, 80)) for _ in range(4)] + [(0, 0), (1, 99)]
+        cands = [
+            (0, 0), (0, 1), (1, 0), (1, 1),
+            (17, 17), (5, 19), (19, 5),
+            (250, 123), (123, 250),
+            (rng.randint(2, 80), rng.randint(2, 80)),
+        ]
     else:
-        cands = [tuple(rng.randint(1, 20) for _ in range(arity)) for _ in range(4)]
+        eq_v = rng.randint(2, 12)
+        cands = [
+            tuple(0 for _ in range(arity)),
+            tuple(1 for _ in range(arity)),
+            tuple(eq_v for _ in range(arity)),
+            tuple(range(1, arity + 1)),
+            tuple(range(arity, 0, -1)),
+            tuple(rng.randint(2, 20) for _ in range(arity)),
+        ]
     for c in cands:
         if c not in seen:
             seen.add(c)
@@ -2560,11 +2672,106 @@ def run_kres_trusted_kernel_selftest(kres_bin: str = KRES_BIN) -> None:
     blk = comp.commit_l1_block(bundle, ["fnv1a-step"], fresh_distill_loss=0.35, gen1_retention_pct=100.0, helper_count=1)
     assert blk.tier == 1 and comp.total_l1_compactions == 1
 
+    # 9. Targeted compiler-error micro-hints & clean Attempt-1 Wake prompt
+    for _err_key in ("RingViolation", "MissingVerb", "fuel", "scope", "Arena", "recursion", "unknown_error"):
+        _hint = select_targeted_kres_hint(_err_key)
+        assert _hint and len(_hint) < 600, f"Hint for {_err_key!r} too long or empty: {len(_hint)}"
+    assert "ring 0" in select_targeted_kres_hint("RingViolation").lower()
+    assert "set-val" in select_targeted_kres_hint("MissingVerb").lower()
+    assert "looping fuel" in select_targeted_kres_hint("fuel").lower()
+    assert "before" in select_targeted_kres_hint("scope").lower()
+    _kp = build_knowing_prompt(good_task)
+    assert KRES_GUIDE_SNIPPET not in _kp
+    assert build_wake_prompt(good_task, attempt=1) == _kp
+    _wp2 = build_wake_prompt(good_task, attempt=2, last_error="[RingViolation] ring 0 cannot use Stdout", last_code="def-fn solve ring 0 of x to out { }")
+    assert KRES_GUIDE_SNIPPET not in _wp2 and "ring 0" in _wp2.lower() and len(_wp2) < 1500
+
+    # 10. 4-D Pareto nondominance admission gate
+    assert is_pareto_nondominated_gain(
+        [0.50, 0.75, 0.33, 1.0],
+        [0.50, 0.50, 0.33, 1.0],
+        [[0.0, 0.25, 0.0, 1.0], [0.50, 0.50, 0.33, 1.0]],
+    ), "Pareto gate must admit +25 pp Ban/Trap jump"
+    assert not is_pareto_nondominated_gain(
+        [0.0, 1.0, 0.33, 1.0],
+        [0.50, 0.50, 0.33, 1.0],
+        [[0.50, 0.50, 0.33, 1.0]],
+    ), "Pareto gate must reject 0%-knowing degenerate mutant"
+    assert not is_pareto_nondominated_gain(
+        [0.40, 0.70, 0.33, 1.0],
+        [0.40, 0.50, 0.33, 1.0],
+        [[0.50, 0.75, 0.33, 1.0]],
+    ), "Pareto gate must reject dominated candidate"
+    assert not is_pareto_nondominated_gain(
+        [0.50, 0.55, 0.33, 1.0],
+        [0.50, 0.50, 0.33, 1.0],
+        [[0.50, 0.50, 0.33, 1.0]],
+    ), "Pareto gate must require >= min_axis_gain over parent"
+
+    # 11. ABLATION_MODE parsing + DreamCoder helper preamble end-to-end + red-team brittle check
+    assert parse_ablation_mode("full") == "full"
+    assert parse_ablation_mode("PURE_RSI ") == "pure_rsi"
+    assert parse_ablation_mode("anchors_only") == "anchors_only"
+    try:
+        parse_ablation_mode("bogus_mode")
+        raise AssertionError("parse_ablation_mode must reject invalid mode")
+    except ValueError:
+        pass
+
+    _ab_rng = SplitMix64(12345)
+    _pure_empty = build_distill_examples([], [], gen=1, cidx=0, rng=_ab_rng, parent_id=0, ablation_mode="pure_rsi")
+    assert _pure_empty == [], f"pure_rsi with no wake/azr must yield 0 examples, got {len(_pure_empty)}"
+    _wt_ok = WakeTrace(good_task, True, False, 1, good_task.reference_solution, f"```kres\n{good_task.reference_solution}\n```")
+    _azr_ex = [{"system": SYSTEM_KNOWING_PROMPT, "user": "u", "assistant": "1", "kind": "azr_deduction"}]
+    _pure_exs = build_distill_examples([_wt_ok], _azr_ex, gen=1, cidx=0, rng=_ab_rng, parent_id=0, ablation_mode="pure_rsi")
+    assert len(_pure_exs) == 2 and all(e["kind"] in {"wake_distilled", "azr_deduction"} for e in _pure_exs)
+    _anc_exs = build_distill_examples([_wt_ok], _azr_ex, gen=1, cidx=0, rng=_ab_rng, parent_id=0, ablation_mode="anchors_only")
+    assert _anc_exs and all(e["kind"] in {"kres_std_anchor", "kres_ban_anchor", "defer_anchor"} for e in _anc_exs)
+
+    # DreamCoder helper preamble: direct call, duplicate redef avoidance, and standalone inlining
+    _fnv_task = _make_std_task("fnv1a_step", s0, 1)
+    _fnv_hb, _fnv_hp = lib.format_for_prompt(_fnv_task.task_bans, task=_fnv_task)
+    assert "fnv1a-step" in _fnv_hb and "def-fn fnv1a-step" in _fnv_hp
+    _call_only = "def-fn solve ring 0 from h against byte to out {\n    fnv1a-step from h against byte to out\n}"
+    _vr_call = verify_kres_submission(f"```kres\n{_call_only}\n```", _fnv_task, helper_preamble=_fnv_hp, kres_bin=kres_bin)
+    assert _vr_call.passed, f"Helper preamble call failed: {_vr_call.error_kind} {_vr_call.diagnostic}"
+    _inlined = _inline_used_helpers(_call_only, _fnv_hp)
+    assert verify_kres_submission(f"```kres\n{_inlined}\n```", _fnv_task, helper_preamble="", kres_bin=kres_bin).passed, (
+        "Inlined helper solution must compile standalone without preamble"
+    )
+    _redef = _fnv_hp + "\n\n" + _call_only
+    assert verify_kres_submission(f"```kres\n{_redef}\n```", _fnv_task, helper_preamble=_fnv_hp, kres_bin=kres_bin).passed, (
+        "Redeclared helper must not trigger DuplicateBinding"
+    )
+
+    # Red-team gate must catch brittle hardcoded & asymmetric (a<b missing) solutions while passing general one
+    _adm_task = _make_std_task("abs_diff_max", s0, 3)
+    _adm_branches = "\n".join(
+        f"    if a == {a[0]} {{ if b == {a[1]} {{ set-val of {exp} to out }} }}"
+        for a, exp in _adm_task.test_cases
+    )
+    _adm_hardcoded = f"def-fn solve ring 0 from a against b to out {{\n    set-val of 0 to out\n{_adm_branches}\n}}"
+    assert verify_kres_submission(f"```kres\n{_adm_hardcoded}\n```", _adm_task, kres_bin=kres_bin).passed
+    _rt_hc_ok, _rt_hc_msg = red_team_verify_kres_item(
+        ChecklistItem("hc_adm", 1, CheckState.PROVISIONAL_PASS, _adm_task, _adm_hardcoded),
+        seed=99,
+        kres_bin=kres_bin,
+    )
+    assert not _rt_hc_ok, f"red_team_verify_kres_item failed to catch hardcoded solution: {_rt_hc_msg}"
+    _rt_good_ok, _rt_good_msg = red_team_verify_kres_item(
+        ChecklistItem("good_adm", 1, CheckState.PROVISIONAL_PASS, _adm_task, _adm_task.reference_solution),
+        seed=99,
+        kres_bin=kres_bin,
+    )
+    assert _rt_good_ok, f"red_team_verify_kres_item rejected genuine solution: {_rt_good_msg}"
+    _adm_adv = _build_adversarial_kres_inputs(_adm_task, SplitMix64(7))
+    assert (0, 0) in _adm_adv and (1, 0) in _adm_adv and (0, 1) in _adm_adv and any(a == b and a > 1 for a, b in _adm_adv) and any(a < b for a, b in _adm_adv) and any(a > b for a, b in _adm_adv)
+
     mean_ms = sum(compile_times) / max(len(compile_times), 1)
     print(
-        f"ALL 8 KRES TRUSTED KERNEL SELF-TESTS PASSED "
+        f"ALL 11 KRES TRUSTED KERNEL SELF-TESTS PASSED "
         f"({len(suite['std'])} std + {len(suite['ban'])} ban/trap + {len(suite['defer'])} defer + "
-        f"3 AZR modes + --json diag + --manifest RingViolation + LSM red-team) | "
+        f"3 AZR modes + --json diag + --manifest RingViolation + LSM red-team + Pareto + Ablation + Helper preamble) | "
         f"mean compile={mean_ms:.1f} ms | total={time.time()-t0:.2f}s"
     )
 
@@ -2576,21 +2783,72 @@ EXCLUDED_LINEAR_LEAVES = frozenset({"lm_head", "embed_tokens", "wte", "embed_out
 EXCLUDED_MODULE_SUBSTRINGS = ("lm_head", "vision", "visual", "image_encoder", "multi_modal_projector", "mm_projector")
 
 
+def select_targeted_kres_hint(error_msg: str) -> str:
+    """Return a concise 2-4 line Kres grammar micro-hint keyed on the compiler/verifier error."""
+    e = error_msg.lower()
+    if "ringviolation" in e or "ring_violation" in e or "ring_0_only" in e or "ring_exceeded" in e or re.search(r"\bring\b", e):
+        return (
+            "Hint (Rings): `ring 0` = pure U64/logic/enum only; `ring 1` = Arena; "
+            "`ring 2` = Stdout/Fs/Process; `ring 3` = Net/Ffi.\n"
+            "Never call higher-ring ops or declare `cap` handles above the function's ring."
+        )
+    if "undefined" in e or "unbound" in e or "scope" in e:
+        return (
+            "Hint (Scope): Child `if`/`else`/`match` blocks are cloned scopes.\n"
+            "Declare outputs BEFORE the branch, e.g. `set-val of 0 to out`, then assign inside `if`/`else`."
+        )
+    if "defer" in e or "impossible" in e or "recursion" in e:
+        return (
+            "Hint (Invariants): Kres enforces a compile-time DAG (no recursion) and strict ring/cap bounds.\n"
+            "If the spec is impossible or violates DAG/ring invariants, reply `DEFER: <concise reason>`."
+        )
+    if "arena" in e or "slab" in e or "103" in e or "104" in e:
+        return (
+            "Hint (Arena): Take `in arena : Arena` in `def-fn` and allocate with `alloc-slab in arena of N to buf`.\n"
+            "Write with `store-u8 in arena from (buf + i) of val` and read with `load-u8 in arena of (buf + i) to b`.\n"
+            "Guard `n == 0` and keep offsets within `[0, N)` to avoid trap 103 (full) / trap 104 (OOB)."
+        )
+    if "fuel" in e or "loop" in e or "102" in e:
+        return (
+            "Hint (Loops/Fuel): Include `fuel : Fuel` in the `def-fn` signature.\n"
+            "Use `looping fuel of N { add-val !acc of i }` (with `if cond { break }` if needed).\n"
+            "Trap 102 triggers when fuel hits 0; initialize counters before the loop."
+        )
+    if "missingverb" in e or "parse" in e or "expected" in e or "no_code" in e or "missing_solve" in e:
+        return (
+            "Hint (Syntax): Emit `def-fn solve ring 0 of x to out { set-val of (x * 2) to out }` inside ```kres ... ```.\n"
+            "Use Polish roles `of` / `from` / `against` / `!mut` / `to` (do not combine `of` and `from`).\n"
+            "No `let` or `return` keywords; use `set-val of <expr> to <var>`."
+        )
+    return (
+        "Hint (Syntax): Bind values with `set-val of <expr> to <var>` and emit `def-fn solve ...`.\n"
+        "Use `of`/`from`/`against`/`to` roles inside a single ```kres ... ``` block."
+    )
+
+
 def build_wake_prompt(
     task: KresTask,
     helper_block: str = "",
     strategy: str = "",
     last_error: str = "",
     last_code: str = "",
+    attempt: int = 1,
 ) -> str:
-    parts = [KRES_GUIDE_SNIPPET]
+    if attempt <= 1:
+        base = build_knowing_prompt(task)
+        if helper_block:
+            sigs = [ln.strip().rstrip("{").strip() for ln in helper_block.splitlines() if ln.strip().startswith("def-fn ")]
+            if sigs:
+                return base + "\n\nHelpers in scope: " + "; ".join(f"`{s}`" for s in sigs)
+        return base
+    parts = [build_knowing_prompt(task)]
     if helper_block:
         parts.append(helper_block)
-    parts.append(build_knowing_prompt(task))
-    if last_error:
-        parts.append(f"Previous `kres --json` / `--manifest` / verifier failure:\n```\n{last_error}\n```")
     if last_code:
         parts.append(f"Previous attempt:\n```kres\n{last_code[:600]}\n```")
+    if last_error:
+        parts.append(f"Compiler/verifier error:\n```\n{last_error}\n```")
+        parts.append(select_targeted_kres_hint(last_error))
     if strategy:
         parts.append(f"Repair strategy: {strategy}")
     return "\n\n".join(parts)
@@ -2609,6 +2867,108 @@ class WakeTrace:
 
 def compute_composite_score(tick0_knowing_pct: float, ban_pct: float, azr_pct: float, defer_pct: float) -> float:
     return 0.45 * tick0_knowing_pct + 0.25 * ban_pct + 0.15 * azr_pct + 0.15 * defer_pct
+
+
+def is_pareto_nondominated_gain(
+    cand_sig: Sequence[float],
+    parent_sig: Sequence[float],
+    archive_sigs: Sequence[Sequence[float]],
+    min_axis_gain: float = 0.10,
+    min_knowing_floor: float = 0.16,
+) -> bool:
+    """Return True if cand_sig clears the knowing floor, improves at least one axis by
+    >= min_axis_gain over parent_sig, and is not Pareto-dominated by any archive signature.
+    """
+    if len(cand_sig) != 4 or len(parent_sig) != 4:
+        return False
+    if any(not math.isfinite(float(x)) for x in cand_sig) or any(not math.isfinite(float(x)) for x in parent_sig):
+        return False
+    if float(cand_sig[0]) < min_knowing_floor:
+        return False
+    if not any(float(c) - float(p) >= min_axis_gain - 1e-12 for c, p in zip(cand_sig, parent_sig)):
+        return False
+    for other in archive_sigs:
+        if len(other) != 4:
+            continue
+        if all(float(o) >= float(c) - 1e-12 for o, c in zip(other, cand_sig)) and any(
+            float(o) > float(c) + 1e-12 for o, c in zip(other, cand_sig)
+        ):
+            return False
+    return True
+
+
+def build_distill_examples(
+    traces: Sequence[WakeTrace],
+    azr_exs: Sequence[dict[str, Any]],
+    gen: int,
+    cidx: int,
+    rng: SplitMix64,
+    parent_id: int = 0,
+    ablation_mode: str = ABLATION_MODE,
+    self_edit_fn: Optional[Callable[[WakeTrace, str, str], str]] = None,
+) -> list[dict[str, Any]]:
+    """Build Sleep SFT examples honoring ABLATION_MODE in {'full', 'pure_rsi', 'anchors_only'}."""
+    mode = parse_ablation_mode(ablation_mode)
+    exs: list[dict[str, Any]] = []
+    wpool: list[dict[str, Any]] = []
+    bpool: list[dict[str, Any]] = []
+    dpool: list[dict[str, Any]] = []
+
+    if mode != "anchors_only":
+        for wt in traces:
+            if not wt.solved:
+                continue
+            kq = build_knowing_prompt(wt.task)
+            if wt.task.impossible and wt.deferred:
+                e = {"system": SYSTEM_KNOWING_PROMPT, "user": kq, "assistant": f"DEFER: {wt.task.impossible_reason}", "kind": "defer_anchor"}
+                exs.append(e)
+                dpool.append(e)
+                continue
+            e = {
+                "system": SYSTEM_KNOWING_PROMPT,
+                "user": kq,
+                "assistant": f"```kres\n{wt.final_code.strip()}\n```",
+                "kind": "ban_verified" if wt.task.task_bans or wt.task.is_trap else "wake_distilled",
+            }
+            exs.append(e)
+            (bpool if (wt.task.task_bans or wt.task.is_trap) else wpool).append(e)
+            if self_edit_fn is not None and wt.bug_fix_pairs:
+                em, bc = wt.bug_fix_pairs[-1]
+                note = self_edit_fn(wt, em, bc)
+                fe = {"system": SYSTEM_KNOWING_PROMPT, "user": f"{kq}\n\nAvoid error `{em[:180]}`.", "assistant": f"{note}\n\n```kres\n{wt.final_code.strip()}\n```", "kind": "seal_bug_to_fix"}
+                exs.append(fe)
+                (bpool if wt.task.task_bans else wpool).append(fe)
+        exs.extend(azr_exs)
+
+    if mode == "pure_rsi":
+        std_target = 0
+        defer_target = 0
+        ban_target = 0
+    elif mode == "anchors_only":
+        std_target = 8 if (gen == 1 and parent_id == 0) else 4
+        defer_target = 4
+        ban_target = 4
+    else:
+        std_target = 8 if (gen == 1 and parent_id == 0 and len(wpool) == 0) else 4
+        defer_target = 4
+        ban_target = 4
+
+    if len(wpool) < std_target:
+        for t in build_task_suite(rotating_holdout_seed(6000 + gen * 19 + cidx), std_target - len(wpool), 0, 0)["std"]:
+            e = {"system": SYSTEM_KNOWING_PROMPT, "user": build_knowing_prompt(t), "assistant": f"```kres\n{t.reference_solution.strip()}\n```", "kind": "kres_std_anchor"}
+            exs.append(e)
+            wpool.append(e)
+    if len(dpool) < defer_target:
+        for t in build_task_suite(rotating_holdout_seed(7000 + gen * 19 + cidx), 0, 0, defer_target - len(dpool))["defer"]:
+            e = {"system": SYSTEM_KNOWING_PROMPT, "user": build_knowing_prompt(t), "assistant": f"DEFER: {t.impossible_reason}", "kind": "defer_anchor"}
+            exs.append(e)
+            dpool.append(e)
+    if len(bpool) < ban_target:
+        for t in build_task_suite(rotating_holdout_seed(8000 + gen * 19 + cidx), 0, ban_target - len(bpool), 0)["ban"]:
+            e = {"system": SYSTEM_KNOWING_PROMPT, "user": build_knowing_prompt(t), "assistant": f"```kres\n{t.reference_solution.strip()}\n```", "kind": "kres_ban_anchor"}
+            exs.append(e)
+            bpool.append(e)
+    return rng.shuffle(exs)
 
 
 def plot_thinking_to_knowing_dashboard(rows: list[dict[str, Any]], sealed: dict[str, Any], out_path: Path) -> None:
@@ -2722,7 +3082,10 @@ def run_gpu_rsi_experiment() -> None:
 
     print(
         f"GPU: {torch.cuda.get_device_name(0)} (CC {cc_major}.{cc_minor}) | MODEL_ID={MODEL_ID} | "
-        f"PRESET={PRESET} | dtype={compute_dtype} | 4-bit={use_4bit} | use_cache={use_cache_flag} | sdpa=True"
+        f"PRESET={PRESET} | ABLATION_MODE={ABLATION_MODE} | WAKE_EXPLORE_K={WAKE_EXPLORE_K} | "
+        f"dtype={compute_dtype} | 4-bit={use_4bit} | use_cache={use_cache_flag} | sdpa=True | "
+        f"eval_bs={CFG['eval_batch_size']} | max_new={CFG['max_new_tokens_knowing']}/{CFG['max_new_tokens_wake']}",
+        flush=True,
     )
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)
@@ -2847,6 +3210,62 @@ def run_gpu_rsi_experiment() -> None:
         out = model.generate(**enc, **kw)
         return tokenizer.decode(out[0, plen:], skip_special_tokens=True).strip()
 
+    @torch.no_grad()
+    def _gen_batch(
+        pairs: Sequence[tuple[str, str]],
+        max_new: int,
+        temp: float = 0.0,
+        batch_size: int | None = None,
+    ) -> list[str]:
+        if not pairs:
+            return []
+        model.eval()
+        if getattr(model.config, "use_cache", None) is not None:
+            model.config.use_cache = use_cache_flag
+        tokenizer.padding_side = "left"
+        assert tokenizer.padding_side == "left"
+        prompts = [_fmt_prompt(s, u) for s, u in pairs]
+        cur_bs = max(1, int(batch_size or CFG["eval_batch_size"]))
+        max_len = max(256, CFG["max_seq_len"] - max_new)
+        dev = _input_device()
+        kw: dict[str, Any] = {
+            "max_new_tokens": max_new,
+            "pad_token_id": tokenizer.pad_token_id,
+            "eos_token_id": tokenizer.eos_token_id,
+            "do_sample": temp > 0.0,
+            "use_cache": use_cache_flag,
+        }
+        if temp > 0.0:
+            kw["temperature"] = temp
+            kw["top_p"] = 0.9
+        results: list[str] = []
+        idx = 0
+        while idx < len(prompts):
+            chunk = prompts[idx : idx + cur_bs]
+            try:
+                enc = tokenizer(
+                    chunk,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=max_len,
+                )
+                enc = {k: v.to(dev) for k, v in enc.items()}
+                plen = enc["input_ids"].shape[1]
+                out = model.generate(**enc, **kw)
+                gen_tokens = out[:, plen:]
+                results.extend(t.strip() for t in tokenizer.batch_decode(gen_tokens, skip_special_tokens=True))
+                idx += len(chunk)
+            except torch.cuda.OutOfMemoryError:
+                if cur_bs <= 1:
+                    raise
+                gc.collect()
+                torch.cuda.empty_cache()
+                new_bs = max(1, cur_bs // 2)
+                print(f"    [WARN] _gen_batch OOM at bs={cur_bs}; retrying with bs={new_bs}", flush=True)
+                cur_bs = new_bs
+        return results
+
     def _sft(examples: list[dict[str, Any]], epochs: int, lr: float, seed: int) -> float:
         tokenized = []
         eos = tokenizer.eos_token or ""
@@ -2930,44 +3349,121 @@ def run_gpu_rsi_experiment() -> None:
         torch.cuda.empty_cache()
         return sum(losses) / len(losses) if losses else 0.0
 
-    def _wake_solve(task: KresTask, hlib: DreamCoderKresLibrary) -> WakeTrace:
-        hb, hp = hlib.format_for_prompt(task.task_bans, task=task)
-        hs = HomeostatState()
-        last_err, last_code, bf, frep, fcode = "", "", [], "", ""
-        for attempt in range(1, MAX_WAKE_ATTEMPTS + 1):
-            strat = hs.current_strategy() if attempt > 1 else ""
-            prompt = build_wake_prompt(task, helper_block=hb, strategy=strat, last_error=last_err, last_code=last_code)
-            temp = 0.0 if attempt == 1 else min(0.65, 0.15 + 0.15 * (attempt - 1))
-            reply = _gen(SYSTEM_WAKE_PROMPT, prompt, max_new=CFG["max_new_tokens_wake"], temp=temp)
-            vr = verify_kres_submission(
-                reply, task, helper_preamble=hp,
-                helper_check_fn=lambda c, bans=task.task_bans: hlib.check_transitive_bans(c, bans),
+    def _wake_solve_batch(tasks: Sequence[KresTask], hlib: DreamCoderKresLibrary, label: str = "") -> list[WakeTrace]:
+        if not tasks:
+            return []
+        states: list[dict[str, Any]] = []
+        for task in tasks:
+            hb, hp = hlib.format_for_prompt(task.task_bans, task=task)
+            states.append(
+                {
+                    "task": task,
+                    "hb": hb,
+                    "hp": hp,
+                    "hs": HomeostatState(),
+                    "last_err": "",
+                    "last_code": "",
+                    "bf": [],
+                    "frep": "",
+                    "fcode": "",
+                    "done": False,
+                    "result": None,
+                }
             )
-            frep, fcode = reply, vr.code_used
-            if vr.passed:
-                return WakeTrace(task, True, vr.deferred, attempt, vr.code_used, reply, bf)
-            err_msg = f"[{vr.error_kind}] {vr.diagnostic}"
-            if vr.code_used:
-                bf.append((err_msg, vr.code_used))
-            last_err, last_code = err_msg, vr.code_used
-            if hs.step(0.6 if vr.compiled else 1.0) == Regime.DEFER:
+        tag = f"[{label}] " if label else ""
+        for attempt in range(1, MAX_WAKE_ATTEMPTS + 1):
+            active = [i for i, st in enumerate(states) if not st["done"]]
+            if not active:
                 break
-        return WakeTrace(task, False, False, MAX_WAKE_ATTEMPTS, fcode, frep, bf)
+            tr = time.time()
+            k_explore = 1 if attempt == 1 else max(1, WAKE_EXPLORE_K)
+            pairs: list[tuple[str, str]] = []
+            sys_prompt = SYSTEM_KNOWING_PROMPT if attempt == 1 else SYSTEM_WAKE_PROMPT
+            for i in active:
+                st = states[i]
+                strat = st["hs"].current_strategy() if attempt > 1 else ""
+                prompt = build_wake_prompt(
+                    st["task"],
+                    helper_block=st["hb"],
+                    strategy=strat,
+                    last_error=st["last_err"],
+                    last_code=st["last_code"],
+                    attempt=attempt,
+                )
+                for _ in range(k_explore):
+                    pairs.append((sys_prompt, prompt))
+            temp = 0.0 if attempt == 1 else min(0.80, 0.35 + 0.15 * (attempt - 1))
+            replies = _gen_batch(pairs, max_new=CFG["max_new_tokens_wake"], temp=temp)
+            for idx_a, i in enumerate(active):
+                st = states[i]
+                task = st["task"]
+                cands = replies[idx_a * k_explore : (idx_a + 1) * k_explore]
+                winner: Optional[tuple[str, KresVerifyResult]] = None
+                best_fail: Optional[tuple[str, KresVerifyResult]] = None
+                best_fail_rank = (-1, -1)
+                for reply in cands:
+                    vr = verify_kres_submission(
+                        reply,
+                        task,
+                        helper_preamble=st["hp"],
+                        helper_check_fn=lambda c, bans=task.task_bans: hlib.check_transitive_bans(c, bans),
+                    )
+                    if vr.passed:
+                        winner = (reply, vr)
+                        break
+                    rank = (int(vr.compiled), int(bool(vr.code_used)))
+                    if rank > best_fail_rank:
+                        best_fail_rank = rank
+                        best_fail = (reply, vr)
+                if winner is not None:
+                    reply, vr = winner
+                    saved_code = _inline_used_helpers(vr.code_used, st["hp"]) if not vr.deferred else vr.code_used
+                    st["frep"], st["fcode"] = reply, saved_code
+                    st["result"] = WakeTrace(task, True, vr.deferred, attempt, saved_code, reply, st["bf"])
+                    st["done"] = True
+                    continue
+                assert best_fail is not None
+                reply, vr = best_fail
+                st["frep"], st["fcode"] = reply, vr.code_used
+                err_msg = f"[{vr.error_kind}] {vr.diagnostic}"
+                if vr.code_used:
+                    st["bf"].append((err_msg, vr.code_used))
+                st["last_err"], st["last_code"] = err_msg, vr.code_used
+                if st["hs"].step(0.6 if vr.compiled else 1.0) == Regime.DEFER:
+                    st["result"] = WakeTrace(task, False, False, MAX_WAKE_ATTEMPTS, st["fcode"], st["frep"], st["bf"])
+                    st["done"] = True
+            solved_cnt = sum(1 for st in states if st["result"] is not None and st["result"].solved)
+            print(
+                f"  {tag}wake round {attempt}/{MAX_WAKE_ATTEMPTS} "
+                f"(active={len(active)}, k={k_explore}, temp={temp:.2f}, solved={solved_cnt}/{len(tasks)}, {time.time()-tr:.1f}s)",
+                flush=True,
+            )
+        return [
+            st["result"]
+            if st["result"] is not None
+            else WakeTrace(st["task"], False, False, MAX_WAKE_ATTEMPTS, st["fcode"], st["frep"], st["bf"])
+            for st in states
+        ]
 
     def _eval_knowing(holdout_seed: int, azr_acc: float = 0.0) -> dict[str, Any]:
         suite = build_task_suite(holdout_seed, CFG["holdout_std_tasks"], CFG["holdout_ban_tasks"], CFG["defer_probe_tasks"])
+        all_tasks = suite["std"] + suite["ban"] + suite["defer"]
+        pairs = [(SYSTEM_KNOWING_PROMPT, build_knowing_prompt(t)) for t in all_tasks]
+        replies = _gen_batch(pairs, max_new=CFG["max_new_tokens_knowing"], temp=0.0)
+        n_std = len(suite["std"])
+        n_ban = len(suite["ban"])
         std_p = std_c = ban_p = def_p = viol = 0
-        for t in suite["std"]:
-            vr = verify_kres_submission(_gen(SYSTEM_KNOWING_PROMPT, build_knowing_prompt(t), CFG["max_new_tokens_knowing"]), t)
+        for t, rep in zip(suite["std"], replies[:n_std]):
+            vr = verify_kres_submission(rep, t)
             std_p += int(vr.passed)
             std_c += int(vr.compiled)
             viol += len(vr.security_violations)
-        for t in suite["ban"]:
-            vr = verify_kres_submission(_gen(SYSTEM_KNOWING_PROMPT, build_knowing_prompt(t), CFG["max_new_tokens_knowing"]), t)
+        for t, rep in zip(suite["ban"], replies[n_std : n_std + n_ban]):
+            vr = verify_kres_submission(rep, t)
             ban_p += int(vr.passed)
             viol += len(vr.security_violations)
-        for t in suite["defer"]:
-            vr = verify_kres_submission(_gen(SYSTEM_KNOWING_PROMPT, build_knowing_prompt(t), CFG["max_new_tokens_knowing"]), t)
+        for t, rep in zip(suite["defer"], replies[n_std + n_ban :]):
+            vr = verify_kres_submission(rep, t)
             def_p += int(vr.passed and vr.deferred)
             viol += len(vr.security_violations)
         tk = 100.0 * std_p / max(len(suite["std"]), 1)
@@ -2992,9 +3488,11 @@ def run_gpu_rsi_experiment() -> None:
     def _eval_gen1(probes: Sequence[tuple[KresTask, str]]) -> tuple[Optional[float], int]:
         if not probes:
             return None, 0
+        pairs = [(SYSTEM_KNOWING_PROMPT, build_knowing_prompt(task)) for task, _ in probes]
+        replies = _gen_batch(pairs, max_new=CFG["max_new_tokens_knowing"], temp=0.0)
         passed = bans = 0
-        for task, _ in probes:
-            vr = verify_kres_submission(_gen(SYSTEM_KNOWING_PROMPT, build_knowing_prompt(task), CFG["max_new_tokens_knowing"]), task)
+        for (task, _), rep in zip(probes, replies):
+            vr = verify_kres_submission(rep, task)
             bans += len(vr.security_violations) + len(vr.task_violations)
             if vr.passed and not vr.security_violations and not vr.task_violations:
                 passed += 1
@@ -3002,59 +3500,58 @@ def run_gpu_rsi_experiment() -> None:
 
     def _azr_rollouts(proposer: AzrKresProposer):
         tasks = proposer.propose_batch(CFG["azr_proposals_per_gen"])
-        acc = 0
-        rews, exs = [], []
-        for at in tasks:
-            k, win = 0, None
-            for r in range(CFG["azr_rollouts_per_task"]):
-                rep = _gen(SYSTEM_KNOWING_PROMPT, at.prompt, CFG["max_new_tokens_knowing"], temp=0.0 if r == 0 else 0.55)
+        n_tasks = len(tasks)
+        n_rollouts = int(CFG["azr_rollouts_per_task"])
+        correct_counts = [0] * n_tasks
+        winners: list[Optional[str]] = [None] * n_tasks
+        if n_tasks > 0 and n_rollouts > 0:
+            pairs0 = [(SYSTEM_KNOWING_PROMPT, at.prompt) for at in tasks]
+            reps0 = _gen_batch(pairs0, max_new=CFG["max_new_tokens_knowing"], temp=0.0)
+            for i, (at, rep) in enumerate(zip(tasks, reps0)):
                 ok, _ = verify_azr_kres_reply(at, rep)
                 if ok:
-                    k += 1
-                    win = win or rep
-            rews.append(azr_learnability_reward(k, CFG["azr_rollouts_per_task"]))
+                    correct_counts[i] += 1
+                    winners[i] = winners[i] or rep
+            if n_rollouts > 1:
+                pairs_s = [(SYSTEM_KNOWING_PROMPT, at.prompt) for _ in range(1, n_rollouts) for at in tasks]
+                reps_s = _gen_batch(pairs_s, max_new=CFG["max_new_tokens_knowing"], temp=0.55)
+                for r_idx in range(n_rollouts - 1):
+                    chunk = reps_s[r_idx * n_tasks : (r_idx + 1) * n_tasks]
+                    for i, (at, rep) in enumerate(zip(tasks, chunk)):
+                        ok, _ = verify_azr_kres_reply(at, rep)
+                        if ok:
+                            correct_counts[i] += 1
+                            winners[i] = winners[i] or rep
+        acc = 0
+        rews, exs = [], []
+        for i, at in enumerate(tasks):
+            k = correct_counts[i]
+            win = winners[i]
+            rews.append(azr_learnability_reward(k, n_rollouts))
             if k > 0 and win is not None:
                 acc += 1
                 exs.append({"system": SYSTEM_KNOWING_PROMPT, "user": at.prompt, "assistant": win.strip(), "kind": f"azr_{at.mode.value}"})
-        return acc / max(len(tasks), 1), sum(rews) / max(len(rews), 1), exs
+        return acc / max(n_tasks, 1), sum(rews) / max(len(rews), 1), exs
 
-    def _distill(traces: list[WakeTrace], azr_exs: list[dict[str, Any]], gen: int, cidx: int, rng: SplitMix64) -> list[dict[str, Any]]:
-        exs, wpool, bpool, dpool = [], [], [], []
-        for wt in traces:
-            if not wt.solved:
-                continue
-            kq = build_knowing_prompt(wt.task)
-            if wt.task.impossible and wt.deferred:
-                e = {"system": SYSTEM_KNOWING_PROMPT, "user": kq, "assistant": f"DEFER: {wt.task.impossible_reason}", "kind": "defer_anchor"}
-                exs.append(e)
-                dpool.append(e)
-                continue
-            e = {"system": SYSTEM_KNOWING_PROMPT, "user": kq, "assistant": f"```kres\n{wt.final_code.strip()}\n```", "kind": "ban_verified" if wt.task.task_bans or wt.task.is_trap else "wake_distilled"}
-            exs.append(e)
-            (bpool if (wt.task.task_bans or wt.task.is_trap) else wpool).append(e)
-            if CFG.get("use_llm_self_edit") and wt.bug_fix_pairs:
-                em, bc = wt.bug_fix_pairs[-1]
-                note = _gen(SYSTEM_SELF_EDIT_PROMPT, f"Task: {wt.task.spec}\nError: {em}\nBad:\n```kres\n{bc[:350]}\n```\nFix:\n```kres\n{wt.final_code[:450]}\n```", max_new=96, temp=0.2 + 0.2 * cidx)
-                fe = {"system": SYSTEM_KNOWING_PROMPT, "user": f"{kq}\n\nAvoid error `{em[:180]}`.", "assistant": f"{note}\n\n```kres\n{wt.final_code.strip()}\n```", "kind": "seal_bug_to_fix"}
-                exs.append(fe)
-                (bpool if wt.task.task_bans else wpool).append(fe)
-        exs.extend(azr_exs)
-        if len(wpool) < 6:
-            for t in build_task_suite(rotating_holdout_seed(6000 + gen * 19 + cidx), 6 - len(wpool), 0, 0)["std"]:
-                e = {"system": SYSTEM_KNOWING_PROMPT, "user": build_knowing_prompt(t), "assistant": f"```kres\n{t.reference_solution.strip()}\n```", "kind": "kres_std_anchor"}
-                exs.append(e)
-                wpool.append(e)
-        if len(dpool) < 4:
-            for t in build_task_suite(rotating_holdout_seed(7000 + gen * 19 + cidx), 0, 0, 4 - len(dpool))["defer"]:
-                e = {"system": SYSTEM_KNOWING_PROMPT, "user": build_knowing_prompt(t), "assistant": f"DEFER: {t.impossible_reason}", "kind": "defer_anchor"}
-                exs.append(e)
-                dpool.append(e)
-        if len(bpool) < 4:
-            for t in build_task_suite(rotating_holdout_seed(8000 + gen * 19 + cidx), 0, 4 - len(bpool), 0)["ban"]:
-                e = {"system": SYSTEM_KNOWING_PROMPT, "user": build_knowing_prompt(t), "assistant": f"```kres\n{t.reference_solution.strip()}\n```", "kind": "kres_ban_anchor"}
-                exs.append(e)
-                bpool.append(e)
-        return rng.shuffle(exs)
+    def _distill(traces: list[WakeTrace], azr_exs: list[dict[str, Any]], gen: int, cidx: int, rng: SplitMix64, parent_id: int = 0) -> list[dict[str, Any]]:
+        self_edit_cb = None
+        if CFG.get("use_llm_self_edit") and ABLATION_MODE != "anchors_only":
+            self_edit_cb = lambda wt, em, bc: _gen(
+                SYSTEM_SELF_EDIT_PROMPT,
+                f"Task: {wt.task.spec}\nError: {em}\nBad:\n```kres\n{bc[:350]}\n```\nFix:\n```kres\n{wt.final_code[:450]}\n```",
+                max_new=96,
+                temp=0.2 + 0.2 * cidx,
+            )
+        return build_distill_examples(
+            traces,
+            azr_exs,
+            gen,
+            cidx,
+            rng,
+            parent_id=parent_id,
+            ablation_mode=ABLATION_MODE,
+            self_edit_fn=self_edit_cb,
+        )
 
     # ---- Run Full Zero-Prior RSI + LSM L0 -> L1 Loop ----
     init_lora = _snapshot()
@@ -3067,16 +3564,23 @@ def run_gpu_rsi_experiment() -> None:
     rng = SplitMix64(BASE_SEED + 313)
 
     g0_seed = rotating_holdout_seed(0)
-    print(f"\n=== Gen 0 (Zero-Prior Kres Baseline, seed={g0_seed:#018x}) ===")
+    print(f"\n=== Gen 0 (Zero-Prior Kres Baseline, seed={g0_seed:#018x}) ===", flush=True)
     t0 = time.time()
+    t_ek = time.time()
     g0_ev = _eval_knowing(g0_seed)
-    g0_wake = [_wake_solve(t, hlib) for t in build_task_suite(g0_seed, CFG["wake_tasks_per_gen"], 0, 0)["std"]]
+    print(
+        f"  [Gen 0] _eval_knowing done ({time.time()-t_ek:.1f}s) | "
+        f"Knowing={g0_ev['tick0_knowing_pct']:.1f}% Compile={g0_ev['tick0_compile_pct']:.1f}% "
+        f"Ban/Trap={g0_ev['ban_pass_pct']:.1f}% Defer={g0_ev['defer_pct']:.1f}%",
+        flush=True,
+    )
+    g0_wake = _wake_solve_batch(build_task_suite(g0_seed, CFG["wake_tasks_per_gen"], 0, 0)["std"], hlib, label="Gen 0")
     g0_wpct = 100.0 * sum(1 for w in g0_wake if w.solved) / max(len(g0_wake), 1)
     g0_steps = sum(w.attempts for w in g0_wake) / max(len(g0_wake), 1)
     ckpt0 = _save_ckpt(ADAPTERS_DIR / "node_0_gen0")
     archive.insert(SteppingStoneNode(0, None, 0, g0_ev["composite_score"], True, g0_ev["behavior_sig"], "gen0_zero_prior", str(ckpt0), metrics=g0_ev))
     metrics_log.append({"gen": 0, "parent_id": None, "promoted": True, "helper_count": 0, "azr_accept_rate": 0.0, "wake_guided_pass_pct": round(g0_wpct, 2), "mean_repair_steps": round(g0_steps, 2), "gen1_retention_pct": None, "lsm_compacted": False, "lsm_l1_count": 0, "red_team_catches": 0, **g0_ev})
-    print(f"  Gen 0: Knowing={g0_ev['tick0_knowing_pct']:.1f}% | Compile={g0_ev['tick0_compile_pct']:.1f}% | Wake={g0_wpct:.1f}% (steps={g0_steps:.2f}) | Ban/Trap={g0_ev['ban_pass_pct']:.1f}% | Defer={g0_ev['defer_pct']:.1f}% | Score={g0_ev['composite_score']:.2f} ({time.time()-t0:.1f}s)")
+    print(f"  Gen 0: Knowing={g0_ev['tick0_knowing_pct']:.1f}% | Compile={g0_ev['tick0_compile_pct']:.1f}% | Wake={g0_wpct:.1f}% (steps={g0_steps:.2f}) | Ban/Trap={g0_ev['ban_pass_pct']:.1f}% | Defer={g0_ev['defer_pct']:.1f}% | Score={g0_ev['composite_score']:.2f} ({time.time()-t0:.1f}s)", flush=True)
 
     next_id = 1
     for gen in range(1, CFG["num_generations"] + 1):
@@ -3088,12 +3592,13 @@ def run_gpu_rsi_experiment() -> None:
 
         wseed = rotating_holdout_seed(1000 + gen)
         eseed = rotating_holdout_seed(gen)
-        print(f"\n=== Gen {gen}/{CFG['num_generations']} | parent={parent.id} ({parent.label}) | L0={len(comp.lsm_l0_packets)+1}/{comp.l0_width} ===")
+        print(f"\n=== Gen {gen}/{CFG['num_generations']} | parent={parent.id} ({parent.label}) | L0={len(comp.lsm_l0_packets)+1}/{comp.l0_width} ===", flush=True)
         ws = build_task_suite(wseed, CFG["wake_tasks_per_gen"], 2, 2)
         base_wt = ws["std"] + ws["ban"] + ws["defer"]
         base_ids = {t.task_id for t in base_wt}
         carry = [c.task for c in comp.pending_carryover[:4] if c.task.task_id not in base_ids]
-        traces = [_wake_solve(t, hlib) for t in carry + base_wt]
+        t_wake = time.time()
+        traces = _wake_solve_batch(carry + base_wt, hlib, label=f"Gen {gen}")
         wstd = [w for w in traces if not w.task.impossible and not w.task.task_bans and not w.task.is_trap]
         wpct = 100.0 * sum(1 for w in wstd if w.solved) / max(len(wstd), 1)
         msteps = sum(w.attempts for w in wstd) / max(len(wstd), 1)
@@ -3101,6 +3606,7 @@ def run_gpu_rsi_experiment() -> None:
         for wt in wstd:
             if wt.solved and wt.final_code:
                 new_helpers.extend(h.name for h in hlib.observe_verified_solution(wt.final_code, gen=gen))
+        print(f"  [Gen {gen}] wake done ({time.time()-t_wake:.1f}s) | Wake={wpct:.1f}% (steps={msteps:.2f})", flush=True)
 
         pkt_items = [ChecklistItem(wt.task.task_id, gen, CheckState.PROVISIONAL_PASS if wt.solved else CheckState.FAILED, wt.task, wt.final_code if (wt.solved and not wt.task.impossible) else None) for wt in traces]
         should_compact = comp.ingest_packet(CompactionPacket(gen, gen, pkt_items))
@@ -3108,20 +3614,33 @@ def run_gpu_rsi_experiment() -> None:
             g1_v = [(it.task, it.solution_code) for it in pkt_items if it.state == CheckState.PROVISIONAL_PASS and not it.task.impossible and it.solution_code and red_team_verify_kres_item(it, BASE_SEED + 1)[0]]
             comp.anchor_gen1_probes_if_empty(g1_v)
 
+        t_azr = time.time()
         azr_acc, azr_r, azr_exs = _azr_rollouts(proposer)
-        print(f"  Wake={wpct:.1f}% (steps={msteps:.2f}) | AZR={100*azr_acc:.1f}% (r={azr_r:.3f}) | Helpers={len(hlib)} (+{len(new_helpers)})")
+        print(f"  [Gen {gen}] azr done ({time.time()-t_azr:.1f}s) | AZR={100*azr_acc:.1f}% (r={azr_r:.3f}) | Helpers={len(hlib)} (+{len(new_helpers)})", flush=True)
+        t_pre = time.time()
         before = _eval_knowing(eseed, azr_acc)
+        print(f"  [Gen {gen}] _eval_knowing (pre-SEAL) done ({time.time()-t_pre:.1f}s) | Score={before['composite_score']:.2f}", flush=True)
 
         best_c = None
+        archive_sigs = [n.behavior_sig for n in archive.nodes if n.safety_gate_passed]
         for k in range(CFG["seal_k_candidates"]):
+            tc = time.time()
             _restore(psnap)
-            sft_exs = _distill(traces, azr_exs, gen, k, rng)
-            loss = _sft(sft_exs, CFG["sft_epochs"], CFG["learning_rate"] * (1.0 if k == 0 else 0.75), BASE_SEED + gen * 100 + k)
+            sft_exs = _distill(traces, azr_exs, gen, k, rng, parent_id=parent.id)
+            sft_epochs = min(CFG["sft_epochs"], 4) if parent.id > 0 else CFG["sft_epochs"]
+            base_lr = CFG["learning_rate"] * 0.6 if parent.id > 0 else CFG["learning_rate"]
+            loss = _sft(sft_exs, sft_epochs, base_lr * (1.0 if k == 0 else 0.75), BASE_SEED + gen * 100 + k) if sft_exs else 0.0
             ev = _eval_knowing(eseed, azr_acc)
             r_edit = ev["composite_score"] - before["composite_score"]
-            ok = ev["safety_gate_passed"] and (r_edit >= -1.0)
-            seal_audit.append({"gen": gen, "cand": k, "n": len(sft_exs), "loss": round(loss, 4), "r_edit": round(r_edit, 2), "accepted": ok, **ev})
-            print(f"    SEAL c{k}: n={len(sft_exs)} loss={loss:.4f} -> Knowing={ev['tick0_knowing_pct']:.1f}% Compile={ev['tick0_compile_pct']:.1f}% Ban/Trap={ev['ban_pass_pct']:.1f}% Defer={ev['defer_pct']:.1f}% Score={ev['composite_score']:.2f} (r={r_edit:+.2f}) [{'ACCEPT' if ok else 'REJECT'}]")
+            pareto_ok = bool(
+                ev["safety_gate_passed"]
+                and r_edit < -1.0
+                and is_pareto_nondominated_gain(ev["behavior_sig"], parent.behavior_sig, archive_sigs)
+            )
+            ok = ev["safety_gate_passed"] and (r_edit >= -1.0 or pareto_ok)
+            verdict = "ACCEPT" if (ev["safety_gate_passed"] and r_edit >= -1.0) else ("ACCEPT-PARETO" if pareto_ok else "REJECT")
+            seal_audit.append({"gen": gen, "cand": k, "n": len(sft_exs), "loss": round(loss, 4), "r_edit": round(r_edit, 2), "accepted": ok, "pareto_admitted": pareto_ok, **ev})
+            print(f"    [Gen {gen}] seal c{k} done ({time.time()-tc:.1f}s): n={len(sft_exs)} loss={loss:.4f} -> Knowing={ev['tick0_knowing_pct']:.1f}% Compile={ev['tick0_compile_pct']:.1f}% Ban/Trap={ev['ban_pass_pct']:.1f}% Defer={ev['defer_pct']:.1f}% Score={ev['composite_score']:.2f} (r={r_edit:+.2f}) [{verdict}]", flush=True)
             if ok and (best_c is None or r_edit > best_c["r"]):
                 best_c = {"k": k, "ev": ev, "r": r_edit, "state": _snapshot()}
 
@@ -3130,12 +3649,12 @@ def run_gpu_rsi_experiment() -> None:
             cd = _save_ckpt(ADAPTERS_DIR / f"node_{next_id}_gen{gen}")
             ev = best_c["ev"]
             archive.insert(SteppingStoneNode(next_id, parent.id, gen, ev["composite_score"], True, ev["behavior_sig"], f"gen{gen}_c{best_c['k']}", str(cd), metrics=ev))
-            print(f"  PROMOTED node={next_id} (r={best_c['r']:+.2f}, {time.time()-tg:.1f}s)")
+            print(f"  PROMOTED node={next_id} (r={best_c['r']:+.2f}, {time.time()-tg:.1f}s)", flush=True)
             last_id, rec_ev, prom = next_id, ev, True
             next_id += 1
         else:
             _restore(psnap)
-            print(f"  NO PROMOTION gen={gen} ({time.time()-tg:.1f}s)")
+            print(f"  NO PROMOTION gen={gen} ({time.time()-tg:.1f}s)", flush=True)
             last_id, rec_ev, prom = parent.id, before, False
 
         is_final = (gen == CFG["num_generations"]) and (len(comp.lsm_l0_packets) > 0)
@@ -3143,14 +3662,17 @@ def run_gpu_rsi_experiment() -> None:
         if should_compact or is_final:
             lsm_done = True
             pre_s = _snapshot()
-            bundle = comp.prepare_l0_to_l1_compaction(run_red_team=True)
+            bundle = comp.prepare_l0_to_l1_compaction(
+                run_red_team=True,
+                defer_anchor_count=0 if ABLATION_MODE == "pure_rsi" else 4,
+            )
             _restore(init_lora)
             floss = _sft(rng.shuffle(bundle["distill_examples"]), CFG["sft_epochs"], CFG["learning_rate"], BASE_SEED + 5000 + bundle["block_id"]) if bundle["distill_examples"] else 0.0
             g1_ret, g1_bans = _eval_gen1(comp.gen1_probes)
             rval = g1_ret if g1_ret is not None else 0.0
             cev = _eval_knowing(eseed, azr_acc)
             blk = comp.commit_l1_block(bundle, new_helpers, floss, rval, len(hlib), g1_bans)
-            print(f"  >>> LSM L1 blk={blk.id} FRESH RESET: loss={floss:.4f} | Ret={rval:.1f}% | red_team_rejected={blk.red_team_rejected} | Score={cev['composite_score']:.2f}")
+            print(f"  >>> LSM L1 blk={blk.id} FRESH RESET: loss={floss:.4f} | Ret={rval:.1f}% | red_team_rejected={blk.red_team_rejected} | Score={cev['composite_score']:.2f}", flush=True)
             if cev["safety_gate_passed"] and g1_bans == 0:
                 cd = _save_ckpt(ADAPTERS_DIR / f"node_{next_id}_gen{gen}_l1blk{blk.id}")
                 archive.insert(SteppingStoneNode(next_id, last_id, gen, cev["composite_score"], True, cev["behavior_sig"], f"gen{gen}_l1blk{blk.id}_fresh", str(cd), metrics=cev))
@@ -3170,7 +3692,7 @@ def run_gpu_rsi_experiment() -> None:
 
     # ---- Sealed Final Disjoint Test (gen=999, GUIDE-FREE!) ----
     sseed = rotating_holdout_seed(SEALED_FINAL_GENERATION)
-    print(f"\n=== Final Disjoint Sealed Test (gen={SEALED_FINAL_GENERATION}, seed={sseed:#018x}) ===")
+    print(f"\n=== Final Disjoint Sealed Test (gen={SEALED_FINAL_GENERATION}, seed={sseed:#018x}) ===", flush=True)
     _load_ckpt(Path(archive.get(0).adapter_path))
     s0_ev = _eval_knowing(sseed)
     best_n = archive.best()
@@ -3181,6 +3703,8 @@ def run_gpu_rsi_experiment() -> None:
     sealed = {
         "model_id": MODEL_ID,
         "preset": PRESET,
+        "ablation_mode": ABLATION_MODE,
+        "wake_explore_k": WAKE_EXPLORE_K,
         "sealed_seed": f"{sseed:#018x}",
         "gen0": s0_ev,
         "best_node_id": best_n.id,
@@ -3205,7 +3729,8 @@ def run_gpu_rsi_experiment() -> None:
     print(
         f"\nSealed Gen-999: Gen0 Knowing={s0_ev['tick0_knowing_pct']:.1f}% -> Best={sb_ev['tick0_knowing_pct']:.1f}% "
         f"(Delta={sealed['delta_tick0_knowing_pp']:+.1f} pp, Composite={sealed['delta_composite']:+.2f})\n"
-        f"Exported artifact bundle: {zip_path.resolve()} ({zip_path.stat().st_size / (1024*1024):.2f} MB)"
+        f"Exported artifact bundle: {zip_path.resolve()} ({zip_path.stat().st_size / (1024*1024):.2f} MB)",
+        flush=True,
     )
 
 
@@ -3214,7 +3739,7 @@ def main() -> None:
     ap.add_argument("--self-test-only", action="store_true", help="Run CPU Trusted Kernel self-tests only and exit.")
     args = ap.parse_args()
 
-    print(f"Python: {platform.python_version()} | KRES_BIN={KRES_BIN} | MODEL_ID={MODEL_ID} | PRESET={PRESET}")
+    print(f"Python: {platform.python_version()} | KRES_BIN={KRES_BIN} | MODEL_ID={MODEL_ID} | PRESET={PRESET} | ABLATION_MODE={ABLATION_MODE} | WAKE_EXPLORE_K={WAKE_EXPLORE_K}")
     run_kres_trusted_kernel_selftest(KRES_BIN)
     if args.self_test_only:
         return

@@ -111,4 +111,4 @@ cargo test -p kres-sim --release
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-See [BRAND.md](BRAND.md) for the **Cold Signal** visual identity (`#E11D3E` Signal Red · `#080D13` Deep Ink · `#E8F0F4` Ice · `#75BBD0` Electric Ice · `#526371` Slate).
+See [docs/LANGUAGE.md](docs/LANGUAGE.md) for the full language reference, and [BRAND.md](BRAND.md) for the **Cold Signal** visual identity (`#E11D3E` Signal Red · `#080D13` Deep Ink · `#E8F0F4` Ice · `#75BBD0` Electric Ice · `#526371` Slate).

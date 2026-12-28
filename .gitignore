@@ -3,3 +3,11 @@
 *.swp
 *.swo
 .DS_Store
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+*.zip
+*.pt
+*.pth
+*.safetensors
+phialba_kres_rsi_run/
