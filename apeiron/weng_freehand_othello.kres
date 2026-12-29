@@ -1,0 +1,1407 @@
+// Freehand Weng Evolution — Native x86-64 ELF64 Othello Engine in Pure Kres
+// Iteration 7: Champion Synthesis — Even-Depth 6/8-ply Negamax (PVS + ID ab-ply2)
+//              + 10-ply Exact Endgame Solver (Fastest-First + PVS, latency-guarded)
+//              + Clean empirically tuned Othello eval (Iter4 weights + Iter6 search):
+//                corners (+160), corner-anchored & full-edge stability (+40/+48),
+//                dynamic empty-corner X/C, safe X, sweet-16, edges, corner threat,
+//                linear phase-scaled mobility + forced pass, frontier discs, parity.
+// Capabilities: Arena, Fuel, Args, Stdout, Process
+
+arena 64K
+cap arena  : Arena
+cap fuel   : Fuel
+cap args   : Args
+cap stdout : Stdout
+cap proc   : Process
+
+def-fn popcount ring 0 of x to out {
+    set-val of x to c
+    set-val of (c - ((c >> 1) & 0x5555555555555555)) to c
+    set-val of ((c & 0x3333333333333333) + ((c >> 2) & 0x3333333333333333)) to c
+    set-val of ((c + (c >> 4)) & 0x0F0F0F0F0F0F0F0F) to c
+    set-val of (c + (c >> 8)) to c
+    set-val of (c + (c >> 16)) to c
+    set-val of ((c + (c >> 32)) & 0x7F) to out
+}
+
+def-fn adj8 ring 0 of bb to out {
+    set-val of (((bb << 1) & 0xFEFEFEFEFEFEFEFE) | ((bb >> 1) & 0x7F7F7F7F7F7F7F7F) | (bb << 8) | (bb >> 8)) to a
+    set-val of (a | ((bb << 9) & 0xFEFEFEFEFEFEFEFE) | ((bb << 7) & 0x7F7F7F7F7F7F7F7F)) to a
+    set-val of (a | ((bb >> 7) & 0xFEFEFEFEFEFEFEFE) | ((bb >> 9) & 0x7F7F7F7F7F7F7F7F)) to out
+}
+
+def-fn parse-hex ring 1 of ptr in arena : Arena fuel : Fuel to out {
+    set-val of 0 to acc
+    set-val of 0 to i
+    looping fuel of 16 {
+        load-u8 in arena of (ptr + i) to ch
+        set-val of 0 to nib
+        if ch >= 48 and ch <= 57 {
+            set-val of (ch - 48) to nib
+        } else {
+            if ch >= 97 and ch <= 102 {
+                set-val of (ch - 87) to nib
+            } else {
+                if ch >= 65 and ch <= 70 {
+                    set-val of (ch - 55) to nib
+                }
+            }
+        }
+        set-val of ((acc << 4) | nib) to acc
+        add-val !i of 1
+    }
+    set-val of acc to out
+}
+
+def-fn x-empty-mask ring 0 of empty to out {
+    set-val of 0 to xe
+    if (empty & 0x0000000000000001) != 0 { set-val of (xe | 0x0000000000000200) to xe }
+    if (empty & 0x0000000000000080) != 0 { set-val of (xe | 0x0000000000004000) to xe }
+    if (empty & 0x0100000000000000) != 0 { set-val of (xe | 0x0002000000000000) to xe }
+    if (empty & 0x8000000000000000) != 0 { set-val of (xe | 0x0040000000000000) to xe }
+    set-val of xe to out
+}
+
+def-fn c-empty-mask ring 0 of empty to out {
+    set-val of 0 to ce
+    if (empty & 0x0000000000000001) != 0 { set-val of (ce | 0x0000000000000102) to ce }
+    if (empty & 0x0000000000000080) != 0 { set-val of (ce | 0x0000000000008040) to ce }
+    if (empty & 0x0100000000000000) != 0 { set-val of (ce | 0x0201000000000000) to ce }
+    if (empty & 0x8000000000000000) != 0 { set-val of (ce | 0x4080000000000000) to ce }
+    set-val of ce to out
+}
+
+def-fn legal-moves ring 0 from my against opp to out {
+    set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+    set-val of 0 to moves
+    // East (+1)
+    set-val of (((my << 1) & 0xFEFEFEFEFEFEFEFE) & opp) to t
+    set-val of (t | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (moves | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & empty)) to moves
+    // West (-1)
+    set-val of (((my >> 1) & 0x7F7F7F7F7F7F7F7F) & opp) to t
+    set-val of (t | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (moves | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & empty)) to moves
+    // South (+8)
+    set-val of ((my << 8) & opp) to t
+    set-val of (t | ((t << 8) & opp)) to t
+    set-val of (t | ((t << 8) & opp)) to t
+    set-val of (t | ((t << 8) & opp)) to t
+    set-val of (t | ((t << 8) & opp)) to t
+    set-val of (t | ((t << 8) & opp)) to t
+    set-val of (moves | ((t << 8) & empty)) to moves
+    // North (-8)
+    set-val of ((my >> 8) & opp) to t
+    set-val of (t | ((t >> 8) & opp)) to t
+    set-val of (t | ((t >> 8) & opp)) to t
+    set-val of (t | ((t >> 8) & opp)) to t
+    set-val of (t | ((t >> 8) & opp)) to t
+    set-val of (t | ((t >> 8) & opp)) to t
+    set-val of (moves | ((t >> 8) & empty)) to moves
+    // SE (+9)
+    set-val of (((my << 9) & 0xFEFEFEFEFEFEFEFE) & opp) to t
+    set-val of (t | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (moves | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & empty)) to moves
+    // SW (+7)
+    set-val of (((my << 7) & 0x7F7F7F7F7F7F7F7F) & opp) to t
+    set-val of (t | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (moves | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & empty)) to moves
+    // NE (-7)
+    set-val of (((my >> 7) & 0xFEFEFEFEFEFEFEFE) & opp) to t
+    set-val of (t | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (moves | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & empty)) to moves
+    // NW (-9)
+    set-val of (((my >> 9) & 0x7F7F7F7F7F7F7F7F) & opp) to t
+    set-val of (t | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (moves | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & empty)) to moves
+    set-val of moves to out
+}
+
+def-fn compute-flips ring 0 from my against opp !mv to flips {
+    set-val of 0 to acc
+    // East (+1)
+    set-val of (((mv << 1) & 0xFEFEFEFEFEFEFEFE) & opp) to cand
+    set-val of (cand | (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    if (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & my) != 0 { set-val of (acc | cand) to acc }
+    // West (-1)
+    set-val of (((mv >> 1) & 0x7F7F7F7F7F7F7F7F) & opp) to cand
+    set-val of (cand | (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    if (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & my) != 0 { set-val of (acc | cand) to acc }
+    // South (+8)
+    set-val of ((mv << 8) & opp) to cand
+    set-val of (cand | ((cand << 8) & opp)) to cand
+    set-val of (cand | ((cand << 8) & opp)) to cand
+    set-val of (cand | ((cand << 8) & opp)) to cand
+    set-val of (cand | ((cand << 8) & opp)) to cand
+    set-val of (cand | ((cand << 8) & opp)) to cand
+    if ((cand << 8) & my) != 0 { set-val of (acc | cand) to acc }
+    // North (-8)
+    set-val of ((mv >> 8) & opp) to cand
+    set-val of (cand | ((cand >> 8) & opp)) to cand
+    set-val of (cand | ((cand >> 8) & opp)) to cand
+    set-val of (cand | ((cand >> 8) & opp)) to cand
+    set-val of (cand | ((cand >> 8) & opp)) to cand
+    set-val of (cand | ((cand >> 8) & opp)) to cand
+    if ((cand >> 8) & my) != 0 { set-val of (acc | cand) to acc }
+    // SE (+9)
+    set-val of (((mv << 9) & 0xFEFEFEFEFEFEFEFE) & opp) to cand
+    set-val of (cand | (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    if (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & my) != 0 { set-val of (acc | cand) to acc }
+    // SW (+7)
+    set-val of (((mv << 7) & 0x7F7F7F7F7F7F7F7F) & opp) to cand
+    set-val of (cand | (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    if (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & my) != 0 { set-val of (acc | cand) to acc }
+    // NE (-7)
+    set-val of (((mv >> 7) & 0xFEFEFEFEFEFEFEFE) & opp) to cand
+    set-val of (cand | (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    if (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & my) != 0 { set-val of (acc | cand) to acc }
+    // NW (-9)
+    set-val of (((mv >> 9) & 0x7F7F7F7F7F7F7F7F) & opp) to cand
+    set-val of (cand | (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    if (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & my) != 0 { set-val of (acc | cand) to acc }
+    set-val of acc to flips
+}
+
+def-fn edge-stable ring 0 from my against empty to out {
+    set-val of 0 to s
+    // Full edges: every disc on a completely filled edge is permanently stable
+    if (empty & 0x00000000000000FF) == 0 { set-val of (s | (my & 0x00000000000000FF)) to s }
+    if (empty & 0xFF00000000000000) == 0 { set-val of (s | (my & 0xFF00000000000000)) to s }
+    if (empty & 0x0101010101010101) == 0 { set-val of (s | (my & 0x0101010101010101)) to s }
+    if (empty & 0x8080808080808080) == 0 { set-val of (s | (my & 0x8080808080808080)) to s }
+    // Corner A1 (0x01)
+    if (my & 0x0000000000000001) != 0 {
+        set-val of (my & 0x00000000000000FF) to r
+        set-val of 0x0000000000000001 to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (s | t) to s
+        set-val of 0x0000000000000001 to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (s | t) to s
+    }
+    // Corner H1 (0x80)
+    if (my & 0x0000000000000080) != 0 {
+        set-val of (my & 0x00000000000000FF) to r
+        set-val of 0x0000000000000080 to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (s | t) to s
+        set-val of 0x0000000000000080 to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (t | ((t << 8) & my)) to t
+        set-val of (s | t) to s
+    }
+    // Corner A8 (0x0100000000000000)
+    if (my & 0x0100000000000000) != 0 {
+        set-val of (my & 0xFF00000000000000) to r
+        set-val of 0x0100000000000000 to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (t | ((t << 1) & r)) to t
+        set-val of (s | t) to s
+        set-val of 0x0100000000000000 to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (s | t) to s
+    }
+    // Corner H8 (0x8000000000000000)
+    if (my & 0x8000000000000000) != 0 {
+        set-val of (my & 0xFF00000000000000) to r
+        set-val of 0x8000000000000000 to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (t | ((t >> 1) & r)) to t
+        set-val of (s | t) to s
+        set-val of 0x8000000000000000 to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (t | ((t >> 8) & my)) to t
+        set-val of (s | t) to s
+    }
+    popcount of s to out
+}
+
+def-fn terminal-eval ring 0 from my against opp to out {
+    popcount of my to md
+    popcount of opp to od
+    if md > od {
+        set-val of (1500000 + ((md - od) * 100)) to out
+    } else {
+        if od > md {
+            set-val of (500000 - ((od - md) * 100)) to out
+        } else {
+            set-val of 1000000 to out
+        }
+    }
+}
+
+def-fn eval-board ring 0 from my against opp to out {
+    set-val of 0 to out
+    if (my | opp) == 0xFFFFFFFFFFFFFFFF {
+        terminal-eval from my against opp to out
+    } else {
+        legal-moves from my against opp to my_leg
+        legal-moves from opp against my to opp_leg
+        if my_leg == 0 and opp_leg == 0 {
+            terminal-eval from my against opp to out
+        } else {
+            set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+            popcount of empty to emp_cnt
+            popcount of my to md
+            popcount of opp to od
+            set-val of 1000000 to pos
+            set-val of 0 to neg
+
+            // Corners
+            popcount of (my & 0x8100000000000081) to mc
+            popcount of (opp & 0x8100000000000081) to oc
+            add-val !pos of (mc * 160)
+            add-val !neg of (oc * 160)
+
+            // Corner-anchored & full-edge exact stability
+            edge-stable from my against empty to mst
+            edge-stable from opp against empty to ost
+            set-val of 40 to w_stab
+            if emp_cnt <= 14 { set-val of 48 to w_stab }
+            add-val !pos of (mst * w_stab)
+            add-val !neg of (ost * w_stab)
+
+            // Dynamic X and C squares adjacent to EMPTY corners (phase-scaled)
+            x-empty-mask of empty to xe
+            c-empty-mask of empty to ce
+            set-val of 65 to w_x
+            set-val of 32 to w_c
+            if emp_cnt <= 14 {
+                set-val of 40 to w_x
+                set-val of 20 to w_c
+            }
+            popcount of (my & xe) to mxe
+            popcount of (opp & xe) to oxe
+            add-val !neg of (mxe * w_x)
+            add-val !pos of (oxe * w_x)
+            popcount of (my & ce) to mce
+            popcount of (opp & ce) to oce
+            add-val !neg of (mce * w_c)
+            add-val !pos of (oce * w_c)
+
+            // Safe X-squares when corner IS owned by same side
+            if (my & 0x0000000000000001) != 0 and (my & 0x0000000000000200) != 0 { add-val !pos of 14 }
+            if (my & 0x0000000000000080) != 0 and (my & 0x0000000000004000) != 0 { add-val !pos of 14 }
+            if (my & 0x0100000000000000) != 0 and (my & 0x0002000000000000) != 0 { add-val !pos of 14 }
+            if (my & 0x8000000000000000) != 0 and (my & 0x0040000000000000) != 0 { add-val !pos of 14 }
+            if (opp & 0x0000000000000001) != 0 and (opp & 0x0000000000000200) != 0 { add-val !neg of 14 }
+            if (opp & 0x0000000000000080) != 0 and (opp & 0x0000000000004000) != 0 { add-val !neg of 14 }
+            if (opp & 0x0100000000000000) != 0 and (opp & 0x0002000000000000) != 0 { add-val !neg of 14 }
+            if (opp & 0x8000000000000000) != 0 and (opp & 0x0040000000000000) != 0 { add-val !neg of 14 }
+
+            // Sweet-16 ring & edges
+            popcount of (my & 0x00003C24243C0000) to ms16
+            popcount of (opp & 0x00003C24243C0000) to os16
+            add-val !pos of (ms16 * 6)
+            add-val !neg of (os16 * 6)
+
+            popcount of (my & 0x2400810000810024) to meb
+            popcount of (opp & 0x2400810000810024) to oeb
+            add-val !pos of (meb * 12)
+            add-val !neg of (oeb * 12)
+
+            popcount of (my & 0x1800008181000018) to mem
+            popcount of (opp & 0x1800008181000018) to oem
+            add-val !pos of (mem * 6)
+            add-val !neg of (oem * 6)
+
+            // Immediate corner capture threats
+            popcount of (my_leg & 0x8100000000000081) to mct
+            popcount of (opp_leg & 0x8100000000000081) to oct
+            add-val !pos of (mct * 55)
+            add-val !neg of (oct * 55)
+
+            // True mobility (clean phase-scaled linear) + forced-pass bonus
+            popcount of my_leg to mmob
+            popcount of opp_leg to omob
+            set-val of 15 to w_mob
+            if emp_cnt > 34 { set-val of 18 to w_mob }
+            if emp_cnt <= 14 { set-val of 12 to w_mob }
+            add-val !pos of (mmob * w_mob)
+            add-val !neg of (omob * w_mob)
+            if opp_leg == 0 { add-val !pos of 70 }
+            if my_leg == 0 { add-val !neg of 70 }
+
+            // Frontier discs (adjacent to empty)
+            adj8 of empty to eadj
+            set-val of 8 to w_fr
+            if emp_cnt > 34 { set-val of 10 to w_fr }
+            if emp_cnt <= 14 { set-val of 6 to w_fr }
+            popcount of (my & eadj) to mf
+            popcount of (opp & eadj) to ofr
+            add-val !neg of (mf * w_fr)
+            add-val !pos of (ofr * w_fr)
+
+            // Parity bonus (side to move with odd empty gets last move!)
+            if emp_cnt <= 24 {
+                set-val of 20 to w_par
+                if emp_cnt <= 14 { set-val of 26 to w_par }
+                if (emp_cnt & 1) == 1 { add-val !pos of w_par } else { add-val !neg of w_par }
+            }
+
+            // Phase-aware disc count
+            if emp_cnt <= 14 {
+                add-val !pos of (md * 8)
+                add-val !neg of (od * 8)
+            } else {
+                if emp_cnt > 34 {
+                    add-val !neg of (md * 2)
+                    add-val !pos of (od * 2)
+                }
+            }
+            set-val of (pos - neg) to out
+        }
+    }
+}
+
+// ---------- Midgame Negamax Alpha-Beta (ply 1..7, root = even 6 or 8 ply) ----------
+
+def-fn ab-ply1 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 0) to alpha
+    load-u64 in arena of (ctx + 8) to beta
+    legal-moves from my against opp to leg
+    set-val of 0 to out
+    if leg == 0 {
+        legal-moves from opp against my to oleg
+        if oleg == 0 { terminal-eval from my against opp to out } else {
+            eval-board from opp against my to cs
+            set-val of (2000000 - cs) to out
+        }
+    } else {
+        set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+        x-empty-mask of empty to xe
+        c-empty-mask of empty to ce
+        set-val of (leg & 0x8100000000000081) to t0
+        set-val of (leg ^ t0) to rem
+        set-val of (rem & 0x3C0081818181003C) to t1
+        set-val of (rem ^ t1) to rem
+        set-val of (rem & ce) to t3
+        set-val of (rem ^ t3) to rem
+        set-val of (rem & xe) to t4
+        set-val of (rem ^ t4) to t2
+        set-val of 0 to best
+        looping fuel of 64 {
+            set-val of 0 to mv
+            if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                    if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                        if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                            if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                        }
+                    }
+                }
+            }
+            compute-flips from my against opp !mv to fl
+            eval-board from (opp ^ fl) against (my | mv | fl) to cs
+            set-val of (2000000 - cs) to val
+            if val > best { set-val of val to best }
+            if val > alpha { set-val of val to alpha }
+            if alpha >= beta { break }
+        }
+        set-val of best to out
+    }
+}
+
+def-fn ab-ply2 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 16) to alpha
+    load-u64 in arena of (ctx + 24) to beta
+    legal-moves from my against opp to leg
+    set-val of 0 to out
+    if leg == 0 {
+        legal-moves from opp against my to oleg
+        if oleg == 0 { terminal-eval from my against opp to out } else {
+            store-u64 in arena from (ctx + 0) of (2000000 - beta)
+            store-u64 in arena from (ctx + 8) of (2000000 - alpha)
+            ab-ply1 from opp against my !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to out
+        }
+    } else {
+        set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+        x-empty-mask of empty to xe
+        c-empty-mask of empty to ce
+        set-val of (leg & 0x8100000000000081) to t0
+        set-val of (leg ^ t0) to rem
+        set-val of (rem & 0x3C0081818181003C) to t1
+        set-val of (rem ^ t1) to rem
+        set-val of (rem & ce) to t3
+        set-val of (rem ^ t3) to rem
+        set-val of (rem & xe) to t4
+        set-val of (rem ^ t4) to t2
+        set-val of 0 to best
+        looping fuel of 64 {
+            set-val of 0 to mv
+            if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                    if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                        if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                            if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                        }
+                    }
+                }
+            }
+            compute-flips from my against opp !mv to fl
+            store-u64 in arena from (ctx + 0) of (2000000 - beta)
+            store-u64 in arena from (ctx + 8) of (2000000 - alpha)
+            ab-ply1 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to val
+            if val > best { set-val of val to best }
+            if val > alpha { set-val of val to alpha }
+            if alpha >= beta { break }
+        }
+        set-val of best to out
+    }
+}
+
+def-fn ab-ply3 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 32) to alpha
+    load-u64 in arena of (ctx + 40) to beta
+    legal-moves from my against opp to leg
+    set-val of 0 to out
+    if leg == 0 {
+        legal-moves from opp against my to oleg
+        if oleg == 0 { terminal-eval from my against opp to out } else {
+            store-u64 in arena from (ctx + 16) of (2000000 - beta)
+            store-u64 in arena from (ctx + 24) of (2000000 - alpha)
+            ab-ply2 from opp against my !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to out
+        }
+    } else {
+        set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+        x-empty-mask of empty to xe
+        c-empty-mask of empty to ce
+        set-val of (leg & 0x8100000000000081) to t0
+        set-val of (leg ^ t0) to rem
+        set-val of (rem & 0x3C0081818181003C) to t1
+        set-val of (rem ^ t1) to rem
+        set-val of (rem & ce) to t3
+        set-val of (rem ^ t3) to rem
+        set-val of (rem & xe) to t4
+        set-val of (rem ^ t4) to t2
+        set-val of 0 to best
+        looping fuel of 64 {
+            set-val of 0 to mv
+            if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                    if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                        if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                            if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                        }
+                    }
+                }
+            }
+            compute-flips from my against opp !mv to fl
+            store-u64 in arena from (ctx + 16) of (2000000 - beta)
+            store-u64 in arena from (ctx + 24) of (2000000 - alpha)
+            ab-ply2 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to val
+            if val > best { set-val of val to best }
+            if val > alpha { set-val of val to alpha }
+            if alpha >= beta { break }
+        }
+        set-val of best to out
+    }
+}
+
+def-fn ab-ply4 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 48) to alpha
+    load-u64 in arena of (ctx + 56) to beta
+    legal-moves from my against opp to leg
+    set-val of 0 to out
+    if leg == 0 {
+        legal-moves from opp against my to oleg
+        if oleg == 0 { terminal-eval from my against opp to out } else {
+            store-u64 in arena from (ctx + 32) of (2000000 - beta)
+            store-u64 in arena from (ctx + 40) of (2000000 - alpha)
+            ab-ply3 from opp against my !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to out
+        }
+    } else {
+        set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+        x-empty-mask of empty to xe
+        c-empty-mask of empty to ce
+        set-val of (leg & 0x8100000000000081) to t0
+        set-val of (leg ^ t0) to rem
+        set-val of (rem & 0x3C0081818181003C) to t1
+        set-val of (rem ^ t1) to rem
+        set-val of (rem & ce) to t3
+        set-val of (rem ^ t3) to rem
+        set-val of (rem & xe) to t4
+        set-val of (rem ^ t4) to t2
+        set-val of 0 to best
+        looping fuel of 64 {
+            set-val of 0 to mv
+            if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                    if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                        if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                            if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                        }
+                    }
+                }
+            }
+            compute-flips from my against opp !mv to fl
+            store-u64 in arena from (ctx + 32) of (2000000 - beta)
+            store-u64 in arena from (ctx + 40) of (2000000 - alpha)
+            ab-ply3 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to val
+            if val > best { set-val of val to best }
+            if val > alpha { set-val of val to alpha }
+            if alpha >= beta { break }
+        }
+        set-val of best to out
+    }
+}
+
+def-fn ab-ply5 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 64) to alpha
+    load-u64 in arena of (ctx + 72) to beta
+    legal-moves from my against opp to leg
+    set-val of 0 to out
+    if leg == 0 {
+        legal-moves from opp against my to oleg
+        if oleg == 0 { terminal-eval from my against opp to out } else {
+            store-u64 in arena from (ctx + 48) of (2000000 - beta)
+            store-u64 in arena from (ctx + 56) of (2000000 - alpha)
+            ab-ply4 from opp against my !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to out
+        }
+    } else {
+        set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+        x-empty-mask of empty to xe
+        c-empty-mask of empty to ce
+        set-val of (leg & 0x8100000000000081) to t0
+        set-val of (leg ^ t0) to rem
+        set-val of (rem & 0x3C0081818181003C) to t1
+        set-val of (rem ^ t1) to rem
+        set-val of (rem & ce) to t3
+        set-val of (rem ^ t3) to rem
+        set-val of (rem & xe) to t4
+        set-val of (rem ^ t4) to t2
+        set-val of 0 to best
+        looping fuel of 64 {
+            set-val of 0 to mv
+            if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                    if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                        if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                            if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                        }
+                    }
+                }
+            }
+            compute-flips from my against opp !mv to fl
+            store-u64 in arena from (ctx + 48) of (2000000 - beta)
+            store-u64 in arena from (ctx + 56) of (2000000 - alpha)
+            ab-ply4 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to val
+            if val > best { set-val of val to best }
+            if val > alpha { set-val of val to alpha }
+            if alpha >= beta { break }
+        }
+        set-val of best to out
+    }
+}
+
+def-fn ab-ply6 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 80) to alpha
+    load-u64 in arena of (ctx + 88) to beta
+    legal-moves from my against opp to leg
+    set-val of 0 to out
+    if leg == 0 {
+        legal-moves from opp against my to oleg
+        if oleg == 0 { terminal-eval from my against opp to out } else {
+            store-u64 in arena from (ctx + 64) of (2000000 - beta)
+            store-u64 in arena from (ctx + 72) of (2000000 - alpha)
+            ab-ply5 from opp against my !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to out
+        }
+    } else {
+        set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+        x-empty-mask of empty to xe
+        c-empty-mask of empty to ce
+        set-val of (leg & 0x8100000000000081) to t0
+        set-val of (leg ^ t0) to rem
+        set-val of (rem & 0x3C0081818181003C) to t1
+        set-val of (rem ^ t1) to rem
+        set-val of (rem & ce) to t3
+        set-val of (rem ^ t3) to rem
+        set-val of (rem & xe) to t4
+        set-val of (rem ^ t4) to t2
+        set-val of 0 to best
+        looping fuel of 64 {
+            set-val of 0 to mv
+            if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                    if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                        if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                            if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                        }
+                    }
+                }
+            }
+            compute-flips from my against opp !mv to fl
+            store-u64 in arena from (ctx + 64) of (2000000 - beta)
+            store-u64 in arena from (ctx + 72) of (2000000 - alpha)
+            ab-ply5 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to val
+            if val > best { set-val of val to best }
+            if val > alpha { set-val of val to alpha }
+            if alpha >= beta { break }
+        }
+        set-val of best to out
+    }
+}
+
+def-fn ab-ply7 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 96) to alpha
+    load-u64 in arena of (ctx + 104) to beta
+    legal-moves from my against opp to leg
+    set-val of 0 to out
+    if leg == 0 {
+        legal-moves from opp against my to oleg
+        if oleg == 0 { terminal-eval from my against opp to out } else {
+            store-u64 in arena from (ctx + 80) of (2000000 - beta)
+            store-u64 in arena from (ctx + 88) of (2000000 - alpha)
+            ab-ply6 from opp against my !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to out
+        }
+    } else {
+        set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+        x-empty-mask of empty to xe
+        c-empty-mask of empty to ce
+        set-val of (leg & 0x8100000000000081) to t0
+        set-val of (leg ^ t0) to rem
+        set-val of (rem & 0x3C0081818181003C) to t1
+        set-val of (rem ^ t1) to rem
+        set-val of (rem & ce) to t3
+        set-val of (rem ^ t3) to rem
+        set-val of (rem & xe) to t4
+        set-val of (rem ^ t4) to t2
+        set-val of 0 to best
+        looping fuel of 64 {
+            set-val of 0 to mv
+            if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                    if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                        if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                            if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                        }
+                    }
+                }
+            }
+            compute-flips from my against opp !mv to fl
+            store-u64 in arena from (ctx + 80) of (2000000 - beta)
+            store-u64 in arena from (ctx + 88) of (2000000 - alpha)
+            ab-ply6 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to val
+            if val > best { set-val of val to best }
+            if val > alpha { set-val of val to alpha }
+            if alpha >= beta { break }
+        }
+        set-val of best to out
+    }
+}
+
+// ---------- Ultra-Fast Exact Endgame Solver (ply 1..9, root = ply 10) ----------
+
+def-fn end-ply1 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 0) to alpha
+    load-u64 in arena of (ctx + 8) to beta
+    set-val of 0 to out
+    if (my | opp) == 0xFFFFFFFFFFFFFFFF { terminal-eval from my against opp to out } else {
+        legal-moves from my against opp to leg
+        if leg == 0 {
+            legal-moves from opp against my to oleg
+            if oleg == 0 { terminal-eval from my against opp to out } else {
+                eval-board from opp against my to cs
+                set-val of (2000000 - cs) to out
+            }
+        } else {
+            set-val of 0 to best
+            set-val of leg to rem
+            looping fuel of 64 {
+                if rem == 0 { break }
+                set-val of (rem & (rem - 1)) to nr; set-val of (rem ^ nr) to mv; set-val of nr to rem
+                compute-flips from my against opp !mv to fl
+                set-val of (my | mv | fl) to nmy
+                set-val of (opp ^ fl) to nopp
+                set-val of 0 to val
+                if (nmy | nopp) == 0xFFFFFFFFFFFFFFFF { terminal-eval from nmy against nopp to val } else {
+                    eval-board from nopp against nmy to cs
+                    set-val of (2000000 - cs) to val
+                }
+                if val > best { set-val of val to best }
+                if val > alpha { set-val of val to alpha }
+                if alpha >= beta { break }
+            }
+            set-val of best to out
+        }
+    }
+}
+
+def-fn end-ply2 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 16) to alpha
+    load-u64 in arena of (ctx + 24) to beta
+    set-val of 0 to out
+    if (my | opp) == 0xFFFFFFFFFFFFFFFF { terminal-eval from my against opp to out } else {
+        legal-moves from my against opp to leg
+        if leg == 0 {
+            legal-moves from opp against my to oleg
+            if oleg == 0 { terminal-eval from my against opp to out } else {
+                store-u64 in arena from (ctx + 0) of (2000000 - beta)
+                store-u64 in arena from (ctx + 8) of (2000000 - alpha)
+                end-ply1 from opp against my !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to out
+            }
+        } else {
+            set-val of 0 to best
+            set-val of leg to rem
+            looping fuel of 64 {
+                if rem == 0 { break }
+                set-val of (rem & (rem - 1)) to nr; set-val of (rem ^ nr) to mv; set-val of nr to rem
+                compute-flips from my against opp !mv to fl
+                store-u64 in arena from (ctx + 0) of (2000000 - beta)
+                store-u64 in arena from (ctx + 8) of (2000000 - alpha)
+                end-ply1 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+                if val > best { set-val of val to best }
+                if val > alpha { set-val of val to alpha }
+                if alpha >= beta { break }
+            }
+            set-val of best to out
+        }
+    }
+}
+
+def-fn end-ply3 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 32) to alpha
+    load-u64 in arena of (ctx + 40) to beta
+    set-val of 0 to out
+    if (my | opp) == 0xFFFFFFFFFFFFFFFF { terminal-eval from my against opp to out } else {
+        legal-moves from my against opp to leg
+        if leg == 0 {
+            legal-moves from opp against my to oleg
+            if oleg == 0 { terminal-eval from my against opp to out } else {
+                store-u64 in arena from (ctx + 16) of (2000000 - beta)
+                store-u64 in arena from (ctx + 24) of (2000000 - alpha)
+                end-ply2 from opp against my !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to out
+            }
+        } else {
+            set-val of 0 to best
+            set-val of leg to rem
+            looping fuel of 64 {
+                if rem == 0 { break }
+                set-val of (rem & (rem - 1)) to nr; set-val of (rem ^ nr) to mv; set-val of nr to rem
+                compute-flips from my against opp !mv to fl
+                store-u64 in arena from (ctx + 16) of (2000000 - beta)
+                store-u64 in arena from (ctx + 24) of (2000000 - alpha)
+                end-ply2 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+                if val > best { set-val of val to best }
+                if val > alpha { set-val of val to alpha }
+                if alpha >= beta { break }
+            }
+            set-val of best to out
+        }
+    }
+}
+
+def-fn end-ply4 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 48) to alpha
+    load-u64 in arena of (ctx + 56) to beta
+    set-val of 0 to out
+    if (my | opp) == 0xFFFFFFFFFFFFFFFF { terminal-eval from my against opp to out } else {
+        legal-moves from my against opp to leg
+        if leg == 0 {
+            legal-moves from opp against my to oleg
+            if oleg == 0 { terminal-eval from my against opp to out } else {
+                store-u64 in arena from (ctx + 32) of (2000000 - beta)
+                store-u64 in arena from (ctx + 40) of (2000000 - alpha)
+                end-ply3 from opp against my !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to out
+            }
+        } else {
+            set-val of (leg & 0x8100000000000081) to t0
+            set-val of (leg ^ t0) to t1
+            set-val of 0 to best
+            looping fuel of 64 {
+                set-val of 0 to mv
+                if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                    if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else { break }
+                }
+                compute-flips from my against opp !mv to fl
+                store-u64 in arena from (ctx + 32) of (2000000 - beta)
+                store-u64 in arena from (ctx + 40) of (2000000 - alpha)
+                end-ply3 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+                if val > best { set-val of val to best }
+                if val > alpha { set-val of val to alpha }
+                if alpha >= beta { break }
+            }
+            set-val of best to out
+        }
+    }
+}
+
+def-fn end-ply5 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 64) to alpha
+    load-u64 in arena of (ctx + 72) to beta
+    set-val of 0 to out
+    if (my | opp) == 0xFFFFFFFFFFFFFFFF { terminal-eval from my against opp to out } else {
+        legal-moves from my against opp to leg
+        if leg == 0 {
+            legal-moves from opp against my to oleg
+            if oleg == 0 { terminal-eval from my against opp to out } else {
+                store-u64 in arena from (ctx + 48) of (2000000 - beta)
+                store-u64 in arena from (ctx + 56) of (2000000 - alpha)
+                end-ply4 from opp against my !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to out
+            }
+        } else {
+            set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+            x-empty-mask of empty to xe
+            c-empty-mask of empty to ce
+            set-val of (leg & 0x8100000000000081) to t0
+            set-val of (leg ^ t0) to rem
+            set-val of (rem & 0x3C0081818181003C) to t1
+            set-val of (rem ^ t1) to rem
+            set-val of (rem & ce) to t3
+            set-val of (rem ^ t3) to rem
+            set-val of (rem & xe) to t4
+            set-val of (rem ^ t4) to t2
+            set-val of 0 to best
+            looping fuel of 64 {
+                set-val of 0 to mv
+                if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                    if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                        if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                            if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                                if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                            }
+                        }
+                    }
+                }
+                compute-flips from my against opp !mv to fl
+                store-u64 in arena from (ctx + 48) of (2000000 - beta)
+                store-u64 in arena from (ctx + 56) of (2000000 - alpha)
+                end-ply4 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+                if val > best { set-val of val to best }
+                if val > alpha { set-val of val to alpha }
+                if alpha >= beta { break }
+            }
+            set-val of best to out
+        }
+    }
+}
+
+def-fn end-ply6 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 80) to alpha
+    load-u64 in arena of (ctx + 88) to beta
+    set-val of 0 to out
+    if (my | opp) == 0xFFFFFFFFFFFFFFFF { terminal-eval from my against opp to out } else {
+        legal-moves from my against opp to leg
+        if leg == 0 {
+            legal-moves from opp against my to oleg
+            if oleg == 0 { terminal-eval from my against opp to out } else {
+                store-u64 in arena from (ctx + 64) of (2000000 - beta)
+                store-u64 in arena from (ctx + 72) of (2000000 - alpha)
+                end-ply5 from opp against my !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to out
+            }
+        } else {
+            set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+            x-empty-mask of empty to xe
+            c-empty-mask of empty to ce
+            set-val of (leg & 0x8100000000000081) to t0
+            set-val of (leg ^ t0) to rem
+            set-val of (rem & 0x3C0081818181003C) to t1
+            set-val of (rem ^ t1) to rem
+            set-val of (rem & ce) to t3
+            set-val of (rem ^ t3) to rem
+            set-val of (rem & xe) to t4
+            set-val of (rem ^ t4) to t2
+            set-val of 0 to best
+            looping fuel of 64 {
+                set-val of 0 to mv
+                if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                    if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                        if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                            if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                                if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                            }
+                        }
+                    }
+                }
+                compute-flips from my against opp !mv to fl
+                store-u64 in arena from (ctx + 64) of (2000000 - beta)
+                store-u64 in arena from (ctx + 72) of (2000000 - alpha)
+                end-ply5 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+                if val > best { set-val of val to best }
+                if val > alpha { set-val of val to alpha }
+                if alpha >= beta { break }
+            }
+            set-val of best to out
+        }
+    }
+}
+
+def-fn end-ply7 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 96) to alpha
+    load-u64 in arena of (ctx + 104) to beta
+    set-val of 0 to out
+    if (my | opp) == 0xFFFFFFFFFFFFFFFF { terminal-eval from my against opp to out } else {
+        legal-moves from my against opp to leg
+        if leg == 0 {
+            legal-moves from opp against my to oleg
+            if oleg == 0 { terminal-eval from my against opp to out } else {
+                store-u64 in arena from (ctx + 80) of (2000000 - beta)
+                store-u64 in arena from (ctx + 88) of (2000000 - alpha)
+                end-ply6 from opp against my !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to out
+            }
+        } else {
+            set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+            x-empty-mask of empty to xe
+            c-empty-mask of empty to ce
+            set-val of (leg & 0x8100000000000081) to t0
+            set-val of (leg ^ t0) to rem
+            set-val of (rem & 0x3C0081818181003C) to t1
+            set-val of (rem ^ t1) to rem
+            set-val of (rem & ce) to t3
+            set-val of (rem ^ t3) to rem
+            set-val of (rem & xe) to t4
+            set-val of (rem ^ t4) to t2
+            set-val of 0 to best
+            looping fuel of 64 {
+                set-val of 0 to mv
+                if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                    if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                        if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                            if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                                if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                            }
+                        }
+                    }
+                }
+                compute-flips from my against opp !mv to fl
+                store-u64 in arena from (ctx + 80) of (2000000 - beta)
+                store-u64 in arena from (ctx + 88) of (2000000 - alpha)
+                end-ply6 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+                if val > best { set-val of val to best }
+                if val > alpha { set-val of val to alpha }
+                if alpha >= beta { break }
+            }
+            set-val of best to out
+        }
+    }
+}
+
+def-fn end-ply8 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 112) to alpha
+    load-u64 in arena of (ctx + 120) to beta
+    set-val of 0 to out
+    if (my | opp) == 0xFFFFFFFFFFFFFFFF { terminal-eval from my against opp to out } else {
+        legal-moves from my against opp to leg
+        if leg == 0 {
+            legal-moves from opp against my to oleg
+            if oleg == 0 { terminal-eval from my against opp to out } else {
+                store-u64 in arena from (ctx + 96) of (2000000 - beta)
+                store-u64 in arena from (ctx + 104) of (2000000 - alpha)
+                end-ply7 from opp against my !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to out
+            }
+        } else {
+            set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+            x-empty-mask of empty to xe
+            c-empty-mask of empty to ce
+            set-val of (leg & 0x8100000000000081) to t0
+            set-val of (leg ^ t0) to rem
+            set-val of (rem & 0x3C0081818181003C) to t1
+            set-val of (rem ^ t1) to rem
+            set-val of (rem & ce) to t3
+            set-val of (rem ^ t3) to rem
+            set-val of (rem & xe) to t4
+            set-val of (rem ^ t4) to t2
+            set-val of 0 to best
+            looping fuel of 64 {
+                set-val of 0 to mv
+                if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                    if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                        if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                            if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                                if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                            }
+                        }
+                    }
+                }
+                compute-flips from my against opp !mv to fl
+                store-u64 in arena from (ctx + 96) of (2000000 - beta)
+                store-u64 in arena from (ctx + 104) of (2000000 - alpha)
+                end-ply7 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+                if val > best { set-val of val to best }
+                if val > alpha { set-val of val to alpha }
+                if alpha >= beta { break }
+            }
+            set-val of best to out
+        }
+    }
+}
+
+def-fn end-ply9 ring 1 from my against opp !ctx in arena : Arena fuel : Fuel to out {
+    load-u64 in arena of (ctx + 128) to alpha
+    load-u64 in arena of (ctx + 136) to beta
+    set-val of 0 to out
+    if (my | opp) == 0xFFFFFFFFFFFFFFFF { terminal-eval from my against opp to out } else {
+        legal-moves from my against opp to leg
+        if leg == 0 {
+            legal-moves from opp against my to oleg
+            if oleg == 0 { terminal-eval from my against opp to out } else {
+                store-u64 in arena from (ctx + 112) of (2000000 - beta)
+                store-u64 in arena from (ctx + 120) of (2000000 - alpha)
+                end-ply8 from opp against my !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to out
+            }
+        } else {
+            set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+            x-empty-mask of empty to xe
+            c-empty-mask of empty to ce
+            set-val of (leg & 0x8100000000000081) to t0
+            set-val of (leg ^ t0) to rem
+            set-val of (rem & 0x3C0081818181003C) to t1
+            set-val of (rem ^ t1) to rem
+            set-val of (rem & ce) to t3
+            set-val of (rem ^ t3) to rem
+            set-val of (rem & xe) to t4
+            set-val of (rem ^ t4) to t2
+            set-val of 0 to best
+            looping fuel of 64 {
+                set-val of 0 to mv
+                if t0 != 0 { set-val of (t0 & (t0 - 1)) to nr; set-val of (t0 ^ nr) to mv; set-val of nr to t0 } else {
+                    if t1 != 0 { set-val of (t1 & (t1 - 1)) to nr; set-val of (t1 ^ nr) to mv; set-val of nr to t1 } else {
+                        if t2 != 0 { set-val of (t2 & (t2 - 1)) to nr; set-val of (t2 ^ nr) to mv; set-val of nr to t2 } else {
+                            if t3 != 0 { set-val of (t3 & (t3 - 1)) to nr; set-val of (t3 ^ nr) to mv; set-val of nr to t3 } else {
+                                if t4 != 0 { set-val of (t4 & (t4 - 1)) to nr; set-val of (t4 ^ nr) to mv; set-val of nr to t4 } else { break }
+                            }
+                        }
+                    }
+                }
+                compute-flips from my against opp !mv to fl
+                store-u64 in arena from (ctx + 112) of (2000000 - beta)
+                store-u64 in arena from (ctx + 120) of (2000000 - alpha)
+                end-ply8 from (opp ^ fl) against (my | mv | fl) !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+                if val > best { set-val of val to best }
+                if val > alpha { set-val of val to alpha }
+                if alpha >= beta { break }
+            }
+            set-val of best to out
+        }
+    }
+}
+
+set-fuel !fuel of 50000000
+alloc-slab in arena of 2048 to ctx
+arg-count via args to argc
+if argc < 3 {
+    out-write of "64\n" via stdout
+    seal-exit of 0 via proc
+}
+arg-copy of 1 in arena via args to p1
+arg-copy of 2 in arena via args to p2
+parse-hex of p1 in arena fuel to my_bb
+parse-hex of p2 in arena fuel to opp_bb
+legal-moves from my_bb against opp_bb to my_leg
+if my_leg == 0 {
+    out-write of "64\n" via stdout
+    seal-exit of 0 via proc
+}
+
+// Fast path: only one legal move
+if (my_leg & (my_leg - 1)) == 0 {
+    popcount of (my_leg - 1) to only_sq
+    out-num of only_sq via stdout
+    out-write of "\n" via stdout
+    seal-exit of 0 via proc
+}
+
+set-val of (0xFFFFFFFFFFFFFFFF ^ (my_bb | opp_bb)) to empty
+popcount of empty to emp_cnt
+set-val of 100000 to alpha
+set-val of 1900000 to beta
+set-val of 64 to best_sq
+set-val of 0 to best_val
+
+if emp_cnt <= 10 {
+    // Exact Endgame Solver with Fastest-First (least opponent mobility) root ordering + PVS!
+    set-val of 0 to n_moves
+    set-val of my_leg to rem
+    looping fuel of 64 {
+        if rem == 0 { break }
+        set-val of (rem & (rem - 1)) to nr; set-val of (rem ^ nr) to mv; set-val of nr to rem
+        compute-flips from my_bb against opp_bb !mv to fl
+        legal-moves from (opp_bb ^ fl) against (my_bb | mv | fl) to om
+        popcount of om to omob
+        // Higher key = tried FIRST: corner bonus + fewest opponent moves
+        set-val of (100 - omob) to key
+        if (mv & 0x8100000000000081) != 0 { add-val !key of 50 }
+        set-val of (ctx + 256 + (n_moves * 16)) to slot
+        store-u64 in arena from slot of mv
+        store-u64 in arena from (slot + 8) of key
+        add-val !n_moves of 1
+    }
+    set-val of 0 to use_end10
+    if emp_cnt > 8 and n_moves <= 7 { set-val of 1 to use_end10 }
+    if emp_cnt == 9 { set-val of 1 to use_end10 }
+
+    set-val of 0 to done
+    looping fuel of 64 {
+        if done >= n_moves { break }
+        set-val of 0 to pick_idx
+        set-val of 0 to pick_k
+        set-val of 0 to j
+        looping fuel of 64 {
+            if j >= n_moves { break }
+            set-val of (ctx + 256 + (j * 16)) to slot
+            load-u64 in arena of (slot + 8) to jk
+            if jk > pick_k {
+                set-val of jk to pick_k
+                set-val of j to pick_idx
+            }
+            add-val !j of 1
+        }
+        set-val of (ctx + 256 + (pick_idx * 16)) to pslot
+        load-u64 in arena of pslot to mv
+        store-u64 in arena from (pslot + 8) of 0
+        add-val !done of 1
+
+        compute-flips from my_bb against opp_bb !mv to fl
+        set-val of (my_bb | mv | fl) to nmy
+        set-val of (opp_bb ^ fl) to nopp
+        set-val of 0 to val
+        if use_end10 != 0 {
+            if done == 1 {
+                store-u64 in arena from (ctx + 128) of (2000000 - beta)
+                store-u64 in arena from (ctx + 136) of (2000000 - alpha)
+                end-ply9 from nopp against nmy !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+            } else {
+                store-u64 in arena from (ctx + 128) of (2000000 - (alpha + 1))
+                store-u64 in arena from (ctx + 136) of (2000000 - alpha)
+                end-ply9 from nopp against nmy !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+                if val > alpha and val < beta {
+                    store-u64 in arena from (ctx + 128) of (2000000 - beta)
+                    store-u64 in arena from (ctx + 136) of (2000000 - alpha)
+                    end-ply9 from nopp against nmy !ctx in arena fuel to cs
+                    set-val of (2000000 - cs) to val
+                }
+            }
+        } else {
+            store-u64 in arena from (ctx + 96) of (2000000 - beta)
+            store-u64 in arena from (ctx + 104) of (2000000 - alpha)
+            end-ply7 from nopp against nmy !ctx in arena fuel to cs
+            set-val of (2000000 - cs) to val
+        }
+        if val > best_val {
+            set-val of val to best_val
+            popcount of (mv - 1) to best_sq
+        }
+        if val > alpha { set-val of val to alpha }
+        if alpha >= beta { break }
+    }
+} else {
+    // Root Iterative Deepening: pre-score all legal moves with ab-ply2 (3-ply total),
+    // then search with Even-Depth 6-ply (or Even-Depth 8-ply when narrow <= 5 moves) + PVS!
+    set-val of 0 to n_moves
+    set-val of my_leg to rem
+    looping fuel of 64 {
+        if rem == 0 { break }
+        set-val of (rem & (rem - 1)) to nr; set-val of (rem ^ nr) to mv; set-val of nr to rem
+        compute-flips from my_bb against opp_bb !mv to fl
+        set-val of (my_bb | mv | fl) to nmy
+        set-val of (opp_bb ^ fl) to nopp
+        store-u64 in arena from (ctx + 16) of 100000
+        store-u64 in arena from (ctx + 24) of 1900000
+        ab-ply2 from nopp against nmy !ctx in arena fuel to cs
+        set-val of (2000000 - cs) to sc
+        set-val of (ctx + 256 + (n_moves * 16)) to slot
+        store-u64 in arena from slot of mv
+        store-u64 in arena from (slot + 8) of sc
+        add-val !n_moves of 1
+    }
+
+    set-val of 0 to use_ply8
+    if n_moves <= 3 { set-val of 1 to use_ply8 }
+    if emp_cnt <= 15 and n_moves <= 8 { set-val of 1 to use_ply8 }
+
+    set-val of 0 to done
+    looping fuel of 64 {
+        if done >= n_moves { break }
+        set-val of 0 to pick_idx
+        set-val of 0 to pick_sc
+        set-val of 0 to j
+        looping fuel of 64 {
+            if j >= n_moves { break }
+            set-val of (ctx + 256 + (j * 16)) to slot
+            load-u64 in arena of (slot + 8) to jsc
+            if jsc > pick_sc {
+                set-val of jsc to pick_sc
+                set-val of j to pick_idx
+            }
+            add-val !j of 1
+        }
+        set-val of (ctx + 256 + (pick_idx * 16)) to pslot
+        load-u64 in arena of pslot to mv
+        store-u64 in arena from (pslot + 8) of 0
+        add-val !done of 1
+
+        compute-flips from my_bb against opp_bb !mv to fl
+        set-val of (my_bb | mv | fl) to nmy
+        set-val of (opp_bb ^ fl) to nopp
+        set-val of 0 to val
+
+        if done == 1 {
+            if use_ply8 != 0 {
+                store-u64 in arena from (ctx + 96) of (2000000 - beta)
+                store-u64 in arena from (ctx + 104) of (2000000 - alpha)
+                ab-ply7 from nopp against nmy !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+            } else {
+                store-u64 in arena from (ctx + 64) of (2000000 - beta)
+                store-u64 in arena from (ctx + 72) of (2000000 - alpha)
+                ab-ply5 from nopp against nmy !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+            }
+        } else {
+            if use_ply8 != 0 {
+                store-u64 in arena from (ctx + 96) of (2000000 - (alpha + 1))
+                store-u64 in arena from (ctx + 104) of (2000000 - alpha)
+                ab-ply7 from nopp against nmy !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+                if val > alpha and val < beta {
+                    store-u64 in arena from (ctx + 96) of (2000000 - beta)
+                    store-u64 in arena from (ctx + 104) of (2000000 - alpha)
+                    ab-ply7 from nopp against nmy !ctx in arena fuel to cs
+                    set-val of (2000000 - cs) to val
+                }
+            } else {
+                store-u64 in arena from (ctx + 64) of (2000000 - (alpha + 1))
+                store-u64 in arena from (ctx + 72) of (2000000 - alpha)
+                ab-ply5 from nopp against nmy !ctx in arena fuel to cs
+                set-val of (2000000 - cs) to val
+                if val > alpha and val < beta {
+                    store-u64 in arena from (ctx + 64) of (2000000 - beta)
+                    store-u64 in arena from (ctx + 72) of (2000000 - alpha)
+                    ab-ply5 from nopp against nmy !ctx in arena fuel to cs
+                    set-val of (2000000 - cs) to val
+                }
+            }
+        }
+        if val > best_val {
+            set-val of val to best_val
+            popcount of (mv - 1) to best_sq
+        }
+        if val > alpha { set-val of val to alpha }
+        if alpha >= beta { break }
+    }
+}
+
+out-num of best_sq via stdout
+out-write of "\n" via stdout

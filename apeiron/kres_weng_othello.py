@@ -1353,10 +1353,77 @@ def run_evolution(
     return 0
 
 
+def eval_kres_file(
+    kres_bin: Path,
+    kres_path: Path,
+    games_per_opp: int,
+    seed_offset: int,
+) -> int:
+    if not kres_path.exists():
+        print(f"ERROR: Kres source file not found: {kres_path}")
+        return 1
+    with tempfile.TemporaryDirectory(prefix="kres_eval_") as tmp:
+        work_dir = Path(tmp)
+        bin_path = work_dir / "candidate_bot"
+        m_proc = subprocess.run(
+            [str(kres_bin), "--manifest", str(kres_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if m_proc.returncode != 0:
+            print(f"[GATE FAIL] manifest rc={m_proc.returncode}: {m_proc.stderr.strip()}")
+            return 2
+        manifest = json.loads(m_proc.stdout)
+        caps = set(manifest.get("capabilities", []))
+        forbidden = caps & FORBIDDEN_CAPS
+        unexpected = caps - ALLOWED_CAPS
+        if (
+            not manifest.get("recursion_free", False)
+            or manifest.get("linear_leaks", 1) != 0
+            or manifest.get("dynamic_ffi", True)
+            or forbidden
+            or unexpected
+        ):
+            print(f"[GATE FAIL] manifest violation: forbidden={sorted(forbidden)} unexpected={sorted(unexpected)} manifest={manifest}")
+            return 2
+        t0 = time.perf_counter()
+        c_proc = subprocess.run(
+            [str(kres_bin), str(kres_path), str(bin_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        compile_ms = (time.perf_counter() - t0) * 1000.0
+        if c_proc.returncode != 0 or not bin_path.exists():
+            print(f"[COMPILE FAIL] rc={c_proc.returncode}: {c_proc.stderr.strip()}")
+            return 3
+        elf_bytes = bin_path.stat().st_size
+        bot = CompiledBot(
+            genome=OthelloGenome(genome_id=0, generation=0),
+            kres_path=kres_path,
+            bin_path=bin_path,
+            compile_ms=compile_ms,
+            elf_bytes=elf_bytes,
+            manifest=manifest,
+            passed_gate=True,
+        )
+        print(f"[COMPILED] {kres_path.name} | ELF={elf_bytes} B | compile={compile_ms:.2f} ms | manifest={json.dumps(manifest)}")
+        opponents = ["Ref-Random", "Ref-Greedy", "Ref-Positional", "Ref-AlphaBeta2"]
+        t_eval = time.perf_counter()
+        for idx, opp in enumerate(opponents):
+            rec = evaluate_vs_opponent(bot, opp, games_per_opp, seed_offset + idx * 500)
+            print(f"  vs {opp:<16}: {rec.fmt()} | forfeits={rec.forfeits}")
+        print(f"[EVAL DONE] {games_per_opp * len(opponents)} games in {time.perf_counter() - t_eval:.2f}s (seed_offset={seed_offset})")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evolve native Kres ELF64 Othello bots via Apeiron")
     parser.add_argument("--kres-bin", type=Path, default=DEFAULT_KRES_BIN)
     parser.add_argument("--self-test-only", action="store_true")
+    parser.add_argument("--eval-file", type=Path, default=None, help="Compile, gate, and evaluate a standalone .kres bot")
+    parser.add_argument("--seed-offset", type=int, default=99000, help="Opening seed offset for --eval-file")
     parser.add_argument("--generations", type=int, default=8)
     parser.add_argument("--pop-size", type=int, default=6)
     parser.add_argument("--eval-games", type=int, default=4, help="Games per opponent during evolution")
@@ -1366,6 +1433,8 @@ def main() -> int:
 
     if args.self_test_only:
         return run_self_test(args.kres_bin)
+    if args.eval_file is not None:
+        return eval_kres_file(args.kres_bin, args.eval_file, args.heldout_games, args.seed_offset)
     return run_evolution(
         kres_bin=args.kres_bin,
         generations=args.generations,
