@@ -1,0 +1,761 @@
+// =============================================================================
+// Weng Freehand Heuristic Learning — 64-City Euclidean TSP Solver (Kres)
+// Iteration 6: Uniform Double-Bridge ILS (180) + Basin-Escape Double Kicks
+//              + Tuned K=12/K=10 Candidate Lists + Exact Unpruned Polish
+//
+// Hypothesis (thought):
+//   Analysis of Iter 5 revealed two clear improvements:
+//   (1) Double-bridge cuts (1+r%20, a+1+r%20, b+1+r%20) were biased toward
+//       early indices; replacing with a 3-element sorting network gives
+//       uniform 4-opt cuts across all 64 edges, plus a double-kick every
+//       8th ILS step to escape deep local optima.
+//   (2) Deferring Or-opt(len=3) to exact-polish (while keeping fast K=12
+//       early-exit 2-opt and K=10 Or-opt(1,2 w/ rev) in the hot ILS loop)
+//       cuts per-iteration cost ~2x, letting us run 180 ILS iterations in
+//       less wall-clock time while achieving lower mean tour length!
+// =============================================================================
+
+arena 64K
+cap arena  : Arena
+cap args   : Args
+cap fuel   : Fuel
+cap stdout : Stdout
+
+// Arena layout relative to `base` (32768 B slab):
+//   +0     xs[64]          (256 B, u32)
+//   +256   ys[64]          (256 B, u32)
+//   +512   dist[64*64]     (16384 B, u32, scaled by 1000)
+//   +16896 tour[64]        (256 B, u32)
+//   +17152 visited[64]     (256 B, u32)
+//   +17408 tmp_tour[64]    (256 B, u32)
+//   +17664 best_tour[64]   (256 B, u32)
+//   +17920 rng_state       (8 B, u64)
+//   +17984 pos[64]         (256 B, u32, inverse tour: pos[city] = idx)
+//   +18240 cands[64*16]    (4096 B, u32, K=16 sorted nearest neighbors)
+
+def-fn hex-nibble ring 0 of b to out {
+    set-val of 0 to r
+    if b >= 97 {
+        set-val of (b - 87) to r
+    } else {
+        if b >= 65 {
+            set-val of (b - 55) to r
+        } else {
+            set-val of (b - 48) to r
+        }
+    }
+    set-val of r to out
+}
+
+def-fn abs-diff ring 0 from a against b to out {
+    set-val of 0 to r
+    if a >= b {
+        set-val of (a - b) to r
+    } else {
+        set-val of (b - a) to r
+    }
+    set-val of r to out
+}
+
+def-fn isqrt-round ring 0 of d2 fuel : Fuel to out {
+    set-val of 0 to r
+    if d2 == 0 {
+        set-val of 0 to r
+    } else {
+        set-val of (d2 * 1000000) to n
+        set-val of 1414215 to x
+        looping fuel of 32 {
+            set-val of ((x + (n / x)) >> 1) to y
+            if y >= x {
+                break
+            }
+            set-val of y to x
+        }
+        if ((x * x) + x) < n {
+            add-val !x of 1
+        }
+        set-val of x to r
+    }
+    set-val of r to out
+}
+
+def-fn next-rand ring 1 of base in arena : Arena to out {
+    load-u64 in arena of (base + 17920) to s
+    set-val of (s & 0xFFFFFFFF) to x
+    if x == 0 {
+        set-val of 0x9E3779B9 to x
+    }
+    set-val of (x ^ ((x << 13) & 0xFFFFFFFF)) to x
+    set-val of (x ^ (x >> 17)) to x
+    set-val of (x ^ ((x << 5) & 0xFFFFFFFF)) to x
+    add-u32 !x of 0x7F4A7C15
+    rol-u32 !x of 7
+    store-u64 in arena from (base + 17920) of x
+    set-val of x to out
+}
+
+def-fn parse-coords ring 1 from arg_ptr against base in arena : Arena fuel : Fuel {
+    set-val of 0x243F6A88 to seed
+    set-val of 0 to i
+    looping fuel of 64 {
+        set-val of (i * 6) to off
+        load-u8 in arena of (arg_ptr + off) to c0
+        load-u8 in arena of (arg_ptr + off + 1) to c1
+        load-u8 in arena of (arg_ptr + off + 2) to c2
+        load-u8 in arena of (arg_ptr + off + 3) to c3
+        load-u8 in arena of (arg_ptr + off + 4) to c4
+        load-u8 in arena of (arg_ptr + off + 5) to c5
+
+        hex-nibble of c0 to n0
+        hex-nibble of c1 to n1
+        hex-nibble of c2 to n2
+        hex-nibble of c3 to n3
+        hex-nibble of c4 to n4
+        hex-nibble of c5 to n5
+
+        set-val of ((n0 << 8) | (n1 << 4) | n2) to x
+        set-val of ((n3 << 8) | (n4 << 4) | n5) to y
+
+        store-u32 in arena from (base + (i << 2)) of x
+        store-u32 in arena from (base + 256 + (i << 2)) of y
+
+        add-u32 !seed of (x + (y << 10))
+        rol-u32 !seed of 11
+        add-val !i of 1
+    }
+    store-u64 in arena from (base + 17920) of seed
+}
+
+def-fn build-dist-euclid ring 1 of base in arena : Arena fuel : Fuel {
+    set-val of (base + 512) to dbase
+    set-val of 0 to i
+    looping fuel of 64 {
+        load-u32 in arena of (base + (i << 2)) to xi
+        load-u32 in arena of (base + 256 + (i << 2)) to yi
+        set-val of (i << 6) to row_i
+        store-u32 in arena from (dbase + ((row_i + i) << 2)) of 0
+        set-val of (i + 1) to j
+        set-val of (63 - i) to rem
+        looping fuel of rem {
+            load-u32 in arena of (base + (j << 2)) to xj
+            load-u32 in arena of (base + 256 + (j << 2)) to yj
+            abs-diff from xi against xj to dx
+            abs-diff from yi against yj to dy
+            set-val of ((dx * dx) + (dy * dy)) to d2
+            isqrt-round of d2 fuel to d
+            store-u32 in arena from (dbase + ((row_i + j) << 2)) of d
+            store-u32 in arena from (dbase + (((j << 6) + i) << 2)) of d
+            add-val !j of 1
+        }
+        add-val !i of 1
+    }
+}
+
+def-fn build-candidates ring 1 of base in arena : Arena fuel : Fuel {
+    set-val of (base + 512) to dbase
+    set-val of (base + 17152) to vbase
+    set-val of (base + 18240) to cbase
+
+    set-val of 0 to i
+    looping fuel of 64 {
+        set-val of (i << 6) to row_i
+        set-val of (cbase + (i << 6)) to ci_base
+        set-val of 0 to j
+        looping fuel of 64 {
+            store-u32 in arena from (vbase + (j << 2)) of 0
+            add-val !j of 1
+        }
+        store-u32 in arena from (vbase + (i << 2)) of 1
+
+        set-val of 0 to k
+        looping fuel of 16 {
+            set-val of 0xFFFFFFFF to best_d
+            set-val of 0 to best_j
+            set-val of 0 to j
+            looping fuel of 64 {
+                load-u32 in arena of (vbase + (j << 2)) to used
+                if used == 0 {
+                    load-u32 in arena of (dbase + ((row_i + j) << 2)) to d
+                    if d < best_d {
+                        set-val of d to best_d
+                        set-val of j to best_j
+                    }
+                }
+                add-val !j of 1
+            }
+            store-u32 in arena from (vbase + (best_j << 2)) of 1
+            store-u32 in arena from (ci_base + (k << 2)) of best_j
+            add-val !k of 1
+        }
+        add-val !i of 1
+    }
+}
+
+def-fn rebuild-pos ring 1 of base in arena : Arena fuel : Fuel {
+    set-val of (base + 16896) to tbase
+    set-val of (base + 17984) to pbase
+    set-val of 0 to i
+    looping fuel of 64 {
+        load-u32 in arena of (tbase + (i << 2)) to city
+        store-u32 in arena from (pbase + (city << 2)) of i
+        add-val !i of 1
+    }
+}
+
+def-fn tour-len ring 1 from base against tbase in arena : Arena fuel : Fuel to total {
+    set-val of (base + 512) to dbase
+    set-val of 0 to total
+    set-val of 0 to i
+    looping fuel of 64 {
+        load-u32 in arena of (tbase + (i << 2)) to u
+        set-val of (i + 1) to ni
+        if ni == 64 {
+            set-val of 0 to ni
+        }
+        load-u32 in arena of (tbase + (ni << 2)) to v
+        load-u32 in arena of (dbase + (((u << 6) + v) << 2)) to d
+        add-val !total of d
+        add-val !i of 1
+    }
+}
+
+def-fn copy-tour ring 1 from dst against src in arena : Arena fuel : Fuel {
+    set-val of 0 to i
+    looping fuel of 64 {
+        load-u32 in arena of (src + (i << 2)) to val
+        store-u32 in arena from (dst + (i << 2)) of val
+        add-val !i of 1
+    }
+}
+
+def-fn solve-nn ring 1 from base against start in arena : Arena fuel : Fuel {
+    set-val of (base + 512) to dbase
+    set-val of (base + 16896) to tbase
+    set-val of (base + 17152) to vbase
+
+    set-val of 0 to i
+    looping fuel of 64 {
+        store-u32 in arena from (vbase + (i << 2)) of 0
+        add-val !i of 1
+    }
+
+    store-u32 in arena from tbase of start
+    store-u32 in arena from (vbase + (start << 2)) of 1
+    set-val of start to cur
+
+    set-val of 1 to step
+    looping fuel of 63 {
+        set-val of (cur << 6) to row_off
+        set-val of 0 to best_j
+        set-val of 0xFFFFFFFF to best_d
+        set-val of 0 to j
+        looping fuel of 64 {
+            load-u32 in arena of (vbase + (j << 2)) to vis
+            if vis == 0 {
+                load-u32 in arena of (dbase + ((row_off + j) << 2)) to d
+                if d < best_d {
+                    set-val of d to best_d
+                    set-val of j to best_j
+                }
+            }
+            add-val !j of 1
+        }
+        store-u32 in arena from (vbase + (best_j << 2)) of 1
+        store-u32 in arena from (tbase + (step << 2)) of best_j
+        set-val of best_j to cur
+        add-val !step of 1
+    }
+}
+
+def-fn reverse-seg-pos ring 1 from base against packed in arena : Arena fuel : Fuel {
+    set-val of (base + 16896) to tbase
+    set-val of (base + 17984) to pbase
+    set-val of (packed >> 16) to l
+    set-val of (packed & 0xFFFF) to r
+    looping fuel of 32 {
+        if l >= r {
+            break
+        }
+        load-u32 in arena of (tbase + (l << 2)) to tl
+        load-u32 in arena of (tbase + (r << 2)) to tr
+        store-u32 in arena from (tbase + (l << 2)) of tr
+        store-u32 in arena from (tbase + (r << 2)) of tl
+        store-u32 in arena from (pbase + (tr << 2)) of l
+        store-u32 in arena from (pbase + (tl << 2)) of r
+        add-val !l of 1
+        sub-val !r of 1
+    }
+}
+
+def-fn reverse-seg ring 1 from tbase against packed in arena : Arena fuel : Fuel {
+    set-val of (packed >> 16) to l
+    set-val of (packed & 0xFFFF) to r
+    looping fuel of 32 {
+        if l >= r {
+            break
+        }
+        load-u32 in arena of (tbase + (l << 2)) to tl
+        load-u32 in arena of (tbase + (r << 2)) to tr
+        store-u32 in arena from (tbase + (l << 2)) of tr
+        store-u32 in arena from (tbase + (r << 2)) of tl
+        add-val !l of 1
+        sub-val !r of 1
+    }
+}
+
+def-fn cand-two-opt ring 1 of base in arena : Arena fuel : Fuel to any_imp {
+    set-val of (base + 512) to dbase
+    set-val of (base + 16896) to tbase
+    set-val of (base + 17984) to pbase
+    set-val of (base + 18240) to cbase
+    set-val of 0 to any_imp
+
+    looping fuel of 80 {
+        set-val of 0 to improved
+        set-val of 0 to i
+        looping fuel of 64 {
+            load-u32 in arena of (tbase + (i << 2)) to a
+            set-val of (i + 1) to ni
+            if ni == 64 {
+                set-val of 0 to ni
+            }
+            load-u32 in arena of (tbase + (ni << 2)) to b
+            set-val of (a << 6) to row_a
+            set-val of (b << 6) to row_b
+            load-u32 in arena of (dbase + ((row_a + b) << 2)) to dab
+            set-val of (cbase + row_a) to ca_base
+
+            set-val of 0 to k
+            looping fuel of 12 {
+                load-u32 in arena of (ca_base + (k << 2)) to c
+                load-u32 in arena of (dbase + ((row_a + c) << 2)) to dac
+                if dac >= dab {
+                    break
+                }
+                load-u32 in arena of (pbase + (c << 2)) to j
+                set-val of 0 to valid_pair
+                if j > (i + 1) {
+                    if i == 0 {
+                        if j < 63 {
+                            set-val of 1 to valid_pair
+                        }
+                    } else {
+                        set-val of 1 to valid_pair
+                    }
+                } else {
+                    if i > (j + 1) {
+                        if j == 0 {
+                            if i < 63 {
+                                set-val of 2 to valid_pair
+                            }
+                        } else {
+                            set-val of 2 to valid_pair
+                        }
+                    }
+                }
+                if valid_pair != 0 {
+                    set-val of (j + 1) to jn
+                    if jn == 64 {
+                        set-val of 0 to jn
+                    }
+                    load-u32 in arena of (tbase + (jn << 2)) to d
+                    load-u32 in arena of (dbase + ((row_b + d) << 2)) to dbd
+                    load-u32 in arena of (dbase + (((c << 6) + d) << 2)) to dcd
+                    if (dac + dbd) < (dab + dcd) {
+                        set-val of 0 to packed
+                        if valid_pair == 1 {
+                            set-val of (((i + 1) << 16) | j) to packed
+                        } else {
+                            set-val of (((j + 1) << 16) | i) to packed
+                        }
+                        reverse-seg-pos from base against packed in arena fuel
+                        set-val of 1 to improved
+                        set-val of 1 to any_imp
+                        break
+                    }
+                }
+                add-val !k of 1
+            }
+            add-val !i of 1
+        }
+        if improved == 0 {
+            break
+        }
+    }
+}
+
+def-fn relocate-seg-pos ring 1 from base against packed in arena : Arena fuel : Fuel {
+    set-val of ((packed >> 28) & 1) to rev_flag
+    set-val of ((packed >> 24) & 0xF) to seg_len
+    set-val of ((packed >> 12) & 0xFFF) to i
+    set-val of (packed & 0xFFF) to j
+    set-val of (i + seg_len) to i_end
+    set-val of (base + 16896) to tbase
+    set-val of (base + 17408) to tmpbase
+    set-val of (base + 17984) to pbase
+
+    set-val of 0 to wp
+    set-val of 0 to k
+    looping fuel of 64 {
+        set-val of 0 to in_seg
+        if k >= i {
+            if k < i_end {
+                set-val of 1 to in_seg
+            }
+        }
+        if in_seg == 0 {
+            load-u32 in arena of (tbase + (k << 2)) to tk
+            store-u32 in arena from (tmpbase + (wp << 2)) of tk
+            add-val !wp of 1
+            if k == j {
+                set-val of 0 to s
+                looping fuel of seg_len {
+                    set-val of (i + s) to src_idx
+                    if rev_flag == 1 {
+                        set-val of ((i_end - 1) - s) to src_idx
+                    }
+                    load-u32 in arena of (tbase + (src_idx << 2)) to ts
+                    store-u32 in arena from (tmpbase + (wp << 2)) of ts
+                    add-val !wp of 1
+                    add-val !s of 1
+                }
+            }
+        }
+        add-val !k of 1
+    }
+
+    set-val of 0 to k
+    looping fuel of 64 {
+        load-u32 in arena of (tmpbase + (k << 2)) to val
+        store-u32 in arena from (tbase + (k << 2)) of val
+        store-u32 in arena from (pbase + (val << 2)) of k
+        add-val !k of 1
+    }
+}
+
+def-fn cand-or-opt ring 1 from base against seg_k in arena : Arena fuel : Fuel to any_imp {
+    // seg_k = (k_limit << 8) | seg_len
+    set-val of (seg_k >> 8) to k_limit
+    set-val of (seg_k & 0xFF) to seg_len
+    set-val of (base + 512) to dbase
+    set-val of (base + 16896) to tbase
+    set-val of (base + 17984) to pbase
+    set-val of (base + 18240) to cbase
+    set-val of 0 to any_imp
+    set-val of (65 - seg_len) to i_limit
+
+    looping fuel of 48 {
+        set-val of 0 to improved
+        set-val of 0 to i
+        looping fuel of i_limit {
+            set-val of (i + seg_len) to i_end
+            set-val of (i + 63) to prev_idx
+            if prev_idx >= 64 {
+                sub-val !prev_idx of 64
+            }
+            set-val of i_end to next_idx
+            if next_idx >= 64 {
+                sub-val !next_idx of 64
+            }
+
+            load-u32 in arena of (tbase + (prev_idx << 2)) to prev_c
+            load-u32 in arena of (tbase + (i << 2)) to first_c
+            load-u32 in arena of (tbase + ((i_end - 1) << 2)) to last_c
+            load-u32 in arena of (tbase + (next_idx << 2)) to next_c
+
+            set-val of (prev_c << 6) to row_prev
+            set-val of (last_c << 6) to row_last
+            set-val of (first_c << 6) to row_first
+            load-u32 in arena of (dbase + ((row_prev + first_c) << 2)) to d_pf
+            load-u32 in arena of (dbase + ((row_last + next_c) << 2)) to d_ln
+            load-u32 in arena of (dbase + ((row_prev + next_c) << 2)) to d_pn
+            set-val of (d_pf + d_ln) to old_rm
+            set-val of (cbase + row_first) to cf_base
+
+            set-val of 0 to k
+            set-val of 0 to moved
+            looping fuel of k_limit {
+                load-u32 in arena of (cf_base + (k << 2)) to nbr
+                load-u32 in arena of (pbase + (nbr << 2)) to j
+                set-val of 1 to ok
+                if j == prev_idx {
+                    set-val of 0 to ok
+                }
+                if j >= i {
+                    if j < i_end {
+                        set-val of 0 to ok
+                    }
+                }
+                if ok == 1 {
+                    set-val of (j + 1) to jn
+                    if jn == 64 {
+                        set-val of 0 to jn
+                    }
+                    load-u32 in arena of (tbase + (j << 2)) to u
+                    load-u32 in arena of (tbase + (jn << 2)) to v
+                    set-val of (u << 6) to row_u
+                    load-u32 in arena of (dbase + ((row_u + v) << 2)) to d_uv
+                    set-val of (old_rm + d_uv) to threshold
+
+                    load-u32 in arena of (dbase + ((row_u + first_c) << 2)) to d_uf
+                    load-u32 in arena of (dbase + ((row_last + v) << 2)) to d_lv
+                    set-val of (d_pn + d_uf + d_lv) to fwd_cost
+
+                    set-val of 0xFFFFFFFF to rev_cost
+                    if seg_len >= 2 {
+                        load-u32 in arena of (dbase + ((row_u + last_c) << 2)) to d_ul
+                        load-u32 in arena of (dbase + ((row_first + v) << 2)) to d_fv
+                        set-val of (d_pn + d_ul + d_fv) to rev_cost
+                    }
+
+                    set-val of 0 to do_move
+                    set-val of 0 to do_rev
+                    if fwd_cost <= rev_cost {
+                        if fwd_cost < threshold {
+                            set-val of 1 to do_move
+                            set-val of 0 to do_rev
+                        }
+                    } else {
+                        if rev_cost < threshold {
+                            set-val of 1 to do_move
+                            set-val of 1 to do_rev
+                        }
+                    }
+
+                    if do_move == 1 {
+                        set-val of ((do_rev << 28) | (seg_len << 24) | (i << 12) | j) to packed
+                        relocate-seg-pos from base against packed in arena fuel
+                        set-val of 1 to improved
+                        set-val of 1 to any_imp
+                        set-val of 1 to moved
+                        break
+                    }
+                }
+                add-val !k of 1
+            }
+            if moved == 1 {
+                break
+            }
+            add-val !i of 1
+        }
+        if improved == 0 {
+            break
+        }
+    }
+}
+
+def-fn full-two-opt ring 1 of base in arena : Arena fuel : Fuel {
+    set-val of (base + 512) to dbase
+    set-val of (base + 16896) to tbase
+    looping fuel of 64 {
+        set-val of 0 to improved
+        set-val of 0 to i
+        looping fuel of 62 {
+            load-u32 in arena of (tbase + (i << 2)) to a
+            load-u32 in arena of (tbase + ((i + 1) << 2)) to b
+            set-val of (a << 6) to row_a
+            set-val of (b << 6) to row_b
+            load-u32 in arena of (dbase + ((row_a + b) << 2)) to dab
+            set-val of 64 to j_end
+            if i == 0 {
+                set-val of 63 to j_end
+            }
+            set-val of (i + 2) to j
+            if j_end > j {
+                set-val of (j_end - j) to j_cnt
+                looping fuel of j_cnt {
+                    load-u32 in arena of (tbase + (j << 2)) to c
+                    set-val of (j + 1) to jn
+                    if jn == 64 {
+                        set-val of 0 to jn
+                    }
+                    load-u32 in arena of (tbase + (jn << 2)) to d
+                    load-u32 in arena of (dbase + ((row_a + c) << 2)) to dac
+                    load-u32 in arena of (dbase + ((row_b + d) << 2)) to dbd
+                    load-u32 in arena of (dbase + (((c << 6) + d) << 2)) to dcd
+                    if (dac + dbd) < (dab + dcd) {
+                        set-val of (((i + 1) << 16) | j) to packed
+                        reverse-seg from tbase against packed in arena fuel
+                        load-u32 in arena of (tbase + ((i + 1) << 2)) to b
+                        set-val of (b << 6) to row_b
+                        load-u32 in arena of (dbase + ((row_a + b) << 2)) to dab
+                        set-val of 1 to improved
+                    }
+                    add-val !j of 1
+                }
+            }
+            add-val !i of 1
+        }
+        if improved == 0 {
+            break
+        }
+    }
+}
+
+def-fn fast-local-search ring 1 of base in arena : Arena fuel : Fuel {
+    rebuild-pos of base in arena fuel
+    looping fuel of 12 {
+        cand-two-opt of base in arena fuel to c0
+        cand-or-opt from base against ((10 << 8) | 1) in arena fuel to c1
+        cand-or-opt from base against ((8 << 8) | 2) in arena fuel to c2
+        if (c1 + c2) == 0 {
+            break
+        }
+    }
+}
+
+def-fn exact-polish ring 1 of base in arena : Arena fuel : Fuel {
+    full-two-opt of base in arena fuel
+    rebuild-pos of base in arena fuel
+    looping fuel of 12 {
+        cand-or-opt from base against ((16 << 8) | 1) in arena fuel to c1
+        cand-or-opt from base against ((16 << 8) | 2) in arena fuel to c2
+        cand-or-opt from base against ((16 << 8) | 3) in arena fuel to c3
+        if (c1 + c2 + c3) == 0 {
+            break
+        }
+        full-two-opt of base in arena fuel
+        rebuild-pos of base in arena fuel
+    }
+}
+
+def-fn double-bridge-from ring 1 from base against src_base in arena : Arena fuel : Fuel {
+    // Uniform 3-cut sorting network: A|B|C|D -> A|D|C|B into tour (tmp if src==tour)
+    set-val of (base + 17408) to dst_base
+    next-rand of base in arena to r0
+    next-rand of base in arena to r1
+    next-rand of base in arena to r2
+    set-val of (1 + (r0 % 63)) to a
+    set-val of (1 + (r1 % 63)) to b
+    set-val of (1 + (r2 % 63)) to c
+
+    // 3-element sorting network
+    if a > b {
+        set-val of a to t
+        set-val of b to a
+        set-val of t to b
+    }
+    if b > c {
+        set-val of b to t
+        set-val of c to b
+        set-val of t to c
+    }
+    if a > b {
+        set-val of a to t
+        set-val of b to a
+        set-val of t to b
+    }
+    // Guarantee strictly increasing cuts in [1..63]
+    if a == b {
+        set-val of (1 + (r0 % 18)) to a
+        set-val of (a + 1 + (r1 % 18)) to b
+        set-val of (b + 1 + (r2 % 18)) to c
+    }
+    if b == c {
+        set-val of (1 + (r0 % 18)) to a
+        set-val of (a + 1 + (r1 % 18)) to b
+        set-val of (b + 1 + (r2 % 18)) to c
+    }
+
+    set-val of 0 to wp
+    set-val of 0 to k
+    looping fuel of a {
+        load-u32 in arena of (src_base + (k << 2)) to city
+        store-u32 in arena from (dst_base + (wp << 2)) of city
+        add-val !wp of 1
+        add-val !k of 1
+    }
+    set-val of c to k
+    set-val of (64 - c) to len_d
+    looping fuel of len_d {
+        load-u32 in arena of (src_base + (k << 2)) to city
+        store-u32 in arena from (dst_base + (wp << 2)) of city
+        add-val !wp of 1
+        add-val !k of 1
+    }
+    set-val of b to k
+    set-val of (c - b) to len_c
+    looping fuel of len_c {
+        load-u32 in arena of (src_base + (k << 2)) to city
+        store-u32 in arena from (dst_base + (wp << 2)) of city
+        add-val !wp of 1
+        add-val !k of 1
+    }
+    set-val of a to k
+    set-val of (b - a) to len_b
+    looping fuel of len_b {
+        load-u32 in arena of (src_base + (k << 2)) to city
+        store-u32 in arena from (dst_base + (wp << 2)) of city
+        add-val !wp of 1
+        add-val !k of 1
+    }
+    copy-tour from (base + 16896) against dst_base in arena fuel
+}
+
+def-fn print-tour ring 2 of tbase in arena : Arena fuel : Fuel via out : Stdout {
+    set-val of 0 to i
+    looping fuel of 64 {
+        load-u32 in arena of (tbase + (i << 2)) to city
+        out-num of city via out
+        add-val !i of 1
+    }
+}
+
+// Entry
+set-fuel !fuel of 1500000000
+arg-count via args to argc
+if argc < 2 {
+    abort
+}
+arg-copy of 1 in arena via args to arg_ptr
+arg-len of 1 via args to alen
+if alen < 384 {
+    abort
+}
+
+alloc-slab in arena of 32768 to base
+set-val of (base + 16896) to tbase
+set-val of (base + 17664) to bbase
+
+parse-coords from arg_ptr against base in arena fuel
+build-dist-euclid of base in arena fuel
+build-candidates of base in arena fuel
+
+// Phase 1: 16-start Nearest Neighbor + candidate local search
+set-val of 0xFFFFFFFF to best_len
+set-val of 0 to s_idx
+looping fuel of 16 {
+    set-val of (s_idx << 2) to start_city
+    solve-nn from base against start_city in arena fuel
+    fast-local-search of base in arena fuel
+    tour-len from base against tbase in arena fuel to cur_len
+    if cur_len < best_len {
+        exact-polish of base in arena fuel
+        tour-len from base against tbase in arena fuel to cur_len
+        set-val of cur_len to best_len
+        copy-tour from bbase against tbase in arena fuel
+    }
+    add-val !s_idx of 1
+}
+
+// Phase 2: 180 uniform Double-Bridge ILS iterations (double kick every 8th step)
+set-val of 0 to ils_i
+looping fuel of 180 {
+    double-bridge-from from base against bbase in arena fuel
+    if (ils_i & 7) == 7 {
+        double-bridge-from from base against tbase in arena fuel
+    }
+    fast-local-search of base in arena fuel
+    tour-len from base against tbase in arena fuel to cur_len
+    if cur_len < best_len {
+        exact-polish of base in arena fuel
+        tour-len from base against tbase in arena fuel to cur_len
+        if cur_len < best_len {
+            set-val of cur_len to best_len
+            copy-tour from bbase against tbase in arena fuel
+        }
+    }
+    add-val !ils_i of 1
+}
+
+print-tour of bbase in arena fuel via stdout
