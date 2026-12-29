@@ -1,0 +1,414 @@
+// Evolved Kres Othello Bot (genome id=34, gen=5)
+// Features: pos, cguard, front, stab, par, 2ply
+// Capabilities: Arena, Fuel, Args, Stdout, Process (zero Fs/Net/Epoll/Ffi)
+
+arena 64K
+cap arena  : Arena
+cap fuel   : Fuel
+cap args   : Args
+cap stdout : Stdout
+cap proc   : Process
+
+def-fn popcount ring 0 of x to out {
+    set-val of x to c
+    set-val of (c - ((c >> 1) & 0x5555555555555555)) to c
+    set-val of ((c & 0x3333333333333333) + ((c >> 2) & 0x3333333333333333)) to c
+    set-val of ((c + (c >> 4)) & 0x0F0F0F0F0F0F0F0F) to c
+    set-val of (c + (c >> 8)) to c
+    set-val of (c + (c >> 16)) to c
+    set-val of ((c + (c >> 32)) & 0x7F) to out
+}
+
+def-fn parse-hex ring 1 of ptr in arena : Arena fuel : Fuel to out {
+    set-val of 0 to acc
+    set-val of 0 to i
+    looping fuel of 16 {
+        load-u8 in arena of (ptr + i) to ch
+        set-val of 0 to nib
+        if ch >= 48 and ch <= 57 {
+            set-val of (ch - 48) to nib
+        } else {
+            if ch >= 97 and ch <= 102 {
+                set-val of (ch - 87) to nib
+            } else {
+                if ch >= 65 and ch <= 70 {
+                    set-val of (ch - 55) to nib
+                }
+            }
+        }
+        set-val of ((acc << 4) | nib) to acc
+        add-val !i of 1
+    }
+    set-val of acc to out
+}
+
+def-fn legal-moves ring 0 from my against opp to out {
+    set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+    set-val of 0 to moves
+    set-val of (((my << 1) & 0xFEFEFEFEFEFEFEFE) & opp) to t
+    set-val of (t | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (moves | (((t << 1) & 0xFEFEFEFEFEFEFEFE) & empty)) to moves
+    set-val of (((my >> 1) & 0x7F7F7F7F7F7F7F7F) & opp) to t
+    set-val of (t | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (moves | (((t >> 1) & 0x7F7F7F7F7F7F7F7F) & empty)) to moves
+    set-val of (((my << 8) & 0xFFFFFFFFFFFFFFFF) & opp) to t
+    set-val of (t | (((t << 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to t
+    set-val of (t | (((t << 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to t
+    set-val of (t | (((t << 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to t
+    set-val of (t | (((t << 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to t
+    set-val of (t | (((t << 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to t
+    set-val of (moves | (((t << 8) & 0xFFFFFFFFFFFFFFFF) & empty)) to moves
+    set-val of (((my >> 8) & 0xFFFFFFFFFFFFFFFF) & opp) to t
+    set-val of (t | (((t >> 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to t
+    set-val of (t | (((t >> 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to t
+    set-val of (t | (((t >> 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to t
+    set-val of (t | (((t >> 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to t
+    set-val of (t | (((t >> 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to t
+    set-val of (moves | (((t >> 8) & 0xFFFFFFFFFFFFFFFF) & empty)) to moves
+    set-val of (((my << 9) & 0xFEFEFEFEFEFEFEFE) & opp) to t
+    set-val of (t | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (moves | (((t << 9) & 0xFEFEFEFEFEFEFEFE) & empty)) to moves
+    set-val of (((my << 7) & 0x7F7F7F7F7F7F7F7F) & opp) to t
+    set-val of (t | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (moves | (((t << 7) & 0x7F7F7F7F7F7F7F7F) & empty)) to moves
+    set-val of (((my >> 7) & 0xFEFEFEFEFEFEFEFE) & opp) to t
+    set-val of (t | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (t | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to t
+    set-val of (moves | (((t >> 7) & 0xFEFEFEFEFEFEFEFE) & empty)) to moves
+    set-val of (((my >> 9) & 0x7F7F7F7F7F7F7F7F) & opp) to t
+    set-val of (t | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (t | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to t
+    set-val of (moves | (((t >> 9) & 0x7F7F7F7F7F7F7F7F) & empty)) to moves
+    set-val of moves to out
+}
+
+def-fn compute-flips ring 0 from my against opp !mv to flips {
+    set-val of 0 to acc
+    set-val of (((mv << 1) & 0xFEFEFEFEFEFEFEFE) & opp) to cand
+    set-val of (cand | (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    if (((cand << 1) & 0xFEFEFEFEFEFEFEFE) & my) != 0 {
+        set-val of (acc | cand) to acc
+    }
+    set-val of (((mv >> 1) & 0x7F7F7F7F7F7F7F7F) & opp) to cand
+    set-val of (cand | (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    if (((cand >> 1) & 0x7F7F7F7F7F7F7F7F) & my) != 0 {
+        set-val of (acc | cand) to acc
+    }
+    set-val of (((mv << 8) & 0xFFFFFFFFFFFFFFFF) & opp) to cand
+    set-val of (cand | (((cand << 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to cand
+    set-val of (cand | (((cand << 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to cand
+    set-val of (cand | (((cand << 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to cand
+    set-val of (cand | (((cand << 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to cand
+    set-val of (cand | (((cand << 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to cand
+    if (((cand << 8) & 0xFFFFFFFFFFFFFFFF) & my) != 0 {
+        set-val of (acc | cand) to acc
+    }
+    set-val of (((mv >> 8) & 0xFFFFFFFFFFFFFFFF) & opp) to cand
+    set-val of (cand | (((cand >> 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to cand
+    set-val of (cand | (((cand >> 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to cand
+    set-val of (cand | (((cand >> 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to cand
+    set-val of (cand | (((cand >> 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to cand
+    set-val of (cand | (((cand >> 8) & 0xFFFFFFFFFFFFFFFF) & opp)) to cand
+    if (((cand >> 8) & 0xFFFFFFFFFFFFFFFF) & my) != 0 {
+        set-val of (acc | cand) to acc
+    }
+    set-val of (((mv << 9) & 0xFEFEFEFEFEFEFEFE) & opp) to cand
+    set-val of (cand | (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    if (((cand << 9) & 0xFEFEFEFEFEFEFEFE) & my) != 0 {
+        set-val of (acc | cand) to acc
+    }
+    set-val of (((mv << 7) & 0x7F7F7F7F7F7F7F7F) & opp) to cand
+    set-val of (cand | (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    if (((cand << 7) & 0x7F7F7F7F7F7F7F7F) & my) != 0 {
+        set-val of (acc | cand) to acc
+    }
+    set-val of (((mv >> 7) & 0xFEFEFEFEFEFEFEFE) & opp) to cand
+    set-val of (cand | (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    set-val of (cand | (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & opp)) to cand
+    if (((cand >> 7) & 0xFEFEFEFEFEFEFEFE) & my) != 0 {
+        set-val of (acc | cand) to acc
+    }
+    set-val of (((mv >> 9) & 0x7F7F7F7F7F7F7F7F) & opp) to cand
+    set-val of (cand | (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    set-val of (cand | (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & opp)) to cand
+    if (((cand >> 9) & 0x7F7F7F7F7F7F7F7F) & my) != 0 {
+        set-val of (acc | cand) to acc
+    }
+    set-val of acc to flips
+}
+
+def-fn count-frontier ring 0 from bb against empty to out {
+    set-val of 0 to adj
+    set-val of (adj | ((empty << 1) & 0xFEFEFEFEFEFEFEFE)) to adj
+    set-val of (adj | ((empty >> 1) & 0x7F7F7F7F7F7F7F7F)) to adj
+    set-val of (adj | (empty << 8)) to adj
+    set-val of (adj | (empty >> 8)) to adj
+    set-val of (adj | ((empty << 9) & 0xFEFEFEFEFEFEFEFE)) to adj
+    set-val of (adj | ((empty << 7) & 0x7F7F7F7F7F7F7F7F)) to adj
+    set-val of (adj | ((empty >> 7) & 0xFEFEFEFEFEFEFEFE)) to adj
+    set-val of (adj | ((empty >> 9) & 0x7F7F7F7F7F7F7F7F)) to adj
+    popcount of (bb & adj) to out
+}
+
+def-fn stable-edges ring 0 of bb to out {
+    set-val of 0 to s
+    if (bb & 0x0000000000000001) != 0 {
+        set-val of 0x0000000000000001 to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (s | r) to s
+    }
+    if (bb & 0x0000000000000001) != 0 {
+        set-val of 0x0000000000000001 to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (s | r) to s
+    }
+    if (bb & 0x0000000000000080) != 0 {
+        set-val of 0x0000000000000080 to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (s | r) to s
+    }
+    if (bb & 0x0000000000000080) != 0 {
+        set-val of 0x0000000000000080 to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r << 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (s | r) to s
+    }
+    if (bb & 0x0100000000000000) != 0 {
+        set-val of 0x0100000000000000 to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (r | (((r << 1) & 0xFEFEFEFEFEFEFEFE) & bb)) to r
+        set-val of (s | r) to s
+    }
+    if (bb & 0x0100000000000000) != 0 {
+        set-val of 0x0100000000000000 to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (s | r) to s
+    }
+    if (bb & 0x8000000000000000) != 0 {
+        set-val of 0x8000000000000000 to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (r | (((r >> 1) & 0x7F7F7F7F7F7F7F7F) & bb)) to r
+        set-val of (s | r) to s
+    }
+    if (bb & 0x8000000000000000) != 0 {
+        set-val of 0x8000000000000000 to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (r | (((r >> 8) & 0xFFFFFFFFFFFFFFFF) & bb)) to r
+        set-val of (s | r) to s
+    }
+    popcount of s to out
+}
+
+def-fn eval-board ring 0 from my against opp to out {
+    set-val of 10000000 to score
+    set-val of (0xFFFFFFFFFFFFFFFF ^ (my | opp)) to empty
+    popcount of (my | opp) to discs
+    set-val of 0 to x_emp
+    set-val of 0 to c_emp
+    if (empty & 0x0000000000000001) != 0 {
+        set-val of (x_emp | 0x0000000000000200) to x_emp
+        set-val of (c_emp | 0x0000000000000102) to c_emp
+    }
+    if (empty & 0x0000000000000080) != 0 {
+        set-val of (x_emp | 0x0000000000004000) to x_emp
+        set-val of (c_emp | 0x0000000000008040) to c_emp
+    }
+    if (empty & 0x0100000000000000) != 0 {
+        set-val of (x_emp | 0x0002000000000000) to x_emp
+        set-val of (c_emp | 0x0201000000000000) to c_emp
+    }
+    if (empty & 0x8000000000000000) != 0 {
+        set-val of (x_emp | 0x0040000000000000) to x_emp
+        set-val of (c_emp | 0x4080000000000000) to c_emp
+    }
+    set-val of (0x0042000000004200 ^ x_emp) to x_occ
+    popcount of (my & x_occ) to my_xo
+    popcount of (opp & x_occ) to op_xo
+    add-val !score of (my_xo * 67)
+    sub-val !score of (op_xo * 67)
+    popcount of (my & 0x1800008181000018) to my_em
+    popcount of (opp & 0x1800008181000018) to op_em
+    sub-val !score of (my_em * 4)
+    add-val !score of (op_em * 4)
+    popcount of (my & 0x003C424242423C00) to my_ie
+    popcount of (opp & 0x003C424242423C00) to op_ie
+    add-val !score of (my_ie * 10)
+    sub-val !score of (op_ie * 10)
+    legal-moves from opp against my to opp_leg
+    popcount of (opp_leg & 0x8100000000000081) to opp_cor_mvs
+    sub-val !score of (opp_cor_mvs * 696)
+    count-frontier from my against empty to my_fr
+    count-frontier from opp against empty to op_fr
+    sub-val !score of (my_fr * 10)
+    add-val !score of (op_fr * 10)
+    stable-edges of my to my_st
+    stable-edges of opp to op_st
+    add-val !score of (my_st * 86)
+    sub-val !score of (op_st * 86)
+    popcount of empty to emp_cnt
+    if (emp_cnt & 1) == 0 {
+        add-val !score of (1 * 8)
+    } else {
+        sub-val !score of (1 * 8)
+    }
+    set-val of score to out
+}
+
+def-fn eval-after-opp ring 0 from my against opp fuel : Fuel to out {
+    legal-moves from opp against my to oleg
+    if oleg == 0 {
+        legal-moves from my against opp to mleg
+        if mleg == 0 {
+            popcount of my to mc
+            popcount of opp to oc
+            set-val of 10000000 to term_s
+            if mc > oc {
+                add-val !term_s of (500000 + (mc - oc))
+            } else {
+                if mc < oc {
+                    sub-val !term_s of (500000 + (oc - mc))
+                }
+            }
+            set-val of term_s to out
+        } else {
+            eval-board from my against opp to pass_s
+            add-val !pass_s of (1 * 4)
+            set-val of pass_s to out
+        }
+    } else {
+        set-val of 1000000000 to worst
+        set-val of 0 to osq
+        looping fuel of 64 {
+            set-val of (1 << osq) to omv
+            if (oleg & omv) != 0 {
+                compute-flips from opp against my !omv to ofl
+                set-val of (opp | omv | ofl) to nopp
+                set-val of (my ^ ofl) to nmy
+                eval-board from nmy against nopp to rscore
+                if rscore < worst {
+                    set-val of rscore to worst
+                }
+            }
+            add-val !osq of 1
+        }
+        set-val of worst to out
+    }
+}
+
+set-fuel !fuel of 120000
+arg-count via args to argc
+if argc < 3 {
+    out-write of "64\n" via stdout
+    seal-exit of 0 via proc
+}
+arg-copy of 1 in arena via args to p1
+arg-copy of 2 in arena via args to p2
+parse-hex of p1 in arena fuel to my_bb
+parse-hex of p2 in arena fuel to opp_bb
+legal-moves from my_bb against opp_bb to my_leg
+if my_leg == 0 {
+    out-write of "64\n" via stdout
+    seal-exit of 0 via proc
+}
+popcount of (my_bb | opp_bb) to total_discs
+set-val of 64 to best_sq
+set-val of 0 to best_score
+set-val of 0 to sq
+looping fuel of 64 {
+    set-val of (1 << sq) to mv
+    if (my_leg & mv) != 0 {
+        compute-flips from my_bb against opp_bb !mv to flips
+        set-val of (my_bb | mv | flips) to nmy
+        set-val of (opp_bb ^ flips) to nopp
+        eval-after-opp from nmy against nopp fuel to sc
+        popcount of flips to fl_cnt
+        add-val !sc of (fl_cnt * 1)
+        if sc > best_score {
+            set-val of sc to best_score
+            set-val of sq to best_sq
+        }
+    }
+    add-val !sq of 1
+}
+out-num of best_sq via stdout
+out-write of "\n" via stdout
